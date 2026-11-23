@@ -906,6 +906,7 @@ function dshLogFile(dir, fs = fsMod) {
 }
 
 const dshTalkMemo = new Map();
+const DSH_TALK_MAX_FRAMES = 8;
 
 function dshHasConversation(c, fs = fsMod) {
   let key;
@@ -919,8 +920,19 @@ function dshHasConversation(c, fs = fsMod) {
   if (hit !== undefined) return hit;
   let ok = false;
   try {
-    const text = decodeZstdFrames(fs.readFileSync(c.file));
-    ok = typeof text === "string" && (text.includes('"type":"user/message"') || text.includes('"type":"session/title"'));
+    const buf = fs.readFileSync(c.file);
+    let i = buf.indexOf(ZSTD_MAGIC);
+    for (let frames = 0; i >= 0 && frames < DSH_TALK_MAX_FRAMES; frames++) {
+      try {
+        const text = zlibMod.zstdDecompressSync(buf.subarray(i)).toString("utf8");
+        if (text.includes('"type":"user/message"') || text.includes('"type":"session/title"')) {
+          ok = true;
+          break;
+        }
+      } catch {
+      }
+      i = buf.indexOf(ZSTD_MAGIC, i + 4);
+    }
   } catch {
     ok = false;
   }

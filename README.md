@@ -74,7 +74,7 @@ Agent in Chrome 把 AI agent（Claude Code、Claude Desktop、Trae、Codex……
 
 > 需要 Node.js 18+ 和 Chrome 125+（或 Edge / Brave / Vivaldi 等 Chromium 系）。目前 macOS 实测完整；Windows 插件模式与 CLI/headless 模式均已支持（命名管道 + 注册表 + .bat 启动器；CLI 模式的进程管理走 PowerShell 进程表）；Linux 路径已写待验证（见[已知限制](#已知限制)）。
 >
-> 18 够用是实测过的：Node 18.20.8 上 `check` 全过、MCP server 起得来、37 个工具都在。唯一的例外在
+> 18 够用是实测过的：Node 18.20.8 上 `check` 全过、MCP server 起得来、38 个工具都在。唯一的例外在
 > CLI 模式的 `AGENT_IN_CHROME_KEEP=1` 那条路上——它要 Node 的全局 `WebSocket`，**Node 22 才有**；
 > 老 Node 上默认的管道通道照常能跑，见 [docs/CLI.md](docs/CLI.md)。
 
@@ -233,6 +233,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 | 工具 | 作用 |
 |---|---|
 | `browser_eval` | 页面内求值取数据；结果不截断，可 `outFile` 落盘 |
+| `browser_fetch` | 在当前标签页上下文发同源 HTTP 请求（自动带 `HttpOnly` Cookie，可 `outFile` 落盘） |
 | `browser_cdp` | 原始 CDP 直通（逃生舱） |
 | `browser_console` | console 输出与页面异常 |
 | `browser_network` | 请求列表（`type:"api"` 过滤、`bodyContains` 直接搜响应体） |
@@ -261,7 +262,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 ```
 
 - **`profile` 两档**，管的是哪些工具出现在 agent 的工具列表里——关掉的工具不是"禁用"，是**根本不存在**，模型看不到也不会去调：
-  - `observe` —— 读页面、截图、看网络、开自己的标签页并导航过去。不点、不填、不碰凭据（跨进凭据面或执行面的**参数**在这一档一律被拒：`revealSecrets`，以及 `browser_wait_for` 的 `js`——它是页面主世界的任意求值）。**如实说明边界**：导航本身会以你的身份发 GET 请求，个别站点的退订/注销就是 GET。整份 `tools/list` 在这一档约 20 KB（完整档约 36 KB），每一次请求都省。
+  - `observe` —— 读页面、截图、看网络、开自己的标签页并导航过去。不点、不填、不碰凭据（跨进凭据面或执行面的**参数**在这一档一律被拒：`revealSecrets`，以及 `browser_wait_for` 的 `js`——它是页面主世界的任意求值）。**如实说明边界**：导航本身会以你的身份发 GET 请求，个别站点的退订/注销就是 GET。整份 `tools/list` 在这一档约 15 KB（完整档约 27 KB），每一次请求都省。
   - `full`（默认）—— 全部工具：点击/输入、`eval` / `cdp`（任意代码）、cookies 导入导出（整份登录态）、`websocket`、`upload_file`。
   - 老配置里的 `readonly` / `standard` 仍然认：分别按 `observe` / `full` 生效（`standard` 往宽松侧迁移，不悄悄削减你已有的能力）。
 - **`disable` / `enable`** 在档位之上单独关 / 开某个工具（全名，`browser_` 开头）。两边都写了同一个工具时，`disable` 赢。

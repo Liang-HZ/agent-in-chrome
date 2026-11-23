@@ -12,6 +12,20 @@ import { winProc } from "./proc-win.mjs";
 
 const STALE_MS = 7 * 24 * 60 * 60 * 1000;
 
+let wseq = 0;
+export function writeJsonAtomic(file, obj, fs = fsMod) {
+  const tmp = `${file}.${process.pid}.${++wseq}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw e;
+  }
+}
+
 export const pidAlive = (pid) => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -118,7 +132,7 @@ export function makeInheritor({
     if (!best) return false;
     const got = best.name.slice("session-".length, -".json".length);
     try {
-      fs.writeFileSync(path.join(dir, best.name), JSON.stringify({ pid, at: now(), id: fingerprint }), { mode: 0o600 });
+      writeJsonAtomic(path.join(dir, best.name), { pid, at: now(), id: fingerprint }, fs);
     } catch {
       return false;
     }
@@ -144,7 +158,8 @@ export function makeClaimer({ dir = defaultDataDir(), fs = fsMod, isAlive = pidA
     for (let slot = 1; slot <= maxSlots; slot++) {
       const slotKey = slot === 1 ? key : `${key}-${slot}`;
       const file = path.join(dir, `session-${slotKey}.json`);
-      const payload = JSON.stringify(fingerprint ? { pid, at: Date.now(), id: fingerprint } : { pid, at: Date.now() });
+      const payloadObj = fingerprint ? { pid, at: Date.now(), id: fingerprint } : { pid, at: Date.now() };
+      const payload = JSON.stringify(payloadObj);
       try {
         fs.writeFileSync(file, payload, { flag: "wx", mode: 0o600 });
         return slotKey;
@@ -157,7 +172,7 @@ export function makeClaimer({ dir = defaultDataDir(), fs = fsMod, isAlive = pidA
       } catch {}
       if (cur && cur.pid !== pid && isAlive(cur.pid)) continue;
       try {
-        fs.writeFileSync(file, payload, { mode: 0o600 });
+        writeJsonAtomic(file, payloadObj, fs);
         return slotKey;
       } catch {
         return false;
@@ -184,6 +199,13 @@ export function pruneClaims({ dir = defaultDataDir(), fs = fsMod, isAlive = pidA
       fs.unlinkSync(f);
       removed++;
     } catch {
+      try {
+        const st = fs.statSync(f);
+        if (now() - Number(st?.mtimeMs || 0) >= Math.min(STALE_MS, 5 * 60_000)) {
+          fs.unlinkSync(f);
+          removed++;
+        }
+      } catch {}
     }
   }
   return removed;

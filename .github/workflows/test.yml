@@ -3,6 +3,7 @@ name: 测试
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -11,16 +12,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    runs-on: ${{ matrix.os }}
+  linux:
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false # 一边红了也要看另一边的结果,否则分不清是平台问题还是逻辑问题
       matrix:
-        os: [ubuntu-latest, macos-latest]
         node: [22, 24]
 
-    name: ${{ matrix.os }} · Node ${{ matrix.node }}
+    name: ubuntu-latest · Node ${{ matrix.node }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: 环境
+        run: node -v && npm -v
+
+      - name: npm test
+        run: npm test
+
+  macos:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+
+    name: macos-latest · Node ${{ matrix.node }}
 
     steps:
       - uses: actions/checkout@v4

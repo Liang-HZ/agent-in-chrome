@@ -1024,6 +1024,40 @@ console.log("\n\x1b[1mWorkBuddy AI：与国内版互不串写\x1b[0m");
   check("卸载没碰国内版那条", cnAfter.mcpServers?.["agent-in-chrome"]?.command === launcher, JSON.stringify(cnAfter));
 }
 
+if (process.platform !== "win32") {
+  console.log("\n\x1b[1mP1-5: ~/.local/bin/agent-in-chrome 包装器安装与卸载\x1b[0m");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "aic-cli-wrap-"));
+  SANDBOX_HOMES.push(home);
+  fakeBrowserDir(home);
+  const localBin = path.join(home, ".local", "bin");
+  fs.mkdirSync(localBin, { recursive: true });
+  const wrapPath = path.join(localBin, "agent-in-chrome");
+
+  const r1 = runInstaller(["--yes", "--no-agents"], home);
+  check("P1-5: ~/.local/bin 存在时自动写入受管包装器", r1.status === 0 && fs.existsSync(wrapPath), r1.out.slice(-240));
+  const content = fs.existsSync(wrapPath) ? fs.readFileSync(wrapPath, "utf8") : "";
+  check("P1-5: 包装器含受管标记与可执行权限", content.includes("# agent-in-chrome-managed-cli") && ((fs.statSync(wrapPath).mode & 0o111) !== 0), content);
+
+  const chk = runInstaller(["--check"], home);
+  check("P1-5: --check 检出受管 CLI 入口就绪", chk.out.includes(`CLI 入口: ${wrapPath}`), chk.out.slice(0, 400));
+
+  fs.chmodSync(wrapPath, 0o644);
+  const chkNoExec = runInstaller(["--check"], home);
+  check("P1-5: --check 检出缺少可执行位", chkNoExec.out.includes("CLI 入口没有可执行位"), chkNoExec.out.slice(0, 400));
+  fs.chmodSync(wrapPath, 0o755);
+
+  const un = runInstaller(["--uninstall"], home);
+  check("P1-5: --uninstall 只清带受管标记的包装器", un.status === 0 && !fs.existsSync(wrapPath), un.out.slice(-240));
+
+  fs.writeFileSync(wrapPath, "#!/bin/sh\necho custom\n");
+  runInstaller(["--yes", "--no-agents"], home);
+  check("P1-5: 已存在用户自定义文件时不覆盖", fs.readFileSync(wrapPath, "utf8").includes("echo custom"));
+  runInstaller(["--uninstall"], home);
+  check("P1-5: --uninstall 不删非受管文件", fs.existsSync(wrapPath));
+
+  fs.rmSync(home, { recursive: true, force: true });
+}
+
 function diffHint(a, b) {
   if (a === b) return "";
   for (let i = 0; i < Math.max(a.length, b.length); i++)

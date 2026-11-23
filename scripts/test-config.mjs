@@ -350,8 +350,9 @@ console.log("\n\x1b[1mserver 按配置裁剪工具表\x1b[0m");
 console.log("\n\x1b[1mtools/list 字节预算\x1b[0m");
 {
   const B = (o) => Buffer.byteLength(JSON.stringify(o));
-  const PROSE_BUDGET = 32 * 1024;
+  const PROSE_BUDGET = 23 * 1024;
   const ANNO_BUDGET = 4 * 1024;
+  const TOTAL_BUDGET = 27_000;
   const prose = B(allTools.map(({ annotations: _drop, ...rest }) => rest));
   const anno = B(allTools) - prose;
   check(
@@ -365,6 +366,16 @@ console.log("\n\x1b[1mtools/list 字节预算\x1b[0m");
     `当前 ${anno}B`
   );
   const total = B(allTools);
+  check(
+    `full 档 tools/list 总字节 ≤ ${TOTAL_BUDGET}B`,
+    total <= TOTAL_BUDGET,
+    `当前 ${total}B，超了 ${total - TOTAL_BUDGET}B`
+  );
+  check(
+    "所有工具 description 长度 ≥ 30 字符（防过度截断）",
+    allTools.every((t) => String(t.description || "").length >= 30),
+    allTools.filter((t) => String(t.description || "").length < 30).map((t) => t.name).join(",")
+  );
 
   const rank = allTools
     .map((t) => ({
@@ -702,6 +713,15 @@ console.log("\n\x1b[1mhost 的配置读写通道\x1b[0m");
 
   child.kill();
   fs.rmSync(dir, { recursive: true, force: true });
+}
+
+console.log("\n\x1b[1mP0-3: browser_fetch 档位与 observe 拒绝\x1b[0m");
+{
+  check("TOOL_TIER.browser_fetch === 'full'", TOOL_TIER.browser_fetch === "full");
+  const obsList = await listTools({ tools: { profile: "observe" } });
+  check("observe 档 tools/list 不含 browser_fetch", !obsList.some((t) => t.name === "browser_fetch"));
+  const errFetch = await callTool({ tools: { profile: "observe" } }, "browser_fetch", { url: "/api" });
+  check("observe 档调用 browser_fetch 被拒绝", errFetch.result?.isError === true, JSON.stringify(errFetch).slice(0, 200));
 }
 
 console.log(`\n${failed ? "\x1b[31m" : "\x1b[32m"}${passed} 通过，${failed} 失败\x1b[0m\n`);

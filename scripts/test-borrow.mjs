@@ -237,6 +237,12 @@ section("归还挑哪些批次");
 check("域匹配认子域", domainMatches("api.x.com", new Set(["x.com"])) === true);
 check("域匹配认前导点", domainMatches(".x.com", new Set(["x.com"])) === true);
 check("域匹配不认后缀碰瓷（notx.com）", domainMatches("notx.com", new Set(["x.com"])) === false);
+check("P1-4: 祖父域 .aliyun.test 会发往 sub.aliyun.test", domainMatches({ domain: ".aliyun.test", hostOnly: false }, new Set(["sub.aliyun.test"])) === true);
+check("P1-4: hostOnly 精确匹配 sub.aliyun.test", domainMatches({ domain: "sub.aliyun.test", hostOnly: true }, new Set(["sub.aliyun.test"])) === true);
+check("P1-4: hostOnly:true 拒绝其他子域 other.aliyun.test", domainMatches({ domain: "other.aliyun.test", hostOnly: true }, new Set(["sub.aliyun.test"])) === false);
+check("P1-4: hostOnly:true 拒绝父域 aliyun.test 往 sub.aliyun.test 漏匹配", domainMatches({ domain: "aliyun.test", hostOnly: true }, new Set(["sub.aliyun.test"])) === false);
+check("P1-4: 拒绝公共后缀 .com.cn / .co.uk", domainMatches({ domain: ".com.cn", hostOnly: false }, new Set(["foo.com.cn"])) === false && domainMatches({ domain: ".co.uk", hostOnly: false }, new Set(["foo.co.uk"])) === false);
+check("P1-4: 拒绝兄弟域 evil-aliyun.test", domainMatches({ domain: ".evil-aliyun.test", hostOnly: false }, new Set(["sub.aliyun.test"])) === false);
 
 section("报告：该说的必须说到");
 {

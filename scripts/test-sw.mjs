@@ -697,6 +697,15 @@ function makeChrome(state) {
             });
           }
         }
+        if (method === "Runtime.callFunctionOn" && params?.objectId === "globalThis") {
+          if (typeof state.fetchMock === "function") {
+            Promise.resolve(state.fetchMock(params.arguments?.[0]?.value, params))
+              .then((val) => cb({ result: { value: val } }))
+              .catch((e) => cb({ exceptionDetails: { exception: { description: String(e?.message || e) } } }));
+            return;
+          }
+          return cb({ result: { value: { ok: true, status: 200, statusText: "OK", url: state.tabs.find((x) => x.id === t.tabId)?.url || "", redirected: false, headers: {}, body: "" } } });
+        }
         if (method === "Runtime.callFunctionOn" && String(params?.objectId || "").startsWith("obj:")) {
           const TEXT = 500000;
           const pageOf = (oid) => {
@@ -1219,7 +1228,18 @@ function makeChrome(state) {
                 ok = false;
               }
               if (TXT && !String(doc?.body?.innerText || "").includes(TXT)) ok = false;
-              if (URLC && !url.includes(URLC)) ok = false;
+              if (URLC) {
+                const matchWait = (u, needle) => {
+                  const s = String(u || ""), q = String(needle || "");
+                  if (!q) return true;
+                  if (q.startsWith("?") || q.startsWith("#") || /^[a-z]+:\/\//i.test(q) || q.includes("?")) return s.includes(q);
+                  const base = s.split("?")[0];
+                  const hashIdx = s.indexOf("#");
+                  const frag = hashIdx >= 0 ? s.slice(hashIdx) : "";
+                  return base.includes(q) || frag.includes(q);
+                };
+                if (!matchWait(url, URLC)) ok = false;
+              }
               if (hasJs) {
                 evals++;
                 let r;
@@ -1238,10 +1258,17 @@ function makeChrome(state) {
                   if (!lastValue) ok = false;
                 }
               }
+              let matchedText = null;
+              if (ok && SEL) {
+                try {
+                  const mEl = doc?.querySelector(SEL);
+                  if (mEl) matchedText = String(mEl.innerText || mEl.textContent || "").trim().replace(/\s+/g, " ").slice(0, 200);
+                } catch {}
+              }
               if (ok || Date.now() - t0 >= budget) {
                 return cb({
                   result: {
-                    value: { matched: ok, url, evals, sawValue, everSucceeded, lastError, jsValue: lastValue === undefined ? null : lastValue },
+                    value: { matched: ok, url, evals, sawValue, everSucceeded, lastError, jsValue: lastValue === undefined ? null : lastValue, matchedText },
                   },
                 });
               }
@@ -1262,6 +1289,9 @@ function makeChrome(state) {
           }
           if (state.evalThrows) {
             return cb({ exceptionDetails: { exception: { description: "ReferenceError: x is not defined" } } });
+          }
+          if (params?.expression === "globalThis" && params?.returnByValue === false) {
+            return cb({ result: { objectId: "globalThis" } });
           }
           if (state.evalResult) return cb(state.evalResult);
           return cb({ result: { value: state.evalValue ?? 42 } });
@@ -1535,6 +1565,8 @@ function loadSw(state, chromeOver, patchSrc) {
     String,
     Math,
     RegExp,
+    URL,
+    URLSearchParams,
     Event: class {
       constructor(type, init = {}) {
         this.type = type;
@@ -14605,6 +14637,292 @@ console.log("\n\x1b[1mvariations 种子清理\x1b[0m");
   check("Local State 不碰", fs.existsSync(path.join(dir, "Local State")));
   check("再跑一遍幂等", scrubVariationsSeed(dir).length === 0);
   fs.rmSync(dir, { recursive: true, force: true });
+}
+
+console.log("\n\x1b[1mP0-2: wait_for URL 段匹配、inQueryOnly 诊断、matchedText 与超时脱敏摘要\x1b[0m");
+{
+  const st = freshState();
+  const msg = el("div", { id: "msg", innerText: "  保存成功  ", box: [0, 0, 120, 30] });
+  st.page = makePage([msg], { url: "https://login.example.com/auth?redirect=https%3A%2F%2Fapp.example.com%2Fconsole&token=abc" });
+  st.tabs[0].url = "https://login.example.com/auth?redirect=https%3A%2F%2Fapp.example.com%2Fconsole&token=abc";
+  const T = loadSw(st);
+  await T.tab_use({ takeover: true, tabId: 1 });
+
+  const r1 = await throws(() => T.wait_for({ urlContains: "console", timeoutMs: 80 }), /等待超时/);
+  check("P0-2: query 里的 redirect=console 不误判匹配", r1.threw && r1.match, r1.msg);
+  check("P0-2: 标出仅出现在查询参数中诊断", /仅出现在当前地址.*查询参数中/.test(r1.msg), r1.msg);
+
+  st.tabs[0].url = "https://app.example.com/page?tab=2";
+  st.page.win.location.href = "https://app.example.com/page?tab=2";
+  const r2 = await T.wait_for({ urlContains: "?tab=2", timeoutMs: 80 });
+  check("P0-2: 显式 ?tab=2 照常匹配", r2.matched === true, JSON.stringify(r2));
+
+  const r3 = await T.wait_for({ selector: "#msg", timeoutMs: 80 });
+  check("P0-2: selector 命中回传 matchedText 且在 _fromPage", r3.matched === true && r3.matchedText === "保存成功" && Array.isArray(r3._fromPage) && r3._fromPage.includes("matchedText"), JSON.stringify(r3));
+
+  st.evalHook = (_expr, n) => {
+    if (n === 1) {
+      st.chrome.debugger.onEvent._fire({ tabId: 1 }, "Network.requestWillBeSent", {
+        requestId: "wf-504",
+        type: "Fetch",
+        timestamp: 100,
+        request: { method: "POST", url: "https://api.example.com/pay?token=secret_tok_999&ok=1", headers: {} },
+      });
+      st.chrome.debugger.onEvent._fire({ tabId: 1 }, "Network.responseReceived", {
+        requestId: "wf-504",
+        type: "Fetch",
+        response: { status: 504, statusText: "Gateway Timeout", headers: {}, mimeType: "application/json" },
+      });
+      st.chrome.debugger.onEvent._fire({ tabId: 1 }, "Runtime.consoleAPICalled", {
+        type: "error",
+        timestamp: 100,
+        args: [{ type: "string", value: "Auth failed Authorization: Bearer sk-secret-abcdef123456" }],
+      });
+    }
+    return { result: { value: false } };
+  };
+  const r4 = await throws(() => T.wait_for({ js: "window.__ready", timeoutMs: 120 }), /等待超时/);
+  check("P0-2: 超时带接口 504 与控制台报错摘要且脱敏 query token 与 Bearer 密钥", r4.threw && /等待期间接口异常/.test(r4.msg) && /504/.test(r4.msg) && /等待期间控制台报错/.test(r4.msg) && !r4.msg.includes("secret_tok_999") && !r4.msg.includes("sk-secret-abcdef123456"), r4.msg);
+}
+
+console.log("\n\x1b[1mP0-3: fetch_http 同源策略、重定向拒绝、脱敏与 request_detail 按需重取\x1b[0m");
+{
+  const st = freshState();
+  st.tabs[0].url = "https://app.example.com/dashboard";
+  const T = loadSw(st);
+  await T.tab_use({ takeover: true, tabId: 1 });
+
+  const xOrigin = await throws(() => T.fetch_http({ url: "https://evil.example.com/api" }), /同源/);
+  check("P0-3: fetch_http 拒绝跨源 URL", xOrigin.threw && xOrigin.match, xOrigin.msg);
+  const badProto = await throws(() => T.fetch_http({ url: "file:///etc/passwd" }), /协议|http/);
+  check("P0-3: fetch_http 拒绝 file://", badProto.threw && badProto.match, badProto.msg);
+
+  st.fetchMock = async () => ({
+    crossOriginRedirect: true,
+    finalOrigin: "https://sso.other.com",
+    finalUrl: "https://sso.other.com/token",
+    status: 302,
+  });
+  const xRedir = await throws(() => T.fetch_http({ url: "/api/profile" }), /跨源重定向/);
+  check("P0-3: fetch_http 拒绝跨源重定向且不泄露重定向响应体", xRedir.threw && xRedir.match && !xRedir.msg.includes("should-discard"), xRedir.msg);
+
+  const JWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+  st.fetchMock = async (opts) => {
+    const text = JSON.stringify({ token: JWT, ok: true });
+    return {
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      url: opts.url,
+      contentType: "application/json",
+      sizeChars: text.length,
+      bodyTruncated: false,
+      responseHeaders: { "content-type": "application/json", "set-cookie": "sid=secret-cookie-123" },
+      text,
+    };
+  };
+  const fInline = await T.fetch_http({ url: "/api/me", query: { page: 1 } });
+  check("P0-3: fetch_http inline 脱敏响应体 JWT 与 Set-Cookie", fInline.ok === true && !JSON.stringify(fInline.data ?? fInline.body).includes(JWT) && !JSON.stringify(fInline.responseHeaders).includes("secret-cookie-123"), JSON.stringify(fInline));
+  const fRaw = await T.fetch_http({ url: "/api/me", _forOutFile: true });
+  check("P0-3: fetch_http _forOutFile 模式保留完整原文给 server 安全门", JSON.stringify(fRaw.data ?? fRaw.body).includes(JWT), JSON.stringify(fRaw).slice(0, 140));
+
+  st.fetchMock = () => new Promise(() => {});
+  const fTimeout = await throws(
+    () => T.fetch_http({ url: "/api/hang", query: { token: "super-secret-query-tok", page: 2 }, timeoutMs: 1000 }),
+    /请求超时/
+  );
+  check(
+    "N1: fetch_http 超时报错对 URL query 参数脱敏",
+    fTimeout.threw &&
+      fTimeout.match &&
+      fTimeout.msg.includes("[REDACTED]") &&
+      fTimeout.msg.includes("page=2") &&
+      !fTimeout.msg.includes("super-secret-query-tok"),
+    fTimeout.msg
+  );
+
+  const bigBody = "X".repeat(260_000);
+  st.bodies = { "req-big": bigBody };
+  st.chrome.debugger.onEvent._fire({ tabId: 1 }, "Network.requestWillBeSent", {
+    requestId: "req-big",
+    type: "Fetch",
+    timestamp: 200,
+    request: { method: "GET", url: "https://app.example.com/api/big", headers: {} },
+  });
+  st.chrome.debugger.onEvent._fire({ tabId: 1 }, "Network.responseReceived", {
+    requestId: "req-big",
+    type: "Fetch",
+    response: { status: 200, statusText: "OK", headers: { "content-type": "text/plain" }, mimeType: "text/plain" },
+  });
+  st.chrome.debugger.onEvent._fire({ tabId: 1 }, "Network.loadingFinished", {
+    requestId: "req-big",
+    encodedDataLength: bigBody.length,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  const detFull = await T.request_detail({ requestId: "req-big", _forOutFile: true, maxBody: 500_000 });
+  check("P0-3: request_detail _forOutFile 按需 CDP 重取超过 200KB 全量报文体", detFull.responseBody?.length === 260_000 && detFull.responseBodyTruncated === false, `len=${detFull.responseBody?.length} trunc=${detFull.responseBodyTruncated}`);
+  const ringRec = (st.sandbox.__networkRing.get(1) || []).find((x) => x.id === "req-big");
+  const detDef = await T.request_detail({ requestId: "req-big" });
+  check("P0-3: 按需重取不污染 networkRing 原始 200KB 截断状态", ringRec?.body?.length === 200_000 && ringRec?.bodyTruncated === true && detDef.responseBody?.length === 20_000 && detDef.responseBodyTruncated === true, `ringLen=${ringRec?.body?.length} defLen=${detDef.responseBody?.length} trunc=${detDef.responseBodyTruncated}`);
+}
+
+console.log("\n\x1b[1mP1-2 & P1-3: find minMatches, click settleMs, eval_js 未调用箭头函数防呆\x1b[0m");
+{
+  const st = freshState();
+  const btn = el("button", { id: "ok", innerText: "确认提交", box: [0, 0, 100, 30] });
+  st.page = makePage([btn]);
+  const T = loadSw(st);
+  await T.tab_use({ takeover: true, tabId: 1 });
+  await T.read_page({});
+
+  const fFail = await throws(() => T.find({ query: "不存在的文案", minMatches: 1 }), /至少|找到/);
+  check("P1-2: find({ minMatches: 1 }) 0 命中抛错", fFail.threw && fFail.match, fFail.msg);
+  const fOk = await T.find({ query: "确认提交", minMatches: 1 });
+  check("P1-2: find({ minMatches: 1 }) 命中时正常返回", fOk.matches?.length >= 1, JSON.stringify(fOk));
+
+  const cSettle = await T.click({ ref: "ref_1", settleMs: 40 });
+  check("P1-2: click({ settleMs: 40 }) 正常完成点击与 settle", cSettle.clicked && cSettle.verified === "hit", JSON.stringify(cSettle));
+
+  let released = [];
+  const origSend = st.chrome.debugger.sendCommand;
+  st.chrome.debugger.sendCommand = (target, method, params, cb) => {
+    if (method === "Runtime.releaseObject") released.push(params?.objectId);
+    return origSend(target, method, params, cb);
+  };
+  let coldCalls = 0;
+  st.evalHook = (expr, _n) => {
+    if (expr === "async () => 42") {
+      coldCalls++;
+      return coldCalls === 1 ? { result: { type: "object", value: {} } } : { result: { type: "function", objectId: "fn-cold-1" } };
+    }
+    if (expr === "(() => { sideEffect(); return document.body; })()") {
+      coldCalls++;
+      return { result: { type: "object", value: {} } };
+    }
+    return undefined;
+  };
+  const fnErr = await throws(() => T.eval_js({ expression: "async () => 42" }), /未被调用|未调用/);
+  check("P1-3: eval_js 拦截未调用的函数/箭头函数并提示改写", fnErr.threw && fnErr.match, fnErr.msg);
+  check("P1-3: eval_js 冷路径释放 Runtime.releaseObject", released.includes("fn-cold-1"), JSON.stringify(released));
+
+  coldCalls = 0;
+  const iifeRes = await T.eval_js({ expression: "(() => { sideEffect(); return document.body; })()" });
+  check("P1-3: 已立即调用的 IIFE 返回 {} 时绝不二次求值", coldCalls === 1 && iifeRes && typeof iifeRes.value === "object", `calls=${coldCalls} res=${JSON.stringify(iifeRes)}`);
+}
+
+console.log("\n\x1b[1mP1-4: cookies_export RFC 6265 domain matching + 公共后缀防护 + cookieLoanGate\x1b[0m");
+{
+  const st = freshState();
+  st.tabs[0].url = "https://sub.aliyun.test/home";
+  st.cookieJar = [
+    { name: "root_c", value: "111", domain: ".aliyun.test", path: "/", hostOnly: false },
+    { name: "host_ok", value: "222", domain: "sub.aliyun.test", path: "/", hostOnly: true },
+    { name: "host_other", value: "333", domain: "other.aliyun.test", path: "/", hostOnly: true },
+    { name: "psl_bad", value: "444", domain: ".com.cn", path: "/", hostOnly: false },
+    { name: "sibling_bad", value: "555", domain: "evil-aliyun.test", path: "/", hostOnly: false },
+    { name: "unrelated", value: "666", domain: ".example.com", path: "/", hostOnly: false },
+  ];
+  const T = loadSw(st);
+  await T.tab_use({ takeover: true, tabId: 1 });
+
+  const denied = await throws(() => T.cookies_export({ domains: ["sub.aliyun.test"], revealSecrets: true }), /授权|弹窗|domains/);
+  check("P1-4: 未授权时 cookieLoanGate 严格拒绝", denied.threw && denied.match, denied.msg);
+
+  st.cookieJar.push(...Array.from({ length: 14 }, (_, i) => ({ name: `k${i}`, value: "v", domain: `.d${i}.example.com`, path: "/" })));
+  const tooManyErr = await throws(() => T.cookies_export({ revealSecrets: true }), /子域/);
+  check("P1-4: 超过 12 个域时提示按具体子域传 domains", tooManyErr.threw && tooManyErr.match, tooManyErr.msg);
+
+  const exp = await T.cookies_export({ domains: ["sub.aliyun.test"] });
+  const names = (exp.cookies || []).map((c) => c.name);
+  check("P1-4: 导出包含祖父域 .aliyun.test 与精确 hostOnly sub.aliyun.test", names.includes("root_c") && names.includes("host_ok"), JSON.stringify(names));
+  check("P1-4: 严格排除其他子域 hostOnly、.com.cn 公共后缀、兄弟域与无关域", !names.includes("host_other") && !names.includes("psl_bad") && !names.includes("sibling_bad") && !names.includes("unrelated"), JSON.stringify(names));
+}
+
+console.log("\n\x1b[1mP1-5: tabs_list 归属字段、requireTarget 双路径提示、close_all warning\x1b[0m");
+{
+  const st = freshState();
+  st.tabs = [
+    { id: 1, windowId: 10, title: "A的页", url: "https://a.test", active: false },
+    { id: 2, windowId: 10, title: "B的页", url: "https://b.test", active: false },
+    { id: 3, windowId: 10, title: "用户自己的页", url: "https://user.test", active: true },
+  ];
+  const T_A = loadSw(st);
+  const T_B = loadSw(st, st.chrome);
+  const T1 = T_A;
+  await T1.tab_use({ takeover: true, tabId: 1 });
+  const list1 = await T1.tabs_list({});
+  const t1 = list1.tabs.find((x) => x.tabId === 1);
+  const t3 = list1.tabs.find((x) => x.tabId === 3);
+  check("P1-5: tabs_list 自持页标记 ownedByMe:true & usableDirectly:true", t1?.ownedByMe === true && t1?.usableDirectly === true, JSON.stringify(t1));
+  check("P1-5: tabs_list 用户未认领页带 claimHint 且可操作性准确", t3?.ownedByMe === false && t3?.usableDirectly === false && /takeover:\s*true/.test(t3?.claimHint || ""), JSON.stringify(t3));
+
+  const st2 = freshState();
+  st2.tabs = [
+    { id: 1, windowId: 10, title: "用户页", url: "https://user.test", active: true },
+    { id: 2, windowId: 10, title: "自己页", url: "https://mine.test", active: false },
+  ];
+  const T2 = loadSw(st2);
+  await T2.tab_use({ takeover: true, tabId: 2 });
+  const reqErr = await throws(() => T2.read_page({ tabId: 1 }), /不在本会话持有的标签页里/);
+  check("P1-5: requireTarget 报错同时给出 browser_new_tab 与 browser_tab_use 双路径", reqErr.threw && reqErr.match && /browser_new_tab/.test(reqErr.msg) && /browser_tab_use/.test(reqErr.msg) && /takeover/.test(reqErr.msg), reqErr.msg);
+
+  const st3 = freshState();
+  const T3 = loadSw(st3);
+  await T3.new_tab({ url: "https://a.test", label: "task-one" }, "sA");
+  await T3.new_tab({ url: "https://b.test", label: "task-two" }, "sA");
+  const ca = await T3.close_all({}, "sA");
+  check("P1-5: close_all mixed-tasks 返回 blocked 与 warning", ca.blocked === "mixed-tasks" && typeof ca.warning === "string" && ca.warning.length > 0, JSON.stringify(ca));
+}
+
+console.log("\n\x1b[1mP2-1: read_page 负 textOffset、Radix pointerdown stateChanged、瞬态 loading mask 重试\x1b[0m");
+{
+  const st = freshState();
+  const longText = "A".repeat(120) + "TAIL_MARKER_12345" + "Z".repeat(63);
+  st.page = makePage([], { bodyText: longText });
+  const T = loadSw(st);
+  await T.tab_use({ takeover: true, tabId: 1 });
+  const pgTail = await T.read_page({ textOffset: -100, maxText: 100 });
+  check("P2-1: read_page 负 textOffset(-100) 从末尾回溯并回传解析后的非负偏移", pgTail.textOffset === 100 && pgTail.textTotal === 200 && String(pgTail.text || "").includes("TAIL_MARKER_12345"), JSON.stringify({ off: pgTail.textOffset, total: pgTail.textTotal, text: pgTail.text }));
+  const pgClamp = await T.read_page({ textOffset: -9999, maxText: 50 });
+  check("P2-1: read_page 超大负 textOffset 安全夹紧到 0", pgClamp.textOffset === 0, JSON.stringify({ off: pgClamp.textOffset }));
+
+  const stR = freshState();
+  const radixBtn = el("button", { id: "radix", innerText: "菜单", attrs: { "aria-expanded": "false" }, box: [0, 0, 100, 30] });
+  radixBtn.addEventListener("pointerdown", () => radixBtn.setAttribute("aria-expanded", "true"));
+  stR.page = makePage([radixBtn]);
+  const TR = loadSw(stR);
+  await TR.tab_use({ takeover: true, tabId: 1 });
+  await TR.read_page({});
+  stR.noClickSynthesis = true;
+  const rRadix = await TR.click({ ref: "ref_1" });
+  check("P2-1: Radix pointerdown 引起 aria-expanded 变化即使无 click 合成也判 hit", rRadix.verified === "hit" && /切换了交互|Radix/.test(rRadix.verifyNote || ""), JSON.stringify(rRadix));
+
+  const stM = freshState();
+  const target = el("button", { id: "save", innerText: "保存", box: [10, 10, 80, 30] });
+  const loader = el("div", { id: "loader", attrs: { class: "el-loading-mask is-fullscreen" }, style: { position: "fixed" }, box: [0, 0, 800, 600] });
+  stM.page = makePage([target, loader]);
+  const TM = loadSw(stM);
+  await TM.tab_use({ takeover: true, tabId: 1 });
+  await TM.read_page({});
+  let injectCount = 0;
+  stM.beforeInject = () => {
+    injectCount++;
+    if (injectCount >= 2) loader._style.display = "none";
+  };
+  const rLoader = await TM.click({ ref: "ref_1" });
+  check("P2-1: 瞬态 .el-loading-mask 遮挡退避重试后点击成功", rLoader.verified === "hit" && injectCount >= 2, `injectCount=${injectCount} r=${JSON.stringify(rLoader)}`);
+
+  const stD = freshState();
+  const targetD = el("button", { id: "saveD", innerText: "保存", box: [10, 10, 80, 30] });
+  const modal = el("div", { id: "modal", attrs: { class: "ant-modal-mask" }, style: { position: "fixed" }, box: [0, 0, 800, 600] });
+  stD.page = makePage([targetD, modal]);
+  const TD = loadSw(stD);
+  await TD.tab_use({ takeover: true, tabId: 1 });
+  await TD.read_page({});
+  let modalChecks = 0;
+  stD.beforeInject = () => { modalChecks++; };
+  const modalErr = await throws(() => TD.click({ ref: "ref_1" }), /不可操作（occluded）/);
+  check("P2-1: 非瞬态 .ant-modal-mask 遮挡立刻抛错不空等重试", modalErr.threw && modalErr.match && modalChecks === 2, `modalChecks=${modalChecks}`);
 }
 
 console.log(`\n${failed === 0 ? "\x1b[32m" : "\x1b[31m"}${passed} 通过, ${failed} 失败\x1b[0m\n`);

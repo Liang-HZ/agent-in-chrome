@@ -84,6 +84,9 @@ const REINSTALL_CMD = IS_GIT_CHECKOUT ? "node scripts/install.mjs" : `npx ${PKG_
 const WIN = process.platform === "win32";
 const LAUNCHER = path.join(RUNTIME_DIR, WIN ? "native-host-launcher.bat" : "native-host-launcher.sh");
 const MCP_LAUNCHER = path.join(RUNTIME_DIR, WIN ? "mcp-launcher.bat" : "mcp-launcher.sh");
+const LOCAL_BIN_DIR = path.join(HOME, ".local", "bin");
+const MANAGED_CLI_PATH = path.join(LOCAL_BIN_DIR, "agent-in-chrome");
+const MANAGED_CLI_MARKER = "# agent-in-chrome-managed-cli";
 const WIN_HOST_MANIFEST = path.join(RUNTIME_DIR, `${HOST_NAME}.json`);
 
 const RUNTIME_KEEP_DIRS = new Set(["cli-profile"]);
@@ -881,6 +884,59 @@ function doCrx() {
   ok(`清单: ${CRX_JSON} (v${extVersion()})`);
 }
 
+function doManagedCli() {
+  if (WIN) return;
+  if (MODE === "uninstall") {
+    try {
+      const st = fs.lstatSync(MANAGED_CLI_PATH);
+      if (st.isFile() && fs.readFileSync(MANAGED_CLI_PATH, "utf8").includes(MANAGED_CLI_MARKER)) {
+        fs.unlinkSync(MANAGED_CLI_PATH);
+        ok(`已移除 CLI 入口 ${MANAGED_CLI_PATH}`);
+      }
+    } catch {}
+    return;
+  }
+  if (!IS_GIT_CHECKOUT) return;
+  if (MODE === "check") {
+    try {
+      const st = fs.lstatSync(MANAGED_CLI_PATH);
+      if (st.isFile() && fs.readFileSync(MANAGED_CLI_PATH, "utf8").includes(MANAGED_CLI_MARKER)) {
+        if (!(st.mode & 0o111)) bad(`CLI 入口没有可执行位: ${MANAGED_CLI_PATH}`);
+        else ok(`CLI 入口: ${MANAGED_CLI_PATH}`);
+      }
+    } catch {}
+    return;
+  }
+  if (!fs.existsSync(LOCAL_BIN_DIR)) return;
+  let existing = null;
+  try {
+    existing = fs.lstatSync(MANAGED_CLI_PATH);
+  } catch {}
+  if (existing) {
+    if (!existing.isFile()) {
+      skip(`CLI 入口 ${MANAGED_CLI_PATH} 已存在（非本安装器托管，跳过）`);
+      return;
+    }
+    try {
+      if (!fs.readFileSync(MANAGED_CLI_PATH, "utf8").includes(MANAGED_CLI_MARKER)) {
+        skip(`CLI 入口 ${MANAGED_CLI_PATH} 已存在（非本安装器托管，跳过）`);
+        return;
+      }
+    } catch {
+      skip(`CLI 入口 ${MANAGED_CLI_PATH} 不可读，跳过`);
+      return;
+    }
+  }
+  const binEntry = path.join(ROOT, "bin", "agent-in-chrome.mjs");
+  const body = `#!/bin/sh
+${MANAGED_CLI_MARKER}
+exec ${shq(RUNTIME.command)} ${shq(binEntry)} "$@"
+`;
+  fs.writeFileSync(MANAGED_CLI_PATH, body);
+  fs.chmodSync(MANAGED_CLI_PATH, 0o755);
+  ok(`CLI 入口: ${MANAGED_CLI_PATH}`);
+}
+
 function doMcp() {
   if (MODE === "install") {
     writeLauncher(
@@ -889,10 +945,12 @@ function doMcp() {
       "agent 桌面端不一定把 env 传给 MCP 进程；node 路径和环境都固化在这个 wrapper 里，跟调用方无关。"
     );
     ok(`启动器: ${MCP_LAUNCHER}`);
+    doManagedCli();
   } else if (MODE === "check") {
     if (!fs.existsSync(MCP_LAUNCHER)) bad("MCP 启动器不存在，请重新安装");
     else if (!WIN && !(fs.statSync(MCP_LAUNCHER).mode & 0o111)) bad("MCP 启动器没有可执行位");
     else ok(`启动器: ${MCP_LAUNCHER}`);
+    doManagedCli();
     const missing = SERVER_DEPS.filter((d) => !fs.existsSync(path.join(RUNTIME_DIR, d)));
     if (missing.length) {
       bad(`运行时缺少 server.mjs 依赖的模块：${missing.join(", ")}，跑 ${REINSTALL_CMD} 重装`);
@@ -1066,6 +1124,8 @@ function doLeftovers() {
     if (!fs.existsSync(f)) continue;
     step(`删除日志 ${path.basename(f)}`, () => (fs.unlinkSync(f), ok(`日志已删除 ${f}`)));
   }
+
+  doManagedCli();
 
   const cookies = countFiles(COOKIE_DIR);
   if (cookies && insideDataDir(COOKIE_DIR))

@@ -38,15 +38,16 @@ browser_batch { steps: [
 - `batch` / `close_all` / `screenshot` / `reload_extension` 不能进批。`tabId` 给一次整批生效,步内 `args.tabId` 优先。
 - 安全开关(`revealSecrets` / `confirmSensitive` / `takeover`)**只认写死的布尔 `true`**:字符串 `"true"`、占位符 `{{steps[0].x}}` 一律当场拒(闸在开跑前就按它们判过了,而占位符要到那一步才代入)。要看上一步结果再决定,就拆成两轮。
 
-## 等一个条件 vs 等到了还要取数
+## 等一个条件与取值
 
-`wait_for` 只回答"成立了没有"。**条件成立之后还要读数据、还要按结果分支的,一条 `eval` 就该把等待和取数一起做完**——页内轮询、拿到就返回结构化结果,整件事一次往返。分两次(先 `wait_for` 再 `eval`)等于多一整轮推理,而这一轮里模型什么也没做。
+`browser_wait_for` 不仅判断条件是否成立：**传 `js` 时会直接把求值结果作为 `jsValue` 返回，传 `selector` 时会带回 `matchedText`**，并且超时报错会自动附带等待期间的 `4xx/5xx` 接口异常和控制台报错（`urlContains` 默认只匹配 `origin + pathname`，避免 OAuth 查询串假阳性）。
 
 | 情形 | 用 |
 |---|---|
-| 只要"成立了"这一个信号(接着就点/就填) | `wait_for`,塞进 `batch` 更划算 |
-| 成立之后要取数据、要看数量、要按内容决定下一步 | 一条 `eval` 的 async 轮询 |
-| 不知道在等什么 | `read_page` 的 `settleMs` |
+| 等元素/文本/URL/单表达式就绪（并直接拿 `jsValue` / `matchedText`） | `wait_for`（单次建议 `timeoutMs <= 45000`，塞进 `batch` 更划算） |
+| 成立之后需要复杂多表聚合或按结果分支 | 先 `wait_for` 或一条 `eval` 异步轮询（但不要为简单等+取值手写 `while`/`setTimeout`） |
+| 不知道在等什么 | `read_page` 或 `click` 的 `settleMs` |
+| `batch` 中用 `find` 取元素供下一步 `click` | 给 `find` 传 `minMatches: 1`（缺省时会因空数组在占位符阶段报错） |
 
 模板(`awaitPromise` 默认就是 `true`,直接给这个表达式):
 

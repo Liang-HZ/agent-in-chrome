@@ -187,7 +187,7 @@ check("包含核心的 browser_tab_use", tools.some((t) => t.name === "browser_t
   const b = tools.find((t) => t.name === "browser_batch");
   const d = b?.description || "";
   check("batch 描述给出的是判据，不是场景清单", /single criterion/i.test(d), d.slice(0, 200));
-  check("判据落在「必须先看到前面某步的内容」上", /SEEING/.test(d) && /content/i.test(d), d.slice(0, 320));
+  check("判据落在「必须先看到前面某步的内容」上", /\bSEE\b/.test(d) && /content/i.test(d), d.slice(0, 320));
   check("讲清了「取值」不用切、「判断」才要切", /VALUE/.test(d) && /decision/i.test(d), d.slice(0, 800));
   check(
     "说明判据与工具种类/步数无关（防止再被某个例子定尺度）",
@@ -498,6 +498,20 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
   });
   const bp = parse(badPath.text);
   check("路径不存在时停在那一步", bp.ok === false && bp.failedAt === 2 && bp.ran === 2, badPath.text.slice(0, 160));
+
+  const noPrefix = await callBatch({
+    steps: [{ tool: "scroll", args: { direction: "up" } }],
+  });
+  const np = parse(noPrefix.text);
+  check("P1-2: batch 省略 browser_ 前缀自动补全并成功执行", np.ok === true && np.results?.[0]?.tool === "browser_scroll", noPrefix.text.slice(0, 200));
+
+  const emptyArr = await callBatch({
+    steps: [
+      { tool: "browser_tabs_list", args: {} },
+      { tool: "browser_scroll", args: { ref: "{{steps[0].emptyArr[0].ref}}" } },
+    ],
+  });
+  check("P1-2: 空数组占位符越界给出 minMatches / wait_for 提示", emptyArr.text.includes("未找到匹配元素") || emptyArr.text.includes("空数组") || /matches\[0\]|emptyArr/.test(emptyArr.text), emptyArr.text.slice(0, 220));
   check("报错点名断在哪一层", /steps\[0\]/.test(bp.error || "") && /nothing/.test(bp.error || ""), bp.error);
   check("报错给出那一层的实际结构（键名，不倒数据）", /tabs/.test(bp.error || "") && /count/.test(bp.error || ""), bp.error);
   check("绝不拿 undefined 继续跑", /undefined/.test(bp.error || ""), bp.error);
@@ -2348,13 +2362,18 @@ console.log("\n\x1b[1mJ2. session-end（server 退出通知扩展）\x1b[0m");
       buf = buf.slice(i + 1);
       if (!l) continue;
       try {
-        lines.push(JSON.parse(l));
+        const msg = JSON.parse(l);
+        lines.push(msg);
+        if (msg.type === "call") {
+          c.write(JSON.stringify({ id: msg.id, type: "result", ok: true, data: { connected: true, tabs: [] } }) + "\n");
+        }
       } catch {}
     }
   });
   await new Promise((r) => c.on("connect", r));
   c.write(JSON.stringify({ type: "hello", role: "host", token: TOKEN }) + "\n");
   await new Promise((r) => setTimeout(r, 300));
+  await S.rpc("tools/call", { name: "browser_status", arguments: {} });
 
   S.p.stdin.end();
   const got = await waitFor(() => lines.some((m) => m.type === "session-end"), 5000).then(
@@ -3687,9 +3706,73 @@ console.log("\n\x1b[1mN. 会话身份跨进程重启存活\x1b[0m");
   fs.mkdirSync(pruneDir, { recursive: true });
   fs.writeFileSync(path.join(pruneDir, "session-1-old.json"), JSON.stringify({ pid: 424242, at: 0 }));
   fs.writeFileSync(path.join(pruneDir, "session-2-fresh.json"), JSON.stringify({ pid: 424243, at: Date.now() }));
+  const corruptOld = path.join(pruneDir, "session-corrupt-old.json");
+  const corruptFresh = path.join(pruneDir, "session-corrupt-fresh.json");
+  fs.writeFileSync(corruptOld, "{ broken");
+  fs.utimesSync(corruptOld, new Date(0), new Date(0));
+  fs.writeFileSync(corruptFresh, "{ broken");
   const removed = pruneClaims({ dir: pruneDir, isAlive: () => false });
-  check("清掉主人已死且过期的认领文件", removed === 1, String(removed));
-  check("没过期的不动（避免误删刚重启的会话）", fs.existsSync(path.join(pruneDir, "session-2-fresh.json")));
+  check("清掉主人已死且过期的认领文件及陈旧损坏 JSON", removed === 2 && !fs.existsSync(corruptOld), String(removed));
+  check("没过期的（含新鲜半截 JSON）不动", fs.existsSync(path.join(pruneDir, "session-2-fresh.json")) && fs.existsSync(corruptFresh));
+
+  const { writeJsonAtomic } = await import(pathToFileURL(path.join(ROOT, "mcp", "session-id.mjs")).href);
+  const atomicF = path.join(pruneDir, "atomic-test.json");
+  writeJsonAtomic(atomicF, { ok: 1 });
+  check("writeJsonAtomic 写入合法 JSON 且无残留 .tmp", JSON.parse(fs.readFileSync(atomicF, "utf8")).ok === 1 && !fs.readdirSync(pruneDir).some((n) => n.endsWith(".tmp")));
+
+  {
+    const zeroDir = path.join(TMP, "zero-call-probe");
+    fs.mkdirSync(zeroDir, { recursive: true });
+    const zeroSock = path.join(zeroDir, "t.sock");
+    const zeroTrace = path.join(zeroDir, "traces");
+    const runProbe = (doCall) =>
+      new Promise((resolve) => {
+        const p = spawn(process.execPath, [path.join(ROOT, "mcp", "server.mjs")], {
+          env: {
+            ...process.env,
+            AGENT_IN_CHROME_SOCK: zeroSock,
+            AGENT_IN_CHROME_TRACE_DIR: zeroTrace,
+            AGENT_IN_CHROME_SHOT_DIR: path.join(zeroDir, "shots"),
+            AGENT_IN_CHROME_COOKIE_DIR: path.join(zeroDir, "cookies"),
+            AGENT_IN_CHROME_SESSION_ID: undefined,
+          },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let buf = "";
+        const replies = [];
+        p.stdout.setEncoding("utf8");
+        p.stdout.on("data", (d) => {
+          buf += d;
+          let i;
+          while ((i = buf.indexOf("\n")) >= 0) {
+            const l = buf.slice(0, i).trim();
+            buf = buf.slice(i + 1);
+            if (l) try { replies.push(JSON.parse(l)); } catch {}
+          }
+        });
+        p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }) + "\n");
+        p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
+        if (doCall) {
+          p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "browser_status", arguments: {} } }) + "\n");
+        }
+        const t = setInterval(() => {
+          if (replies.some((r) => r.id === (doCall ? 3 : 2))) {
+            clearInterval(t);
+            p.kill();
+            setTimeout(() => resolve(replies), 150);
+          }
+        }, 25);
+        setTimeout(() => { clearInterval(t); p.kill(); resolve(replies); }, 5000);
+      });
+    await runProbe(false);
+    const afterProbe = fs.readdirSync(zeroDir).filter((n) => /^session-.*\.json$/.test(n));
+    check("P1-5: initialize+tools/list 零调用探测不写任何 session-*.json", afterProbe.length === 0, JSON.stringify(afterProbe));
+
+    await runProbe(true);
+    const afterCall = fs.readdirSync(zeroDir).filter((n) => /^session-.*\.json$/.test(n));
+    const traceFiles = fs.existsSync(zeroTrace) ? fs.readdirSync(zeroTrace) : [];
+    check("P1-5: 首次 tools/call 才写 session-*.json 且 trace 用真实 sessionId 命名", afterCall.length === 1 && traceFiles.some((f) => !f.includes("default") && f.endsWith(".jsonl")), JSON.stringify({ afterCall, traceFiles }));
+  }
 
   {
     const { pruneDeadSocks } = await import("../mcp/token.mjs");

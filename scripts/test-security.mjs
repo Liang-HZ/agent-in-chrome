@@ -956,13 +956,29 @@ console.log("\n\x1b[1mP4-4 Windows 上 CLI/headless 模式可用（0.55.x 的拒
       });
     });
 
-  const win = await runAs("win32", { AGENT_IN_CHROME_LAUNCH: "1", AGENT_IN_CHROME_BIN: "C:\\nope\\chrome.exe" });
-  check("win32 + LAUNCH=1 照常启动（不再拒绝）", win.code === null, `exit=${win.code} ${oneline(win.err, 200)}`);
-  check("拒绝文案不会再出现", !/拒绝启动|不支持 CLI\/headless/.test(win.err), oneline(win.err, 200));
+  const initOnly = await runAs("win32", { AGENT_IN_CHROME_LAUNCH: "1", AGENT_IN_CHROME_BIN: "C:\\nope\\chrome.exe" });
+  check("win32 + LAUNCH=1 照常启动（不再拒绝）", initOnly.code === null, `exit=${initOnly.code} ${oneline(initOnly.err, 200)}`);
+  check("拒绝文案不会再出现", !/拒绝启动|不支持 CLI\/headless/.test(initOnly.err), oneline(initOnly.err, 200));
+  check("懒启动：仅连入不调工具时不触发自启浏览器报错", !/自启浏览器失败/.test(initOnly.err), oneline(initOnly.err, 200));
+
+  const callWin = await new Promise((res) => {
+    const code = `Object.defineProperty(process,'platform',{value:"win32"});import(${JSON.stringify("file:///" + SERVER.replace(/\\/g, "/"))})`;
+    const p = spawn(process.execPath, ["--input-type=module", "-e", code], {
+      env: { ...box.env, AGENT_IN_CHROME_SOCK: box.sock, AGENT_IN_CHROME_LAUNCH: "1", AGENT_IN_CHROME_BIN: "C:\\nope\\chrome.exe" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let err = "";
+    p.stderr.on("data", (d) => (err += d));
+    p.stdout.resume();
+    p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }) + "\n");
+    p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "browser_status", arguments: {} } }) + "\n");
+    const t = setTimeout(() => { p.kill(); res({ code: null, err }); }, 6000);
+    p.on("exit", (c) => { clearTimeout(t); res({ code: c, err }); });
+  });
   check(
-    "起不了浏览器的原因报得出来（点名 BIN，进程不死）",
-    /自启浏览器失败/.test(win.err) && /AGENT_IN_CHROME_BIN|nope/.test(win.err),
-    oneline(win.err, 300)
+    "真正 tools/call 后起不了浏览器的原因报得出来（点名 BIN，进程不死）",
+    callWin.code === null && /自启浏览器失败/.test(callWin.err) && /AGENT_IN_CHROME_BIN|nope/.test(callWin.err),
+    oneline(callWin.err, 300)
   );
 
   const mac = await runAs("darwin", { AGENT_IN_CHROME_LAUNCH: "1" });
@@ -1372,6 +1388,225 @@ console.log("\n\x1b[1mP4-10 confirmSensitive 只认布尔 true\x1b[0m");
   const yes = await up(true);
   check("布尔 true 照旧放行（能力没丢）", !/敏感文件/.test(yes) && /浏览器没连上/.test(yes), oneline(yes, 240));
 
+  S.kill();
+  await sleep(200);
+  box.clean();
+}
+
+console.log("\n\x1b[1mP0-3 / P1-2 / P1-3: fetch 落盘凭据闸、占位符拦截、别名/标量与 localStorage 键名探测\x1b[0m");
+{
+  const JWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+  const box = sandbox("p03-sec");
+  const TOKEN = getToken(box.dir);
+  const EP = bridgeEndpoint(box.sock);
+  const S = mcpServer(box);
+  await S.rpc("initialize", { protocolVersion: "2024-11-05" });
+  await waitFor(async () => {
+    const d = dial(EP);
+    const ok = await Promise.race([d.ready.then(() => true), sleep(300).then(() => false)]);
+    d.c.destroy();
+    return ok;
+  }, 8000);
+
+  const h = dial(EP);
+  await h.ready;
+  await waitFor(() => h.lines.some((m) => m.type === "challenge"), 4000);
+  h.send({ type: "hello", role: "host", pid: 9, token: TOKEN });
+  h.c.on("data", () => {});
+  const seen = [];
+  const pump = setInterval(() => {
+    for (const m of h.lines.filter((x) => x.type === "call" && !x._done)) {
+      m._done = true;
+      seen.push({ tool: m.tool, args: m.args });
+      if (m.tool === "fetch_http" || m.tool === "request_detail") {
+        const u = String(m.args?.url || "");
+        if (/^(file|javascript):/i.test(u.replace(/\s+/g, ""))) {
+          h.send({ id: m.id, type: "result", ok: false, error: "只支持 http/https 协议" });
+          continue;
+        }
+        if (u.includes("evil.test")) {
+          h.send({ id: m.id, type: "result", ok: false, error: "只允许同源请求" });
+          continue;
+        }
+        const payload = m.tool === "fetch_http"
+          ? { ok: true, status: 200, url: "https://a.test/api", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: JWT }), _fromPage: ["body"] }
+          : { url: "https://a.test/api", status: 200, responseBody: `sessionid=8f3a9c1d4b7e2f60a5c8d9e1; jwt=${JWT}`, _fromPage: ["responseBody"] };
+        h.send({ id: m.id, type: "result", ok: true, data: payload });
+      } else if (m.tool === "eval_js") {
+        const expr = String(m.args?.expression || "");
+        const value = /jwtKey/.test(expr)
+          ? [JWT]
+          : /values|entries|stringify\(localStorage\)/.test(expr)
+          ? { token: JWT }
+          : /JSON\.stringify\(Object\.keys/.test(expr)
+          ? JSON.stringify(["theme_preference_v2", "sidebar_collapsed_state", "recent_workspace_filter"])
+          : ["theme_preference_v2", "sidebar_collapsed_state", "recent_workspace_filter", "locale_setting_zh_cn"];
+        h.send({ id: m.id, type: "result", ok: true, data: { value, _fromPage: ["value"] } });
+      } else {
+        h.send({ id: m.id, type: "result", ok: true, data: { ok: true, echo: m.args } });
+      }
+    }
+  }, 30);
+  await sleep(400);
+
+  const outFetch = path.join(box.dir, "fetch-secret.json");
+  const rFetch = await S.rpc("tools/call", { name: "browser_fetch", arguments: { url: "/api", outFile: outFetch } });
+  const tFetch = rFetch?.result?.content?.[0]?.text || "";
+  check("P0-3: browser_fetch 落盘含 JWT 时被凭据闸拒绝（0 字节写盘）", rFetch?.result?.isError === true && /拒绝写入/.test(tFetch) && !fs.existsSync(outFetch), oneline(tFetch, 240));
+
+  const outDet = path.join(box.dir, "detail-secret.json");
+  const rDet = await S.rpc("tools/call", { name: "browser_request_detail", arguments: { requestId: "1", outFile: outDet } });
+  const tDet = rDet?.result?.content?.[0]?.text || "";
+  check("P0-3: browser_request_detail 落盘含 cookie/JWT 时被凭据闸拒绝（0 字节写盘）", rDet?.result?.isError === true && /拒绝写入/.test(tDet) && !fs.existsSync(outDet), oneline(tDet, 240));
+
+  seen.length = 0;
+  await S.rpc("tools/call", { name: "browser_fetch", arguments: { url: "/api", _forOutFile: true } });
+  const lastFetchCall = seen.find((x) => x.tool === "fetch_http");
+  check("P0-3: 外部伪造 _forOutFile:true 被剥离（不跳过内联脱敏）", lastFetchCall && lastFetchCall.args?._forOutFile === undefined, JSON.stringify(lastFetchCall?.args));
+
+  for (const badUrl of ["https://evil.test/x", "file:///etc/passwd", "fi\tle:///etc/passwd", "javascript:alert(1)"]) {
+    const rb = await S.rpc("tools/call", { name: "browser_fetch", arguments: { url: badUrl } });
+    check(`P0-3: browser_fetch 拒绝 ${JSON.stringify(badUrl)}`, rb?.result?.isError === true, oneline(rb?.result?.content?.[0]?.text || "", 200));
+  }
+
+  seen.length = 0;
+  const ph1 = await S.rpc("tools/call", {
+    name: "browser_batch",
+    arguments: {
+      steps: [
+        { tool: "browser_eval", args: { expression: "'/api'" } },
+        { tool: "browser_fetch", args: { url: "{{steps[0].value}}" } },
+      ],
+    },
+  });
+  check("P0-3: batch 计划阶段拒绝 browser_fetch.url 使用占位符（0 下发）", ph1?.result?.isError === true && /不能使用占位符/.test(ph1?.result?.content?.[0]?.text || "") && seen.length === 0, oneline(JSON.stringify(ph1), 240));
+
+  const ph2 = await S.rpc("tools/call", {
+    name: "browser_batch",
+    arguments: {
+      steps: [
+        { tool: "browser_eval", args: { expression: "'1+1'" } },
+        { tool: "browser_wait_for", args: { expression: "{{steps[0].value}}" } },
+      ],
+    },
+  });
+  check("P0-3: batch 计划阶段拒绝 browser_wait_for.expression 使用占位符（0 下发）", ph2?.result?.isError === true && /不能使用占位符/.test(ph2?.result?.content?.[0]?.text || "") && seen.length === 0, oneline(JSON.stringify(ph2), 240));
+
+  seen.length = 0;
+  await S.rpc("tools/call", { name: "browser_read_page", arguments: { maxText: "150" } });
+  await S.rpc("tools/call", { name: "browser_type", arguments: { ref: "ref_1", text: "a", clear: "false" } });
+  const rpCall = seen.find((x) => x.tool === "read_page");
+  const tyCall = seen.find((x) => x.tool === "type_text");
+  check("P1-2: coerceSafeScalars 把 maxText:'150'→150, clear:'false'→false", rpCall?.args?.maxText === 150 && tyCall?.args?.clear === false, JSON.stringify({ rp: rpCall?.args, ty: tyCall?.args }));
+
+  for (const badNum of ["", "   ", "NaN", "Infinity"]) {
+    const rBad = await S.rpc("tools/call", { name: "browser_read_page", arguments: { maxText: badNum } });
+    check(`P1-2: 拒绝非法数字字符串 ${JSON.stringify(badNum)}`, rBad?.result?.isError === true && /需要数字/.test(rBad?.result?.content?.[0]?.text || ""), oneline(JSON.stringify(rBad), 200));
+  }
+  seen.length = 0;
+  await S.rpc("tools/call", { name: "browser_tab_use", arguments: { tabId: 1, takeover: "true" } });
+  const tabCall = seen.find((x) => x.tool === "tab_use");
+  check("P1-2: STRICT_BOOL_KEYS (takeover:'true') 不转布尔 true，保留字符串给严格 === true 拦截", tabCall?.args?.takeover === "true", JSON.stringify(tabCall?.args));
+
+  const okKeys = await S.rpc("tools/call", { name: "browser_eval", arguments: { expression: "JSON.stringify(Object.keys(localStorage))" } });
+  const okKeysTxt = okKeys?.result?.content?.[0]?.text || "";
+  check("P1-3: JSON.stringify(Object.keys(localStorage)) 良性键名列表（>80 字符）正常放行", !/secretsWithheld/.test(okKeysTxt) && okKeysTxt.includes("theme_preference_v2"), oneline(okKeysTxt, 240));
+
+  const jwtKeys = await S.rpc("tools/call", { name: "browser_eval", arguments: { expression: "Object.keys(localStorage) // jwtKey" } });
+  const jwtKeysTxt = jwtKeys?.result?.content?.[0]?.text || "";
+  check("P1-3: Object.keys(localStorage) 若键名自身像 JWT 仍打码", /secretsWithheld/.test(jwtKeysTxt) && !jwtKeysTxt.includes(JWT), oneline(jwtKeysTxt, 240));
+
+  for (const valExpr of ["Object.values(localStorage)", "Object.entries(localStorage)", "JSON.stringify(localStorage)"]) {
+    const rv = await S.rpc("tools/call", { name: "browser_eval", arguments: { expression: valExpr } });
+    const tv = rv?.result?.content?.[0]?.text || "";
+    check(`P1-3: ${valExpr} 仍走完整凭据打码`, /secretsWithheld/.test(tv) && !tv.includes(JWT), oneline(tv, 240));
+  }
+
+  clearInterval(pump);
+  h.c.destroy();
+  S.kill();
+  await sleep(200);
+  box.clean();
+}
+
+{
+  const box = sandbox("obs-wait-expr");
+  const TOKEN = getToken(box.dir);
+  const EP = bridgeEndpoint(box.sock);
+  const cfg = path.join(box.dir, "config.json");
+  fs.writeFileSync(cfg, JSON.stringify({ tools: { profile: "observe" } }));
+  const S = mcpServer(box, { AGENT_IN_CHROME_CONFIG: cfg });
+  await S.rpc("initialize", { protocolVersion: "2024-11-05" });
+  await waitFor(async () => {
+    const d = dial(EP);
+    const ok = await Promise.race([d.ready.then(() => true), sleep(300).then(() => false)]);
+    d.c.destroy();
+    return ok;
+  }, 8000);
+  const h = dial(EP);
+  await h.ready;
+  await waitFor(() => h.lines.some((m) => m.type === "challenge"), 4000);
+  h.send({ type: "hello", role: "host", pid: 9, token: TOKEN });
+  h.c.on("data", () => {});
+  const seen = [];
+  const pump = setInterval(() => {
+    for (const m of h.lines.filter((x) => x.type === "call" && !x._done)) {
+      m._done = true;
+      seen.push(m);
+      h.send({ id: m.id, type: "result", ok: true, data: { ok: true } });
+    }
+  }, 30);
+  await sleep(300);
+
+  const rb = await S.rpc("tools/call", {
+    name: "browser_batch",
+    arguments: { steps: [{ tool: "browser_wait_for", args: { expression: "document.cookie" } }] },
+  });
+  const txt = rb?.result?.content?.[0]?.text || "";
+  check("P1-2: observe 下 batch 里的 wait_for({ expression }) 在计划阶段拦截且 0 下发", rb?.result?.isError === true && /观察/.test(txt) && /什么都没做/.test(txt) && seen.length === 0, oneline(txt, 240));
+
+  clearInterval(pump);
+  h.c.destroy();
+  S.kill();
+  await sleep(200);
+  box.clean();
+}
+
+{
+  const box = sandbox("root-cwd");
+  const S = spawn(process.execPath, [SERVER], {
+    cwd: "/",
+    env: { ...box.env, AGENT_IN_CHROME_SOCK: box.sock },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let buf = "";
+  const pending = new Map();
+  let nextId = 1;
+  S.stdout.setEncoding("utf8");
+  S.stdout.on("data", (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line);
+        const fn = pending.get(msg.id);
+        if (fn) { pending.delete(msg.id); fn(msg); }
+      } catch {}
+    }
+  });
+  const rpc = (method, params) =>
+    new Promise((res) => {
+      const id = nextId++;
+      pending.set(id, res);
+      S.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  await rpc("initialize", { protocolVersion: "2024-11-05" });
+  const r = await rpc("tools/call", { name: "browser_screenshot", arguments: { outFile: "rel.png" } });
+  const txt = r?.result?.content?.[0]?.text || "";
+  check("P1-3: cwd=/ 时拒绝相对 outFile 并要求绝对路径", r?.result?.isError === true && /绝对路径|根目录/.test(txt), oneline(txt, 240));
   S.kill();
   await sleep(200);
   box.clean();

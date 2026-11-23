@@ -16,11 +16,11 @@ description: 用 browser_* 工具驱动用户自己的 Chrome(复用其登录态
 | 知道目标长什么样(文字/选择器) | `find` | `read_page`(贵一个量级) |
 | 摸不清页面结构、要正文 | `read_page` | 逐个 `find` 试 |
 | 只想给新元素拿号 | `refresh_refs` | 再读一次整页 |
-| 批量取数据、只确认一个状态 | 一条 `eval` 在页内 map 完 | 逐元素读页面 |
+| 同源带登录态请求接口 | `fetch`（自带 `HttpOnly` Cookie，支持 `outFile`） | `eval` 里手写 `fetch()` |
+| 批量取数据、读尾部正文 | 一条 `eval` 在页内 map 完 / `read_page` 负 `textOffset` | 逐元素读页面 |
 | 填下拉/勾选/单选/日期/滑块 | `set`(`read_page` 的 `ref_N` 和 `find` 的 `ref_b…`都收;填表就 `read_page` 一次拿全所有 ref 再逐个 set) | `type`(对它们静默无效) |
-| 知道在等什么 | `wait_for`(能塞进 batch) | `read_page` 的 `settleMs` |
-| 等到了还要取数 / 还要按结果分支 | 一条 `eval` 的 async 轮询,等待+取数一次往返 | `wait_for` 之后再 `eval`(白多一轮推理) |
-| 不知道在等什么 | `settleMs` | 固定 sleep(永远不用) |
+| 知道在等什么（含取单个表达式返回值） | `wait_for`（`js` 直接返回 `jsValue`，`selector` 返回 `matchedText`，能塞进 `batch`） | `eval` 里手写 `while`/`setTimeout` 轮询 |
+| 不知道在等什么 | `settleMs`（`read_page` / `click` 均支持） | 固定 sleep(永远不用) |
 | 版式、对齐、遮挡 | `screenshot` | 读文字猜 |
 | 拖滑块/拖放/画布手势 | `batch` 串一列 `cdp` 的 `Input.dispatchMouseEvent` | `eval` 合成事件(`isTrusted` 假,真验证码拒) |
 | 视口/暗色/限速/定位仿真 | `emulate`(回读校验实际视口,有显式 `reset`) | `cdp` 直发 `Emulation.*`(不验证、也没人还原) |

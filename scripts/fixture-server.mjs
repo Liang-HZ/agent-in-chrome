@@ -1351,6 +1351,65 @@ document.getElementById('log').textContent = 'enforced=' + window.__ttEnforced +
   if (url.pathname === "/upload/last") {
     return json(lastUpload || { count: 0, files: [], empty: true });
   }
+  if (url.pathname === "/oauth-login") {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    return res.end(
+      `<!doctype html><meta charset="utf-8"><title>OAuth 登录</title>` +
+        `<body><div id="oauth-state">登录授权中</div>` +
+        `<script>window.fireSlow502 = () => fetch('/api/slow-502').catch(()=>{});</script></body>`
+    );
+  }
+  if (url.pathname === "/api/cors-ok") {
+    res.setHeader("access-control-allow-origin", "*");
+    return json({ ok: true, leaked: "cross-origin-secret-marker" });
+  }
+  if (url.pathname === "/api/slow-502") {
+    await new Promise((r) => setTimeout(r, 40));
+    return json({ error: "bad gateway", marker: "slow-502-marker" }, 502);
+  }
+  if (url.pathname === "/api/big-data") {
+    const sid = (String(req.headers.cookie || "").match(/\bzc_sid=([^;]+)/) || [])[1];
+    const s = sid && AUTH_SESSIONS.get(sid);
+    if (!s) return json({ ok: false, reason: "未登录", marker: "big-data-401" }, 401);
+    const items = Array.from({ length: 4000 }, (_, i) => ({
+      id: i,
+      page: url.searchParams.get("page") || "1",
+      pad: "A".repeat(50),
+    }));
+    return json({ ok: true, user: s.user, page: url.searchParams.get("page") || "1", items, marker: "big-data-320k" });
+  }
+  if (url.pathname === "/redir-external") {
+    res.writeHead(302, { location: `${ALT_BASE}/api/cors-ok` });
+    return res.end();
+  }
+  if (url.pathname === "/radix-and-loader") {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    return res.end(
+      `<!doctype html><meta charset="utf-8"><title>Radix & Loader</title>` +
+        `<body>` +
+        `<button id="radix-btn" aria-expanded="false" style="margin:16px">展开菜单</button>` +
+        `<div id="radix-menu" style="display:none">菜单已展开</div>` +
+        `<button id="masked-btn" style="margin:16px">保存设置</button>` +
+        `<span id="masked-count">0</span>` +
+        `<div id="transient-mask" class="el-loading-mask" style="display:none;position:fixed;inset:0;background:rgba(255,255,255,0.6);z-index:9999">加载中</div>` +
+        `<script>
+          document.getElementById('radix-btn').addEventListener('pointerdown', function() {
+            this.setAttribute('aria-expanded', 'true');
+            document.getElementById('radix-menu').style.display = 'block';
+            this.style.marginLeft = '220px';
+          });
+          document.getElementById('masked-btn').addEventListener('click', function() {
+            const c = document.getElementById('masked-count');
+            c.textContent = String(Number(c.textContent) + 1);
+          });
+          window.showMask = function(ms) {
+            const m = document.getElementById('transient-mask');
+            m.style.display = 'block';
+            setTimeout(() => { m.style.display = 'none'; }, ms || 220);
+          };
+        <\/script></body>`
+    );
+  }
   res.writeHead(404, { "content-type": "text/plain" });
   res.end("not found");
 };

@@ -75,7 +75,7 @@ Agent in Chrome connects an AI agent (Claude Code, Claude Desktop, Trae, Codex, 
 > Requires Node.js 18+ and Chrome 125+ (or Edge / Brave / Vivaldi / any Chromium-based browser). macOS is fully tested; Windows extension mode and CLI/headless mode are both supported (named pipes + registry + `.bat` launcher; CLI-mode process management goes through the PowerShell process table); the Linux path is written but unverified — see [Known limitations](#known-limitations).
 >
 > 18 really is enough, and that's measured: on Node 18.20.8 `check` passes end to end, the MCP server
-> boots and lists all 37 tools. The one exception is CLI mode's `AGENT_IN_CHROME_KEEP=1`, which needs
+> boots and lists all 38 tools. The one exception is CLI mode's `AGENT_IN_CHROME_KEEP=1`, which needs
 > Node's global `WebSocket` — **Node 22+ only**; the default pipe transport works fine on older Node.
 > See [docs/CLI.md](docs/CLI.md).
 
@@ -237,6 +237,7 @@ Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome 
 | Tool | What it does |
 |---|---|
 | `browser_eval` | Evaluate in-page to extract data; results aren't truncated and can go to `outFile` |
+| `browser_fetch` | Same-origin HTTP fetch in the tab context (carries `HttpOnly` cookies, supports `outFile`) |
 | `browser_cdp` | Raw CDP passthrough (escape hatch) |
 | `browser_console` | Console output and page exceptions |
 | `browser_network` | Request list (`type:"api"` filter, `bodyContains` searches response bodies directly) |
@@ -264,7 +265,7 @@ Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome 
 ```
 
 - **`profile` has two settings**, controlling which tools appear in the agent's tool list at all. A tool that's off isn't "disabled" — it **doesn't exist**, so the model never sees it and never reaches for it:
-  - `observe` — read pages, screenshot, inspect network, open its own tabs and navigate them. No clicking, no typing, no credential access — any **parameter** that crosses into the credential or execution surface is refused outright at this level: `revealSecrets`, and `browser_wait_for`'s `js` (which is arbitrary evaluation in the page's main world). **An honest caveat**: navigation itself issues GET requests as you, and on some sites unsubscribe or deactivate links *are* GETs. The whole `tools/list` is about 20 KB at this level (about 36 KB at `full`), which saves tokens on every single request.
+  - `observe` — read pages, screenshot, inspect network, open its own tabs and navigate them. No clicking, no typing, no credential access — any **parameter** that crosses into the credential or execution surface is refused outright at this level: `revealSecrets`, and `browser_wait_for`'s `js` (which is arbitrary evaluation in the page's main world). **An honest caveat**: navigation itself issues GET requests as you, and on some sites unsubscribe or deactivate links *are* GETs. The whole `tools/list` is about 15 KB at this level (about 27 KB at `full`), which saves tokens on every single request.
   - `full` (default) — everything: click/type, `eval` / `cdp` (arbitrary code), cookie import/export (your entire login state), `websocket`, `upload_file`.
   - Older configs using `readonly` / `standard` still work, mapping to `observe` / `full` respectively (`standard` migrates toward the permissive side, so we never silently take away capability you already had).
 - **`disable` / `enable`** turn individual tools off or on on top of the profile (full names, `browser_` prefix). If a tool appears in both, `disable` wins.

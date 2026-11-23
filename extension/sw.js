@@ -9,7 +9,7 @@
 // 所有 browser_* 工具的实现都在这个文件里（工具表见 TOOLS）。
 
 const HOST_NAME = "org.liangai.agent_in_chrome";
-const VERSION = "0.55.5";
+const VERSION = "0.56.0";
 /* 这个 service worker 实例是什么时候起来的（= 磁盘上的代码是什么时候读进来的），见 hello */
 const SW_BOOTED_AT = Date.now();
 /* agent 开的标签页统一收进这一组，跟用户自己的标签页视觉隔离 */
@@ -493,6 +493,46 @@ function cookieDomainKey(d) {
  */
 const cookieGrantCovers = (g, d) => d === g || d.endsWith("." + g);
 
+const PUBLIC_MULTI_SUFFIXES = new Set([
+  "github.io",
+  "gitlab.io",
+  "pages.dev",
+  "workers.dev",
+  "netlify.app",
+  "vercel.app",
+  "herokuapp.com",
+  "appspot.com",
+  "cloudfront.net",
+  "onrender.com",
+]);
+
+function isPublicSuffixLike(domainKey) {
+  const d = cookieDomainKey(domainKey);
+  if (!d) return true;
+  const labels = d.split(".").filter(Boolean);
+  if (labels.length < 2) return true;
+  if (
+    labels.length === 2 &&
+    labels[1].length === 2 &&
+    /^(com|net|org|gov|edu|ac|co|mil|ne|or|go|gr|ad)$/.test(labels[0])
+  ) {
+    return true;
+  }
+  return PUBLIC_MULTI_SUFFIXES.has(d);
+}
+
+function cookieSentToHost(cookie, targetHost) {
+  const h = cookieDomainKey(targetHost);
+  if (!h) return false;
+  const rawDomain = String(cookie?.domain || "");
+  const d = cookieDomainKey(rawDomain);
+  if (!d) return false;
+  if (cookie?.hostOnly === true) return d === h;
+  if (d === h || d.endsWith("." + h)) return true;
+  if (rawDomain.startsWith(".") && !isPublicSuffixLike(d) && h.endsWith("." + d)) return true;
+  return false;
+}
+
 /*
  * 敏感域：只给一次性授权，永不进长期名单。
  *
@@ -644,7 +684,7 @@ async function cookieLoanGate(cookies, sid) {
     tooMany
       ? `凭据借出被拒：这次要导出 ${missing.length} 个域的登录态明文，一次申请不了这么多（上限 ${ASK_PER_CALL_MAX} 个）。` +
         `一次点击授权掉整个浏览器的登录态，正是这道闸首先要防的事，所以没有「全部允许」这个选项。` +
-        `涉及的域列在下面，挑出你这次任务真正需要的那几个，用 domains 参数点名再重来：` +
+        `涉及的域列在下面，挑出你这次任务真正需要的那几个（或直接传入实际访问的具体子域名，如 app.example.com——祖先域 SSO cookie 会自动随同匹配），用 domains 参数点名再重来：` +
         `${shown.join("、")}${more}。`
       : `凭据借出被拒：${shown.join("、")}${more} 不在用户的授权名单里，一条 cookie 都没有导出。` +
         `cookie 明文等价于可直接冒用的完整登录态，所以默认拒绝，授权只能由用户本人点。` +
@@ -2495,6 +2535,8 @@ chrome.tabs.onCreated.addListener(async (tab) => {
 });
 
 const BODY_MAX = 200_000;
+const HARD_DETAIL_BODY = 5_000_000;
+const HARD_FETCH_MAX = 10_000_000;
 const AUTO_BODY_TYPES = new Set(["XHR", "Fetch", "EventSource", "WebSocket"]);
 const RAW_HEADERS_WAIT_MS = 250;
 
@@ -2555,6 +2597,64 @@ function bodyRedactNote(hits) {
   if (!hits.length) return null;
   const names = [...new Set(hits)].slice(0, 8).join("、");
   return `报文体里 ${hits.length} 处凭据已打码（${names}）。确需原文传 revealSecrets:true——那份别外发。`;
+}
+
+function redactText(str) {
+  if (typeof str !== "string" || !str) return String(str || "");
+  let out = str;
+  out = out.replace(/((?:Proxy-)?Authorization\s*:\s*)([^\r\n]+)/gi, (_, pre, v) => `${pre}<已打码 ${v.length} 字符>`);
+  out = out.replace(/((?:Set-)?Cookie\s*:\s*)([^\r\n]+)/gi, (_, pre, v) => `${pre}<已打码 ${v.length} 字符>`);
+  out = out.replace(
+    /\b(Bearer|Basic)\s+([A-Za-z0-9\-._~+/=]{4,})/gi,
+    (_, scheme, tok) => `${scheme} <已打码 ${tok.length} 字符>`
+  );
+  out = redactBody(out, false).text;
+  return out;
+}
+
+const SECRET_QUERY_KEY =
+  /^(?:token|access_token|refresh_token|id_token|auth|secret|api[-_]?key|password|session|sid|ticket|sig|signature|code)$/i;
+
+function redactUrlQuery(rawUrl) {
+  const s = String(rawUrl || "");
+  try {
+    const u = new URL(s);
+    for (const [k, v] of [...u.searchParams.entries()]) {
+      if (SECRET_HEADER.test(k) || SECRET_QUERY_KEY.test(k) || redactText(v) !== v) {
+        u.searchParams.set(k, "[REDACTED]");
+      }
+    }
+    const out = (u.origin + u.pathname + u.search + u.hash).replace(/%5BREDACTED%5D/g, "[REDACTED]");
+    return out.length > 120 ? out.slice(0, 120) + "…" : out;
+  } catch {
+    const out = redactText(s);
+    return out.length > 120 ? out.slice(0, 120) + "…" : out;
+  }
+}
+
+function matchWaitUrl(rawUrl, needle) {
+  const raw = String(rawUrl || "");
+  const n = String(needle || "");
+  if (!n) return { matched: true, inQueryOnly: null };
+  if (/[?&=#]/.test(n)) return { matched: raw.includes(n), inQueryOnly: null };
+  let base;
+  let queryDecoded = "";
+  try {
+    const u = new URL(raw);
+    base = u.origin + u.pathname;
+    try {
+      queryDecoded = decodeURIComponent(u.search || "");
+    } catch {
+      queryDecoded = u.search || "";
+    }
+  } catch {
+    const idx = raw.search(/[?#]/);
+    base = idx >= 0 ? raw.slice(0, idx) : raw;
+    queryDecoded = idx >= 0 ? raw.slice(idx) : "";
+  }
+  if (base.includes(n)) return { matched: true, inQueryOnly: null };
+  const inQuery = raw.includes(n) || queryDecoded.includes(n);
+  return { matched: false, inQueryOnly: inQuery ? base : null };
 }
 
 const WS_FRAME_MAX = 200;
@@ -4060,6 +4160,7 @@ function pageAgent(op, arg) {
     return {
       code: "occluded",
       msg: blocker ? `被 ${desc(blocker)} 挡住` : sawAny ? "命中的是别的元素" : "该位置命中不到任何元素（可能整块区域被裁掉了）",
+      blockerClass: blocker ? String((blocker.getAttribute && blocker.getAttribute("class")) || blocker.className || "") : "",
       scrolled,
     };
   };
@@ -4180,6 +4281,31 @@ function pageAgent(op, arg) {
       w.fn = null;
     };
 
+    const snapState = (target) => {
+      try {
+        if (!target) return null;
+        return {
+          expanded: target.getAttribute?.("aria-expanded") ?? null,
+          state: target.getAttribute?.("data-state") ?? null,
+          selected: target.getAttribute?.("aria-selected") ?? null,
+          checked: target.getAttribute?.("aria-checked") ?? null,
+          pressed: target.getAttribute?.("aria-pressed") ?? null,
+          open: typeof target.hasAttribute === "function" ? target.hasAttribute("open") : false,
+        };
+      } catch {
+        return null;
+      }
+    };
+    const countPopups = () => {
+      try {
+        return document.querySelectorAll(
+          '[role="listbox"],[role="menu"],[role="dialog"],[data-radix-popper-content-wrapper],[data-state="open"]'
+        ).length;
+      } catch {
+        return 0;
+      }
+    };
+
     if (A.arm) {
       detach();
       w.armed = true;
@@ -4187,6 +4313,8 @@ function pageAgent(op, arg) {
       w.elsewhere = [];
       const el = (W.__aicRefs || [])[Number(A.idx) - 1] || null;
       if (!el) return { ok: false };
+      w.beforeState = snapState(el);
+      w.beforePopups = countPopups();
       const fn = (e) => {
         if (!w.armed || w.onTarget.length >= 8) return;
         w.onTarget.push(e && e.type);
@@ -4202,8 +4330,25 @@ function pageAgent(op, arg) {
     }
 
     w.armed = false;
+    let stateChanged = false;
+    if (w.beforeState && w.el) {
+      const afterState = snapState(w.el);
+      if (afterState) {
+        for (const k of ["expanded", "state", "selected", "checked", "pressed", "open"]) {
+          if (afterState[k] !== w.beforeState[k]) {
+            stateChanged = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!stateChanged && typeof w.beforePopups === "number" && countPopups() > w.beforePopups) {
+      stateChanged = true;
+    }
+    w.beforeState = null;
+    w.beforePopups = 0;
     detach();
-    const out = { ok: true, onTarget: w.onTarget.slice(), elsewhere: w.elsewhere.slice(), url: location.href };
+    const out = { ok: true, onTarget: w.onTarget.slice(), elsewhere: w.elsewhere.slice(), url: location.href, stateChanged };
     w.onTarget = [];
     w.elsewhere = [];
     return out;
@@ -4235,7 +4380,7 @@ function pageAgent(op, arg) {
     const res = actionable(el, !!A.force);
     const rb = box(el);
     const nowBox = [Math.round(rb.x), Math.round(rb.y), Math.round(rb.w), Math.round(rb.h)];
-    if (!res.ok) return { error: failMsg(A.ref, el, res), code: res.code, box: nowBox };
+    if (!res.ok) return { error: failMsg(A.ref, el, res), code: res.code, blockerClass: res.blockerClass || "", box: nowBox };
 
     const chain = frameChain(res.x, res.y, !A.force);
     if (chain.blocked) {
@@ -4578,7 +4723,7 @@ function pageAgent(op, arg) {
   const wantText = Number(A.maxText);
   const maxText = Math.max(0, Number.isFinite(wantText) ? wantText : 20000);
   const wantTextOff = isTopFrame ? Number(A.textOffset) : 0;
-  const textOffset = Math.max(0, Number.isFinite(wantTextOff) ? wantTextOff : 0);
+  const rawTextOff = Number.isFinite(wantTextOff) ? Math.trunc(wantTextOff) : 0;
   const textRoot = containerSel ? containerEl : document.body;
   let raw = "";
   try {
@@ -4591,6 +4736,7 @@ function pageAgent(op, arg) {
       if (t.length >= 2) raw = raw.split(t).join(`（可编辑的凭据字段，${t.length} 字符，值已隐去）`);
     }
   } catch {}
+  const textOffset = rawTextOff < 0 ? Math.max(0, raw.length + rawTextOff) : Math.max(0, rawTextOff);
   return {
     ...base,
     scroll: {
@@ -4607,7 +4753,7 @@ function pageAgent(op, arg) {
     ...(containerInvalid ? { containerInvalid: true } : {}),
     text: raw.slice(textOffset, textOffset + maxText),
     textTotal: raw.length,
-    ...(textOffset ? { textOffset } : {}),
+    ...(textOffset || rawTextOff < 0 ? { textOffset } : {}),
     textTruncated: raw.length > textOffset + maxText,
   };
 }
@@ -5124,6 +5270,12 @@ async function cdpClearHit(tabId, mark, { sessionId = null } = {}) {
   }).catch(() => {});
 }
 
+function isTransientLoaderText(str) {
+  return /\b(?:el-loading-mask|el-loading-spinner|ant-spin|ant-spin-spinning|loading-mask|loading-spinner)\b|aria-busy=["']?true/i.test(
+    String(str || "")
+  );
+}
+
 async function cdpResolveNode(tabId, handle, { force = false, label = null } = {}) {
   const h = typeof handle === "number" ? { backendNodeId: handle, targetId: null } : handle;
   const backendNodeId = h.backendNodeId;
@@ -5183,6 +5335,7 @@ async function cdpResolveNode(tabId, handle, { force = false, label = null } = {
     );
   }
   if (!force) {
+    await new Promise((s) => setTimeout(s, SETTLE_GAP_MS));
     const again = await cdpCenter(tabId, backendNodeId, { sessionId });
     if (again && (Math.abs(again.x - c.x) > 2 || Math.abs(again.y - c.y) > 2)) {
       await new Promise((s) => setTimeout(s, SETTLE_GAP_MS));
@@ -5202,7 +5355,13 @@ async function cdpResolveNode(tabId, handle, { force = false, label = null } = {
   }
 
   const hitCtx = { sessionId };
-  const hit = force ? { ok: true } : await cdpHitCheck(tabId, backendNodeId, c.x, c.y, hitCtx, { sessionId });
+  let hit = force ? { ok: true } : await cdpHitCheck(tabId, backendNodeId, c.x, c.y, hitCtx, { sessionId });
+  if (!force && !hit.ok && hit.kind !== "nohit" && isTransientLoaderText(hit.blocker)) {
+    for (let lr = 0; lr < 2 && !hit.ok && hit.kind !== "nohit" && isTransientLoaderText(hit.blocker); lr++) {
+      await new Promise((s) => setTimeout(s, 250));
+      hit = await cdpHitCheck(tabId, backendNodeId, c.x, c.y, hitCtx, { sessionId });
+    }
+  }
   if (!hit.ok && hit.kind === "nohit") {
     if (!vp) vp = await cdpViewport(tabId, { sessionId });
     const outside = vp && (c.x < 0 || c.y < 0 || c.x >= vp.w || c.y >= vp.h);
@@ -5226,7 +5385,13 @@ async function cdpResolveNode(tabId, handle, { force = false, label = null } = {
   }
   if (!force && ownerBackendNodeId != null) {
     const oc = await cdpCenter(tabId, ownerBackendNodeId);
-    const ohit = oc ? await cdpHitCheck(tabId, ownerBackendNodeId, oc.x, oc.y) : null;
+    let ohit = oc ? await cdpHitCheck(tabId, ownerBackendNodeId, oc.x, oc.y) : null;
+    if (oc && ohit && !ohit.ok && ohit.kind !== "nohit" && isTransientLoaderText(ohit.blocker)) {
+      for (let lr = 0; lr < 2 && ohit && !ohit.ok && ohit.kind !== "nohit" && isTransientLoaderText(ohit.blocker); lr++) {
+        await new Promise((s) => setTimeout(s, 250));
+        ohit = await cdpHitCheck(tabId, ownerBackendNodeId, oc.x, oc.y);
+      }
+    }
     if (oc && ohit && !ohit.ok && ohit.kind !== "nohit") {
       throw new Error(
         `不可操作（occluded）：${shown} <${tag}> ${name} 本身在那个跨进程 iframe 里没被挡，` +
@@ -5746,6 +5911,7 @@ async function resolveRef(tabId, ref, { force = false, label = null } = {}) {
   let r = null;
   let moveFrom = null;
   let moveTo = null;
+  let loaderRetries = 0;
   for (let attempt = 0; ; attempt++) {
     try {
       r = await inFrame(tabId, p.frameId, pageAgent, ["resolve", { ref: shown, idx: p.idx, force: !!force }]);
@@ -5757,6 +5923,11 @@ async function resolveRef(tabId, ref, { force = false, label = null } = {}) {
     }
     if (!r) {
       throw new Error(`${shown} 所在的帧没有返回结果，可能刚刚导航或被移除。重新 browser_read_page。`);
+    }
+    if (!force && r.code === "occluded" && loaderRetries < 2 && (isTransientLoaderText(r.error) || isTransientLoaderText(r.blockerClass))) {
+      loaderRetries++;
+      await new Promise((s) => setTimeout(s, 250));
+      continue;
     }
     if (force || !r.box) break;
 
@@ -5816,7 +5987,11 @@ async function resolveRef(tabId, ref, { force = false, label = null } = {}) {
     );
   }
   if (!force && viaParent) {
-    const blocker = await crossFrameHitCheck(tabId, p.frameId, p.idx, x, y, chainOf(geoUsed, p.frameId));
+    let blocker = await crossFrameHitCheck(tabId, p.frameId, p.idx, x, y, chainOf(geoUsed, p.frameId));
+    for (let lr = 0; lr < 2 && blocker && isTransientLoaderText(blocker); lr++) {
+      await new Promise((s) => setTimeout(s, 250));
+      blocker = await crossFrameHitCheck(tabId, p.frameId, p.idx, x, y, chainOf(geoUsed, p.frameId));
+    }
     if (blocker) {
       throw new Error(
         `不可操作（occluded）：${shown} <${r.tag}> ${r.name} 在跨源 iframe（${r.frameUrl || "地址未知"}）里，` +
@@ -6062,7 +6237,16 @@ async function requireTarget(sid, tabId) {
     if (owner === sid) return id;
     if (owner !== undefined)
       throw new Error(`标签页 ${id} 归另一个 agent 会话（${owner}）管，别去抢。用 browser_new_tab 开自己的。`);
+    const liveTab = await chrome.tabs.get(id).catch(() => null);
     const held = heldTabs(sid);
+    if (liveTab) {
+      throw new Error(
+        `标签页 ${id} 不在本会话持有的标签页里（它是用户当前开着的标签页，${liveTab.url || ""}），什么都没做。` +
+          `默认请用 browser_new_tab({url: ${JSON.stringify(liveTab.url || "")}}) 开副本；` +
+          `仅在用户明确要求操作这张现有页时调 browser_tab_use({tabId: ${id}, takeover: true}) 接管。` +
+          (held.length ? `\n本会话现在持有 ${held.length} 个：\n${listTabs(held)}` : "")
+      );
+    }
     throw new Error(
       `标签页 ${id} 不在本会话持有的标签页里（可能已经关掉或放开了），什么都没做。` +
         (held.length
@@ -6888,6 +7072,12 @@ async function clickVerified(tabId, frameId, idx, x, y, opts = {}) {
   }
   const leftClick = (opts.button || "left") === "left";
   if (hitTarget && leftClick && !onTarget.includes("click")) {
+    if (seen.stateChanged === true) {
+      return markEventsSeen({
+        verified: "hit",
+        verifyNote: "目标响应了 pointerdown 并切换了交互/浮层状态（未产生 click，常见于 Radix 等组件）。",
+      });
+    }
     throw new Error(
       `按下落在了目标上，但浏览器没有合成 click 事件——按下和抬起之间目标动了，页面不会把它当成一次点击。` +
         `页面**没有**按你的意图被操作。等它停稳再点（browser_wait_for 的 js 参数），` +
@@ -7942,6 +8132,76 @@ async function scanDialogsDiff(tabId, url) {
 
 // ------------------------------------------------------------------- 工具集
 
+function couldBeUninvokedFunction(expr) {
+  let s = String(expr || "").trim();
+  for (;;) {
+    const before = s;
+    s = s.replace(/^\s*(?:\/\/[^\n]*\n?|\/\*[\s\S]*?\*\/\s*)+/, "").trim();
+    if (s.startsWith("(") && s.endsWith(")")) {
+      let depth = 0;
+      let inStr = null;
+      let esc = false;
+      let wrapsAll = true;
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (esc) {
+          esc = false;
+          continue;
+        }
+        if (inStr) {
+          if (ch === "\\") esc = true;
+          else if (ch === inStr) inStr = null;
+          continue;
+        }
+        if (ch === "'" || ch === '"' || ch === "`") {
+          inStr = ch;
+          continue;
+        }
+        if (ch === "(") depth++;
+        else if (ch === ")") {
+          depth--;
+          if (depth === 0 && i < s.length - 1) {
+            wrapsAll = false;
+            break;
+          }
+        }
+      }
+      if (wrapsAll && depth === 0) s = s.slice(1, -1).trim();
+    }
+    if (s === before) break;
+  }
+  const noAsync = s.replace(/^async\s+/, "");
+  if (noAsync.startsWith("(")) {
+    let depth = 0;
+    let inStr = null;
+    let esc = false;
+    let closeIdx = -1;
+    for (let i = 0; i < noAsync.length; i++) {
+      const ch = noAsync[i];
+      if (esc) { esc = false; continue; }
+      if (inStr) {
+        if (ch === "\\") esc = true;
+        else if (ch === inStr) inStr = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === "`") { inStr = ch; continue; }
+      if (ch === "(") depth++;
+      else if (ch === ")") {
+        depth--;
+        if (depth === 0) { closeIdx = i; break; }
+      }
+    }
+    if (closeIdx > 0) {
+      const rest = noAsync.slice(closeIdx + 1).trim();
+      return rest.startsWith("=>");
+    }
+  }
+  if (/^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(s)) return true;
+  if (/^(?:async\s+)?function\b/.test(s)) return true;
+  if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(s)) return true;
+  return false;
+}
+
 const TOOLS = {
   // 报本会话现在持有哪些标签页、连接状态，以及别的会话手上占着哪些页。
   async status(_args, sid) {
@@ -8014,19 +8274,35 @@ const TOOLS = {
     const s = sess(sid);
     const mine = new Set(heldTabs(sid).map((t) => t.tabId));
     const list = tabs
-      .map((t) => ({
-        tabId: t.id,
-        windowId: t.windowId,
-        title: t.title || "",
-        url: t.url || "",
-        active: !!t.active,
-        // 本会话持有的（可能不止一个）
-        isTarget: mine.has(t.id),
-        // 用户自己拖进本会话标签组的 = 明确授权，可以直接 tab_use
-        inMyGroup: s.groupId != null && t.groupId === s.groupId,
-        // 已经归别的会话管的标签页，别去抢
-        ownedByOther: tabOwner.has(t.id) && tabOwner.get(t.id) !== sid,
-      }))
+      .map((t) => {
+        const isMe = mine.has(t.id);
+        const isInMyGroup = s.groupId != null && t.groupId === s.groupId;
+        const isOther = tabOwner.has(t.id) && tabOwner.get(t.id) !== sid;
+        return {
+          tabId: t.id,
+          windowId: t.windowId,
+          title: t.title || "",
+          url: t.url || "",
+          active: !!t.active,
+          // 本会话持有的（可能不止一个）
+          isTarget: isMe,
+          ownedByMe: isMe,
+          usableDirectly: isMe,
+          // 用户自己拖进本会话标签组的 = 明确授权，可以直接 tab_use
+          inMyGroup: isInMyGroup,
+          // 已经归别的会话管的标签页，别去抢
+          ownedByOther: isOther,
+          ...(isMe
+            ? {}
+            : {
+                claimHint: isOther
+                  ? "归另一个会话持有，不要操作"
+                  : isInMyGroup
+                    ? "已在你的标签组中，需先 browser_tab_use({tabId}) 接管"
+                    : "用户自己的标签页：默认请用 browser_new_tab({url}) 开副本；仅在用户明确要求操作这张页时调 browser_tab_use({tabId, takeover: true})",
+              }),
+        };
+      })
       .filter(
         (t) =>
           !needle ||
@@ -8326,6 +8602,7 @@ const TOOLS = {
             closedCount: 0,
             releasedCount: 0,
             blocked: "mixed-tasks",
+            warning: "本次未关闭任何标签页（closedCount=0）：存在多任务标签页，请带上 label 或使用 browser_close_tab 逐页关闭",
             tasks: [...byTask.entries()].map(([k, v]) => ({
               label: k,
               tabCount: v.length,
@@ -8413,12 +8690,9 @@ const TOOLS = {
     let cookies = Array.isArray(res?.cookies) ? res.cookies : [];
     // 归一化和「一条授权覆不覆盖某个域」都用闸那边的同一份实现——两处口径必须一致
     // （cookieDomainKey / cookieGrantCovers 的头注释各自说过一遍），手抄一份迟早分叉
-    const want = Array.isArray(domains) ? domains.map(cookieDomainKey) : null;
+    const want = Array.isArray(domains) ? domains.map(cookieDomainKey).filter(Boolean) : null;
     if (want && want.length) {
-      cookies = cookies.filter((c) => {
-        const d = cookieDomainKey(c.domain);
-        return want.some((w) => cookieGrantCovers(w, d));
-      });
+      cookies = cookies.filter((c) => want.some((w) => cookieSentToHost(c, w)));
     }
     const domainCount = {};
     for (const c of cookies) domainCount[c.domain] = (domainCount[c.domain] || 0) + 1;
@@ -8648,7 +8922,7 @@ const TOOLS = {
     const wantTx = Number(maxText);
     const maxTx = Math.max(0, Number.isFinite(wantTx) ? wantTx : 20000);
     const wantTxOff = Number(textOffset);
-    const txOff = Math.max(0, Number.isFinite(wantTxOff) ? wantTxOff : 0);
+    const txOff = Number.isFinite(wantTxOff) ? Math.trunc(wantTxOff) : 0;
     const containerSel = typeof container === "string" && container.trim() ? container.trim() : "";
     const nonce = frameNonce();
     const res = await inAllFrames(tabId, pageAgent, [
@@ -8776,7 +9050,8 @@ const TOOLS = {
       }
       text += seg;
     }
-    const topLeft = Math.max(0, topTotal - txOff - topText.length);
+    const effOff = Number(top.textOffset) || 0;
+    const topLeft = Math.max(0, topTotal - effOff - topText.length);
     const textTruncated = maxTx ? topLeft > 0 || txDropped.length > 0 : false;
     const textTotal = topTotal;
     const textHint = !maxTx
@@ -8785,8 +9060,8 @@ const TOOLS = {
         : ""
       : textTruncated
         ? (topLeft > 0
-            ? `顶层正文共 ${topTotal} 字符，这次给了从 ${txOff} 起的 ${topText.length} 个，还剩 ${topLeft} 个：` +
-              `续读把 textOffset 设成 ${txOff + topText.length}（textOffset 只作用于顶层帧）。`
+            ? `顶层正文共 ${topTotal} 字符，这次给了从 ${effOff} 起的 ${topText.length} 个，还剩 ${topLeft} 个：` +
+              `续读把 textOffset 设成 ${effOff + topText.length}（textOffset 只作用于顶层帧）。`
             : `顶层正文已经给全了（${topTotal} 字符）。`) +
           (txDropped.length
             ? `iframe ${txDropped.join("、")} 的正文这次一个字都没给（额度不够）——它不随 textOffset 续读，` +
@@ -8872,7 +9147,7 @@ const TOOLS = {
       frames: frameInfo.length ? frameInfo : undefined,
       text,
       textTotal,
-      ...(txOff ? { textOffset: txOff } : {}),
+      ...(effOff || txOff < 0 ? { textOffset: effOff } : {}),
       textTruncated,
       ...(textHint ? { textHint } : {}),
       // 这些同级字段的内容整个是**网页自己写的**：正文、标题、元素的可访问名/标签、
@@ -8906,7 +9181,7 @@ const TOOLS = {
   // 按文字找元素：给几个候选 ref，而不是把整页倾倒出来。搜索走 CDP 的 DOM.performSearch
   // （文本 / CSS 选择器 / XPath 都认，**穿 iframe、穿 shadow DOM、没有元素数上限**），
   // 只对命中的那几个再去算坐标和可访问名。返回 ref_b<backendNodeId>，句柄和节点同生命周期。
-  async find({ query, role, limit = 8, maxCandidates = 60, container, settleMs, tabId: wantTab } = {}, sid) {
+  async find({ query, role, limit = 8, maxCandidates = 60, minMatches = 0, container, settleMs, tabId: wantTab } = {}, sid) {
     const q = String(query ?? "").trim();
     const wantRole = String(role ?? "").trim();
     if (!q && !wantRole) throw new Error("需要 query（要找的文字）或 role（如 button / link / textbox）之一。");
@@ -9122,6 +9397,12 @@ const TOOLS = {
     kept.sort((a, b) => a._tier - b._tier || b._s - a._s);
     const lim = Math.max(1, Math.min(50, Number(limit) || 8));
     const out = kept.slice(0, lim).map(({ _s, _tier, _byRole, _bn, ...rest }) => rest);
+    const minNeed = Math.max(0, Math.floor(Number(minMatches) || 0));
+    if (minNeed > 0 && out.length < minNeed) {
+      throw new Error(
+        `未找到匹配元素（期望至少 ${minNeed} 个，实际 ${out.length} 个）：query=${JSON.stringify(q || null)} role=${JSON.stringify(wantRole || null)}`
+      );
+    }
     const roleFellBack = !!wantRole && kept.length > 0 && kept[0]._tier > 0;
     const tab = await chrome.tabs.get(tabId).catch(() => null);
 
@@ -9358,7 +9639,7 @@ const TOOLS = {
    * activeDialog 兜住——工具描述里写明了这一点。
    */
   async click(
-    { ref, selector, x, y, button = "left", clickCount = 1, modifiers, force = false, tabId: wantTab } = {},
+    { ref, selector, x, y, button = "left", clickCount = 1, modifiers, force = false, settleMs, tabId: wantTab } = {},
     sid
   ) {
     const tabId = await withTarget(sid, wantTab);
@@ -9386,11 +9667,33 @@ const TOOLS = {
         if (!cleaned && hitCtx?.mark)
           await cdpClearHit(tabId, hitCtx.mark, { sessionId: hitCtx.sessionId || null }).catch(() => {});
       }
+      const wantSettle = Math.min(DOM_SETTLE_MAX_MS, Math.max(0, Number(settleMs) || 0));
+      let settle = null;
+      let settleNote = null;
+      if (wantSettle > 0) {
+        try {
+          settle = await settleDom(tabId, wantSettle);
+        } catch (e) {
+          settleNote = `沉降等待已降级（可能触发了导航或上下文销毁）：${String(e?.message || e)}`;
+        }
+      }
       const dlg = await scanDialogsDiff(tabId);
       return {
         clicked: what,
         at: [cx, cy],
         ...info,
+        ...(settle
+          ? {
+              settleMs: wantSettle,
+              waitedMs: settle.waitedMs,
+              ...(settle.settled
+                ? {}
+                : {
+                    settleWarning: `等到预算见底 DOM 还在变${settle.noisyFrames?.length ? `（${settle.noisyFrames.join("、")}）` : ""}。`,
+                  }),
+            }
+          : {}),
+        ...(settleNote ? { settleNote } : {}),
         ...(dlg?.active
           ? {
               ...(dlg.appeared ? { dialogAppeared: true } : {}),
@@ -9862,6 +10165,29 @@ const TOOLS = {
     } else if (r.type === "undefined") {
       out.hint = "表达式返回 undefined。要取值记得让最后一条语句是表达式（别用 const x = …，直接写 x）。";
     } else if (r.type === "function" || (r.type === "object" && value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0)) {
+      let isFn = r.type === "function";
+      if (!isFn && couldBeUninvokedFunction(expression)) {
+        let probeObjId = null;
+        try {
+          const r2 = await cdp(tabId, "Runtime.evaluate", {
+            expression: String(expression),
+            returnByValue: false,
+            awaitPromise: false,
+            userGesture: false,
+          });
+          probeObjId = r2?.result?.objectId || null;
+          if (r2?.result?.type === "function") isFn = true;
+        } catch {
+        } finally {
+          if (probeObjId) cdp(tabId, "Runtime.releaseObject", { objectId: probeObjId }).catch(() => {});
+        }
+      }
+      if (isFn) {
+        throw new Error(
+          "expression 求值结果是一个未被调用的函数对象（如 `() => ...`）。" +
+            "请改成立即执行表达式 `(() => { ... })()`，或直接写求值表达式，不要只传函数定义。"
+        );
+      }
       out.hint =
         "返回值序列化后是空对象 {}。DOM 节点、NodeList 项、Map/Set、函数这类宿主对象都会变成 {}。" +
         "改成返回可 JSON 化的数据，例如 el.textContent、[...nodes].map(n => n.id)。";
@@ -10157,12 +10483,258 @@ const TOOLS = {
     };
   },
 
+  // 在当前已登录标签页上下文中发起同源 HTTP 请求（自动携带 HttpOnly Cookie）
+  async fetch_http(
+    {
+      url,
+      method = "GET",
+      query,
+      headers,
+      json,
+      body,
+      maxBody,
+      timeoutMs = 30000,
+      redirect = "follow",
+      revealSecrets = false,
+      _forOutFile = false,
+      tabId: wantTab,
+    } = {},
+    sid
+  ) {
+    if (!url || typeof url !== "string" || !url.trim()) {
+      throw new Error("需要 url（同源绝对地址或以 / 开头的相对路径）");
+    }
+    if (json !== undefined && body !== undefined) {
+      throw new Error("json 和 body 不能同时传，二选一");
+    }
+    const m = String(method || "GET").toUpperCase().trim();
+    if (!["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].includes(m)) {
+      throw new Error(`不支持的 HTTP method: ${method}`);
+    }
+    const redirMode = redirect === "error" ? "error" : redirect === "follow" || redirect === undefined ? "follow" : null;
+    if (!redirMode) throw new Error(`redirect 只支持 "follow" 或 "error"，收到 ${JSON.stringify(redirect)}`);
+
+    assertNavigable(url);
+    const tabId = await withTarget(sid, wantTab);
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const tabUrl = tab?.url || "";
+    assertNavigable(tabUrl);
+    let tabParsed;
+    try {
+      tabParsed = new URL(tabUrl);
+    } catch {
+      throw new Error(`当前标签页地址不是有效页面: ${tabUrl}`);
+    }
+    if (tabParsed.protocol !== "http:" && tabParsed.protocol !== "https:") {
+      throw new Error(`browser_fetch 仅支持在 http/https 页面上下文执行，当前页面是 ${tabParsed.protocol}`);
+    }
+
+    const cleanRaw = String(url).replace(/[\t\n\r\0]/g, "").trim();
+    let resolvedUrl;
+    try {
+      resolvedUrl = new URL(cleanRaw, tabParsed.href);
+    } catch {
+      throw new Error(`无效的请求 URL: ${url}`);
+    }
+    assertNavigable(resolvedUrl.href);
+    if (resolvedUrl.origin !== tabParsed.origin) {
+      throw new Error(
+        `browser_fetch 仅支持同源请求（当前页面 ${tabParsed.origin}，目标 ${resolvedUrl.origin}）。` +
+          "跨站请先用 browser_new_tab 打开目标站点再发起请求。"
+      );
+    }
+
+    if (query && typeof query === "object" && !Array.isArray(query)) {
+      for (const [k, v] of Object.entries(query)) {
+        if (v === null || v === undefined) continue;
+        resolvedUrl.searchParams.set(k, String(v));
+      }
+    }
+
+    const reqHeaders = {};
+    if (headers && typeof headers === "object" && !Array.isArray(headers)) {
+      for (const [k, v] of Object.entries(headers)) {
+        if (v !== undefined && v !== null) reqHeaders[String(k)] = String(v);
+      }
+    }
+    let reqBody;
+    if (json !== undefined) {
+      reqBody = JSON.stringify(json);
+      if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === "content-type")) {
+        reqHeaders["Content-Type"] = "application/json";
+      }
+    } else if (body !== undefined) {
+      reqBody = String(body);
+    }
+
+    const forOutFile = _forOutFile === true;
+    const reveal = revealSecrets === true;
+    const capLimit = forOutFile ? HARD_FETCH_MAX : 500_000;
+    const rawMax = Number(maxBody);
+    const wantMax =
+      Number.isFinite(rawMax) && rawMax > 0 ? Math.min(capLimit, Math.floor(rawMax)) : forOutFile ? HARD_FETCH_MAX : 50_000;
+    const budget = Math.max(1000, Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000);
+
+    const t0 = Date.now();
+    const hostObj = await cdp(tabId, "Runtime.evaluate", {
+      expression: "globalThis",
+      returnByValue: false,
+    });
+    const objectId = hostObj?.result?.objectId;
+    if (!objectId) throw new Error("页面执行上下文不可用（可能正在导航）");
+
+    let timer = null;
+    const beat = setInterval(() => {
+      wakeTab(tabId).catch(() => {});
+    }, EVAL_WAKE_MS);
+    const TIMEOUT_MARK = "__aic_fetch_timeout__";
+    let res;
+    try {
+      res = await Promise.race([
+        cdp(tabId, "Runtime.callFunctionOn", {
+          objectId,
+          functionDeclaration: `async function(req) {
+            const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+            const t = ctrl ? setTimeout(() => ctrl.abort(), req.timeoutMs) : null;
+            try {
+              const init = {
+                method: req.method,
+                headers: req.headers,
+                credentials: "same-origin",
+                redirect: req.redirect,
+                ...(ctrl ? { signal: ctrl.signal } : {}),
+                ...(req.body !== undefined && req.method !== "GET" && req.method !== "HEAD" ? { body: req.body } : {}),
+              };
+              const r = await fetch(req.url, init);
+              if (r.url) {
+                const finalOrigin = new URL(r.url, location.href).origin;
+                if (finalOrigin !== location.origin) {
+                  return { crossOriginRedirect: true, finalOrigin, finalUrl: r.url, status: r.status };
+                }
+              }
+              const txt = await r.text();
+              const rh = {};
+              try {
+                r.headers.forEach((val, key) => { rh[key] = val; });
+              } catch {}
+              const bodyTruncated = txt.length > req.maxChars;
+              return {
+                ok: r.ok,
+                status: r.status,
+                statusText: r.statusText,
+                url: r.url || req.url,
+                contentType: r.headers.get("content-type") || "",
+                sizeChars: txt.length,
+                bodyTruncated,
+                text: bodyTruncated ? txt.slice(0, req.maxChars) : txt,
+                responseHeaders: rh,
+              };
+            } finally {
+              if (t !== null) clearTimeout(t);
+            }
+          }`,
+          arguments: [
+            {
+              value: {
+                url: resolvedUrl.href,
+                method: m,
+                headers: reqHeaders,
+                body: reqBody,
+                redirect: redirMode,
+                maxChars: wantMax,
+                timeoutMs: budget,
+              },
+            },
+          ],
+          returnByValue: true,
+          awaitPromise: true,
+          userGesture: true,
+        }),
+        new Promise((_, rej) => {
+          timer = setTimeout(() => rej(new Error(TIMEOUT_MARK)), budget + 2000);
+        }),
+      ]);
+    } catch (e) {
+      const msg = String(e?.message || e);
+      if (msg === TIMEOUT_MARK) {
+        throw new Error(`browser_fetch 请求超时（>${budget}ms）：${redactUrlQuery(resolvedUrl.href)}`);
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      clearInterval(beat);
+      cdp(tabId, "Runtime.releaseObject", { objectId }).catch(() => {});
+    }
+
+    if (res?.exceptionDetails) {
+      const d = res.exceptionDetails;
+      const errText = d.exception?.description || d.text || "fetch 请求失败";
+      if (redirMode === "error" && /redirect|abort|Failed to fetch|NetworkError/i.test(errText)) {
+        throw new Error(`browser_fetch 请求被中止（可能触发了重定向且 redirect:"error"）：${errText}`);
+      }
+      throw new Error(`browser_fetch 请求失败：${errText}`);
+    }
+    const v = res?.result?.value;
+    if (!v || typeof v !== "object") {
+      throw new Error("browser_fetch 未拿到有效响应（页面可能刚刚导航）");
+    }
+    let vOrigin = tabParsed.origin;
+    if (v.url) {
+      try {
+        vOrigin = new URL(v.url, tabParsed.href).origin;
+      } catch {}
+    }
+    if (v.crossOriginRedirect || vOrigin !== tabParsed.origin) {
+      throw new Error(
+        `browser_fetch 请求发生了跨源重定向（${tabParsed.origin} → ${v.finalOrigin || vOrigin}）：` +
+          "已丢弃响应体并中止，以防跨源数据外泄。跨站请先用 browser_new_tab 打开目标站点。"
+      );
+    }
+
+    const responseHeaders = redactHeaders(v.responseHeaders, reveal);
+    let rawText = String(v.text ?? "");
+    let bodyHits = [];
+    if (!forOutFile) {
+      const red = redactBody(rawText, reveal);
+      rawText = red.text;
+      bodyHits = red.hits;
+    }
+    let parsedJson;
+    if (!v.bodyTruncated && (/json/i.test(v.contentType || "") || /^\s*[\[{]/.test(rawText))) {
+      try {
+        parsedJson = JSON.parse(rawText);
+      } catch {}
+    }
+    const payloadField = parsedJson !== undefined ? { data: parsedJson } : { body: rawText };
+    const bodyNote = !forOutFile ? bodyRedactNote(bodyHits) : null;
+    return {
+      ok: !!v.ok,
+      status: v.status,
+      statusText: v.statusText || "",
+      url: v.url || resolvedUrl.href,
+      contentType: v.contentType || "",
+      durMs: Date.now() - t0,
+      sizeChars: v.sizeChars ?? rawText.length,
+      bodyTruncated: !!v.bodyTruncated,
+      responseHeaders,
+      ...payloadField,
+      ...(bodyNote ? { bodyRedactNote: bodyNote } : {}),
+      ...(!reveal && !forOutFile ? { headersNote: "凭据类响应头已打码；确需原文传 revealSecrets:true" } : {}),
+      _fromPage: ["url", "responseHeaders", parsedJson !== undefined ? "data" : "body"],
+    };
+  },
+
   /* 点进某一条：请求头、请求体、响应头、响应体、耗时 —— DevTools 里点开那一栏 */
   async request_detail(
-    { requestId, includeBody = true, maxBody = 20000, headers = true, revealSecrets = false, tabId: wantTab } = {},
+    { requestId, includeBody = true, maxBody, headers = true, revealSecrets = false, _forOutFile = false, tabId: wantTab } = {},
     sid
   ) {
     revealSecrets = revealSecrets === true;
+    const forOutFile = _forOutFile === true;
+    const cap = forOutFile ? HARD_DETAIL_BODY : 500_000;
+    const rawMb = Number(maxBody);
+    const wantMaxBody =
+      Number.isFinite(rawMb) && rawMb > 0 ? Math.min(cap, Math.floor(rawMb)) : forOutFile ? HARD_DETAIL_BODY : 20000;
     const tabId = await withTarget(sid, wantTab);
     if (!requestId) throw new Error("需要 requestId（来自 browser_network）");
     const r = findReq(tabId, String(requestId));
@@ -10222,19 +10794,39 @@ const TOOLS = {
     const bodyHits = [];
     if (r.postData) {
       const red = redactBody(r.postData, revealSecrets);
-      out.requestBody = red.text.slice(0, Number(maxBody));
+      out.requestBody = red.text.slice(0, wantMaxBody);
       bodyHits.push(...red.hits);
-      out.requestBodyTruncated = red.text.length > Number(maxBody) || !!r.postDataTruncated;
+      out.requestBodyTruncated = red.text.length > wantMaxBody || !!r.postDataTruncated;
     } else if (r.hasPostData) {
       out.requestBody = `(有请求体，但取不回来：${r.postDataErr || "原因未知"}。多半是它已经被 CDP 缓冲淘汰了)`;
     }
     if (includeBody) {
-      if (r.body !== undefined) {
-        const red = redactBody(r.body, revealSecrets);
-        out.responseBody = red.text.slice(0, Number(maxBody));
-        bodyHits.push(...red.hits);
-        out.responseBodyTruncated = r.bodyTruncated || red.text.length > Number(maxBody);
+      let fullRespBody = r.body;
+      let fullRespTruncated = !!r.bodyTruncated;
+      let fullRespNote = null;
+      if (r.body !== undefined && r.bodyTruncated && wantMaxBody > BODY_MAX && !r.failed) {
+        try {
+          const got = await cdp(tabId, "Network.getResponseBody", { requestId: r.id });
+          if (got && typeof got.body === "string") {
+            fullRespBody = got.body;
+            fullRespTruncated = fullRespBody.length > wantMaxBody;
+          }
+        } catch {
+          fullRespNote = `超过 ${BODY_MAX} 字符的部分已从浏览器缓冲淘汰，可改用 browser_fetch 重发请求并配 outFile 落盘`;
+        }
+      }
+      if (fullRespBody !== undefined) {
+        if (forOutFile) {
+          out.responseBody = fullRespBody.slice(0, wantMaxBody);
+          out.responseBodyTruncated = fullRespTruncated || fullRespBody.length > wantMaxBody;
+        } else {
+          const red = redactBody(fullRespBody, revealSecrets);
+          out.responseBody = red.text.slice(0, wantMaxBody);
+          bodyHits.push(...red.hits);
+          out.responseBodyTruncated = fullRespTruncated || red.text.length > wantMaxBody;
+        }
         out.responseBodyBase64 = r.bodyBase64 || undefined;
+        if (fullRespNote) out.responseBodyNote = fullRespNote;
       } else if (r.bodyErr) {
         out.responseBodyError = r.bodyErr;
         if (r.bodyEvicted) out.responseBodyNote = "这条的响应体先前为了给新请求腾内存被丢掉过，刚才重取也没取回来（CDP 缓冲区多半已淘汰）";
@@ -10443,7 +11035,11 @@ const TOOLS = {
     const CHUNK_MS = 3000;
     const probe = (sel, txt) => {
       const r = {};
-      if (sel) r.selector = !!document.querySelector(sel);
+      if (sel) {
+        const el = document.querySelector(sel);
+        r.selector = !!el;
+        if (el) r.matchedText = String(el.innerText || el.textContent || el.value || "").trim().slice(0, 200);
+      }
       if (txt) r.text = ((document.body && document.body.innerText) || "").includes(txt);
       r.url = location.href;
       return r;
@@ -10474,15 +11070,31 @@ const TOOLS = {
       const TXT = ${JSON.stringify(textContains || null)};
       const URLC = ${JSON.stringify(urlContains || null)};
       const POLL = ${poll}, BUDGET = ${budgetMs}, T0 = Date.now();
+      const matchUrl = (rawUrl, needle) => {
+        const raw = String(rawUrl || "");
+        const n = String(needle || "");
+        if (!n) return true;
+        if (/[?&=#]/.test(n)) return raw.includes(n);
+        let base;
+        try {
+          const u = new URL(raw);
+          base = u.origin + u.pathname;
+        } catch {
+          const idx = raw.search(/[?#]/);
+          base = idx >= 0 ? raw.slice(0, idx) : raw;
+        }
+        return base.includes(n);
+      };
       // 返回值要能被 returnByValue 序列化：js 返回 DOM 节点/循环引用时，
       // 整个结果不能因此炸掉——那样连「等到没等到」都报不出来
       const safe = (v) => { try { JSON.parse(JSON.stringify(v)); return v; } catch (e) { return String(v).slice(0, 300); } };
       let evals = 0, sawValue = false, everSucceeded = false, lastValue, lastError = null;
       for (;;) {
         let ok = true;
-        if (SEL && !document.querySelector(SEL)) ok = false;
+        const selEl = SEL ? document.querySelector(SEL) : null;
+        if (SEL && !selEl) ok = false;
         if (TXT && !((document.body && document.body.innerText) || "").includes(TXT)) ok = false;
-        if (URLC && !location.href.includes(URLC)) ok = false;
+        if (URLC && !matchUrl(location.href, URLC)) ok = false;
         ${
           js
             ? `/* __AIC_WAIT_JS__ */ evals++;
@@ -10495,8 +11107,12 @@ const TOOLS = {
             : ""
         }
         const done = ok || Date.now() - T0 >= BUDGET;
-        if (done) return { matched: ok, url: location.href, evals, sawValue, everSucceeded, lastError,
-                           jsValue: lastValue === undefined ? null : safe(lastValue) };
+        if (done) {
+          const matchedText = ok && selEl ? String(selEl.innerText || selEl.textContent || selEl.value || "").trim().slice(0, 200) : undefined;
+          return { matched: ok, url: location.href, evals, sawValue, everSucceeded, lastError,
+                   ...(matchedText !== undefined ? { matchedText } : {}),
+                   jsValue: lastValue === undefined ? null : safe(lastValue) };
+        }
         await new Promise((r) => setTimeout(r, POLL));
       }
     })()`;
@@ -10546,11 +11162,16 @@ const TOOLS = {
           if (v.everSucceeded) everSucceeded = true;
           if (v.lastError) lastError = v.lastError;
           if (v.matched) {
+            const fromPage = [];
+            if (js) fromPage.push("jsValue");
+            if (selector && v.matchedText !== undefined) fromPage.push("matchedText");
             return {
               matched: true,
               url: v.url,
               waitedMs: Date.now() - started,
-              ...(js ? { jsValue: v.jsValue, evals, _fromPage: ["jsValue"] } : {}),
+              ...(js ? { jsValue: v.jsValue, evals } : {}),
+              ...(selector && v.matchedText !== undefined ? { matchedText: v.matchedText } : {}),
+              ...(fromPage.length ? { _fromPage: fromPage } : {}),
             };
           }
           continue;
@@ -10560,7 +11181,7 @@ const TOOLS = {
         lastUrl = r.url;
         const okSel = selector ? r.selector : true;
         const okTxt = textContains ? r.text : true;
-        const okUrl = urlContains ? String(r.url).includes(urlContains) : true;
+        const okUrl = urlContains ? matchWaitUrl(r.url, urlContains).matched : true;
         let okJs = true;
         if (js) {
           evals++;
@@ -10585,11 +11206,16 @@ const TOOLS = {
           }
         }
         if (okSel && okTxt && okUrl && okJs) {
+          const fromPage = [];
+          if (js) fromPage.push("jsValue");
+          if (selector && r.matchedText !== undefined) fromPage.push("matchedText");
           return {
             matched: true,
             url: r.url,
             waitedMs: Date.now() - started,
-            ...(js ? { jsValue: lastValue, evals, _fromPage: ["jsValue"] } : {}),
+            ...(js ? { jsValue: lastValue, evals } : {}),
+            ...(selector && r.matchedText !== undefined ? { matchedText: r.matchedText } : {}),
+            ...(fromPage.length ? { _fromPage: fromPage } : {}),
           };
         }
         await new Promise((r2) => setTimeout(r2, poll));
@@ -10598,7 +11224,13 @@ const TOOLS = {
       clearInterval(beat);
     }
     let msg = `等待超时（${timeoutMs}ms）: ${JSON.stringify({ selector, urlContains, textContains, js })}`;
-    if (urlContains && lastUrl) msg += `\n当前 URL：${lastUrl}`;
+    if (urlContains && lastUrl) {
+      msg += `\n当前 URL：${redactUrlQuery(lastUrl)}`;
+      const uDiag = matchWaitUrl(lastUrl, urlContains);
+      if (uDiag.inQueryOnly) {
+        msg += `\n（目标串 ${JSON.stringify(urlContains)} 仅出现在当前地址 ${uDiag.inQueryOnly} 的查询参数中——多半停在登录/OAuth 回调页，尚未进入目标站）`;
+      }
+    }
     if (js) {
       msg += `\njs 求值了 ${evals} 次。`;
       if (sawValue) msg += `最后一次返回：${brief(lastValue)}（需要它是真值才算满足）。`;
@@ -10608,6 +11240,23 @@ const TOOLS = {
           : `**每一次都抛异常**，最后一次：${lastError}——先确认表达式本身写对了（元素选择器、拼写），` +
             `再确认条件是否真的会成立。`;
       }
+    }
+    const netErrors = (networkRing.get(tabId) || [])
+      .filter((r) => r.ts >= started && matchType(r, "api") && (r.failed || r.status >= 400))
+      .slice(-5)
+      .map((r) => `${r.method || "GET"} ${redactUrlQuery(r.url)} → ${r.failed ? "failed:" + r.failed : r.status}`);
+    if (netErrors.length) {
+      msg += `\n等待期间接口异常（最近 ${netErrors.length} 条）：\n  ${netErrors.join("\n  ")}`;
+    }
+    const conErrors = (consoleRing.get(tabId) || [])
+      .filter((c) => c.ts >= started && (c.level === "error" || c.level === "assert"))
+      .slice(-3)
+      .map((c) => {
+        const clean = redactText(redactBody(String(c.text || ""), false).text);
+        return clean.length > 120 ? clean.slice(0, 120) + "…" : clean;
+      });
+    if (conErrors.length) {
+      msg += `\n等待期间控制台报错（最近 ${conErrors.length} 条）：\n  ${conErrors.join("\n  ")}`;
     }
     msg += activityNote(await pageActivityProbe(tabId));
     throw new Error(msg);
@@ -11049,7 +11698,10 @@ async function applyGeolocation(tabId, geo, applied, warnings) {
   const grantErr = origin ? await grantPermissionsFor(tabId, origin, ["geolocation"]).catch((e) => e) : null;
   const state = await permissionState(tabId, "geolocation");
   out.permission = state || "unknown";
-  if (state === "granted") return out;
+  if (state === "granted") {
+    await ensureInteractive(tabId).catch(() => {});
+    return out;
+  }
   if (!state || state === "error") {
     if (!grantErr) {
       warnings.push("定位权限已授予，但页面侧问不出 permissions 状态（这一页可能不是普通 http(s) 页面）——用之前先在页面里试一次 getCurrentPosition。");

@@ -297,8 +297,8 @@ export function selectBatches(ledger, { all = false, domains = [] } = {}) {
     const picked = [];
     const rest = [];
     for (const b of batches) {
-      const hit = (b.cookies || []).filter((c) => domainMatches(c.domain, want));
-      const miss = (b.cookies || []).filter((c) => !domainMatches(c.domain, want));
+      const hit = (b.cookies || []).filter((c) => domainMatches(c, want));
+      const miss = (b.cookies || []).filter((c) => !domainMatches(c, want));
       if (hit.length) picked.push({ ...b, cookies: hit });
       if (miss.length) rest.push({ ...b, cookies: miss });
     }
@@ -308,9 +308,51 @@ export function selectBatches(ledger, { all = false, domains = [] } = {}) {
   return { picked: last ? [last] : [], rest: last ? batches.slice(0, -1) : [] };
 }
 
-export function domainMatches(cookieDomain, wantSet) {
-  const d = String(cookieDomain || "").replace(/^\./, "").toLowerCase();
-  for (const w of wantSet) if (d === w || d.endsWith("." + w)) return true;
+const BORROW_PUBLIC_MULTI_SUFFIXES = new Set([
+  "github.io",
+  "gitlab.io",
+  "pages.dev",
+  "workers.dev",
+  "netlify.app",
+  "vercel.app",
+  "herokuapp.com",
+  "appspot.com",
+  "cloudfront.net",
+  "onrender.com",
+]);
+
+function isPublicSuffixLike(domainKey) {
+  const labels = String(domainKey || "").replace(/^\./, "").toLowerCase().split(".").filter(Boolean);
+  if (labels.length < 2) return true;
+  if (
+    labels.length === 2 &&
+    labels[1].length === 2 &&
+    /^(com|net|org|gov|edu|ac|co|mil|ne|or|go|gr|ad)$/.test(labels[0])
+  ) {
+    return true;
+  }
+  return BORROW_PUBLIC_MULTI_SUFFIXES.has(labels.join("."));
+}
+
+export function domainMatches(cookieOrDomain, wantSet) {
+  const rawDomain =
+    typeof cookieOrDomain === "object" && cookieOrDomain !== null
+      ? String(cookieOrDomain.domain || "")
+      : String(cookieOrDomain || "");
+  const hostOnly =
+    typeof cookieOrDomain === "object" && cookieOrDomain !== null ? cookieOrDomain.hostOnly === true : false;
+  const d = rawDomain.replace(/^\./, "").toLowerCase();
+  if (!d) return false;
+  for (const w of wantSet) {
+    const h = String(w || "").replace(/^\./, "").toLowerCase();
+    if (!h) continue;
+    if (hostOnly) {
+      if (d === h) return true;
+      continue;
+    }
+    if (d === h || d.endsWith("." + h)) return true;
+    if (rawDomain.startsWith(".") && !isPublicSuffixLike(d) && h.endsWith("." + d)) return true;
+  }
   return false;
 }
 

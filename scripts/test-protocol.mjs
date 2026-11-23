@@ -897,6 +897,72 @@ console.log("\n\x1b[1mN. host 启动竞态：扩展的 hello 不许抢跑成第�
   fakeMaster.close();
 }
 
+console.log("\n\x1b[1m13. P0-1: peer 转发 TTL 匹配长 wait/timeoutMs\x1b[0m");
+{
+  const sock = path.join(TMP, "p01-ttl.sock");
+  const dir = path.dirname(sock);
+  fs.mkdirSync(dir, { recursive: true });
+  const token = getToken(dir);
+  const env = {
+    AGENT_IN_CHROME_SOCK: sock,
+    AGENT_IN_CHROME_TRACE_DIR: path.join(TMP, "p01-traces"),
+    AGENT_IN_CHROME_SHOT_DIR: path.join(TMP, "p01-shots"),
+    AGENT_IN_CHROME_COOKIE_DIR: path.join(TMP, "p01-cookies"),
+    AIC_TEST_FORWARD_TTL_MS: "350",
+  };
+  const owner = startServer("p01-owner", env);
+  await initClient(owner);
+  await until(() => fs.existsSync(sock), 4000);
+
+  const h = fakeHost(
+    sock,
+    token,
+    {
+      wait_for: () => ({ matched: true, url: "https://example.com/", waitedMs: 800, evals: 1 }),
+      eval_js: () => ({ value: "should-timeout" }),
+    },
+    { delayMs: 800 }
+  );
+  await sleep(300);
+
+  const peer = startServer("p01-peer", env);
+  await initClient(peer);
+  await sleep(200);
+
+  const rOk = await peer.rpc("tools/call", { name: "browser_wait_for", arguments: { selector: "#done", timeoutMs: 1500 } });
+  const tOk = rOk?.result?.content?.[0]?.text || "";
+  check("P0-1: peer 转发长 wait_for(1500ms) 耗时 800ms > 350ms 基础 TTL 照常成功", rOk?.result?.isError === false && /"matched":true/.test(tOk), tOk.slice(0, 240));
+
+  const rawPeer = net.connect(ep(sock));
+  await new Promise((r) => rawPeer.once("connect", r));
+  rawPeer.setEncoding("utf8");
+  const rawLines = [];
+  let rbuf = "";
+  rawPeer.on("data", (d) => {
+    rbuf += d;
+    let idx;
+    while ((idx = rbuf.indexOf("\n")) >= 0) {
+      const l = rbuf.slice(0, idx).trim();
+      rbuf = rbuf.slice(idx + 1);
+      if (l) try { rawLines.push(JSON.parse(l)); } catch {}
+    }
+  });
+  await until(() => rawLines.some((m) => m.type === "challenge"), 2000);
+  const ch = rawLines.find((m) => m.type === "challenge");
+  const cnonce = handshakeNonce();
+  rawPeer.write(JSON.stringify({ type: "hello", role: "peer", pid: 99999, nonce: cnonce, proof: handshakeProof(token, "client", ch.nonce, cnonce) }) + "\n");
+  await until(() => rawLines.some((m) => m.type === "welcome"), 2000);
+  rawPeer.write(JSON.stringify({ type: "call", id: "legacy-1", tool: "eval_js", args: { expression: "1+1" }, session: "s-legacy" }) + "\n");
+  await sleep(1100);
+  const legacyReply = rawLines.find((m) => m.id === "legacy-1");
+  check("P0-1: 无 ttlMs 的转发帧仍受 350ms 基础 FORWARD_TTL_MS 约束（800ms 回包被丢弃）", !legacyReply, JSON.stringify(legacyReply));
+  rawPeer.destroy();
+
+  h.c.destroy();
+  peer.p.kill();
+  owner.p.kill();
+}
+
 console.log(failed ? `\n\x1b[31m${passed} 通过, ${failed} 失败\x1b[0m` : `\n\x1b[32m${passed} 通过, ${failed} 失败\x1b[0m`);
 try {
   fs.rmSync(TMP, { recursive: true, force: true });

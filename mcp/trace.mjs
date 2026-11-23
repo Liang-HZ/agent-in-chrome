@@ -238,6 +238,7 @@ export function resolveTraceFile(dir, want) {
 }
 
 export function createTrace({ sessionId, dir = defaultTraceDir(), enabled = true, version = "" } = {}) {
+  const resolveSid = () => (typeof sessionId === "function" ? sessionId() : sessionId) || "default";
   const steps = [];
   const failedNums = [];
   let total = 0;
@@ -251,11 +252,12 @@ export function createTrace({ sessionId, dir = defaultTraceDir(), enabled = true
     if (fileTried || !enabled) return;
     fileTried = true;
     try {
+      const sid = resolveSid();
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      file = path.join(dir, fileNameFor(sessionId));
+      file = path.join(dir, fileNameFor(sid));
       fs.writeFileSync(
         file,
-        JSON.stringify({ _meta: { session: sessionId, pid: process.pid, startedAt: new Date().toISOString(), version } }) + "\n",
+        JSON.stringify({ _meta: { session: sid, pid: process.pid, startedAt: new Date().toISOString(), version } }) + "\n",
         { mode: 0o600 }
       );
       bytes = fs.statSync(file).size;
@@ -271,9 +273,10 @@ export function createTrace({ sessionId, dir = defaultTraceDir(), enabled = true
     try {
       const line = JSON.stringify(obj) + "\n";
       if (bytes + line.length > MAX_FILE_BYTES) {
+        const sid = resolveSid();
         const head =
           JSON.stringify({
-            _meta: { session: sessionId, pid: process.pid, compactedAt: new Date().toISOString(), version, dropped },
+            _meta: { session: sid, pid: process.pid, compactedAt: new Date().toISOString(), version, dropped },
           }) + "\n";
         const body = steps.map((s) => JSON.stringify(s) + "\n").join("");
         fs.writeFileSync(file, head + body, { mode: 0o600 });
@@ -353,7 +356,7 @@ export function createTrace({ sessionId, dir = defaultTraceDir(), enabled = true
 
   function meta() {
     const m = {
-      session: sessionId,
+      session: resolveSid(),
       totalSteps: total,
       kept: steps.length,
       failedSteps: [...failedNums],

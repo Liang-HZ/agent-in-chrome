@@ -45,9 +45,16 @@ export function looksLikeSecret(s) {
  * eval 的表达式是不是在要凭据。
  * 这一路**看意图不看结果**，所以 `document.cookie` 只返回一个 cookie（凑不满两对）
  * 时照样拦得住。
+ * 只剥离枚举 storage 键名/长度的只读元信息模式（不含 Object.values/entries/JSON.stringify）；
+ * 返回值自身仍受 hasSecrets/redactSecrets 内容形状扫描保护。
  */
+const SAFE_STORAGE_META =
+  /\bObject\s*\.\s*(?:keys|getOwnPropertyNames)\s*\(\s*(?:(?:window|globalThis)\s*\.\s*)?(?:local|session)Storage\s*\)|\b(?:(?:window|globalThis)\s*\.\s*)?(?:local|session)Storage\s*\.\s*length\b/g;
+
 export function exprWantsSecrets(expression) {
-  return typeof expression === "string" && CRED_EXPR.test(expression);
+  if (typeof expression !== "string") return false;
+  const stripped = expression.replace(SAFE_STORAGE_META, "");
+  return CRED_EXPR.test(stripped);
 }
 
 export function methodWantsSecrets(method) {

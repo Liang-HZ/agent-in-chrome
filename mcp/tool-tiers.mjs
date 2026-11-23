@@ -44,6 +44,7 @@ export const TOOL_TIER = {
   browser_tab_use: "full",
   browser_close_tab: "full",
   browser_eval: "full",
+  browser_fetch: "full",
   browser_cdp: "full",
   browser_cookies_export: "full",
   browser_cookies_import: "full",
