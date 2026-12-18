@@ -866,11 +866,32 @@ export function isDshClient(clientCommand) {
   );
 }
 
+const zstdMultiFrameCache = new WeakMap();
+function zstdHandlesConcat(zlib) {
+  if (!zlib || (typeof zlib !== "object" && typeof zlib !== "function")) return false;
+  if (zstdMultiFrameCache.has(zlib)) return zstdMultiFrameCache.get(zlib);
+  let ok = false;
+  try {
+    if (typeof zlib.zstdCompressSync === "function") {
+      const two = Buffer.concat([zlib.zstdCompressSync(Buffer.from("a")), zlib.zstdCompressSync(Buffer.from("b"))]);
+      ok = zlib.zstdDecompressSync(two).toString("utf8") === "ab";
+    }
+  } catch {}
+  zstdMultiFrameCache.set(zlib, ok);
+  return ok;
+}
+
 export function decodeZstdFrames(buf, { zlib = zlibMod } = {}) {
   if (typeof zlib.zstdDecompressSync !== "function") return null;
   if (!Buffer.isBuffer(buf) || buf.length > DSH_MAX_LOG_BYTES) return null;
-  const parts = [];
   let i = buf.indexOf(ZSTD_MAGIC);
+  if (i < 0) return null;
+  if (zstdHandlesConcat(zlib)) {
+    try {
+      return zlib.zstdDecompressSync(buf.subarray(i)).toString("utf8");
+    } catch {}
+  }
+  const parts = [];
   while (i >= 0) {
     try {
       parts.push(zlib.zstdDecompressSync(buf.subarray(i)));

@@ -822,6 +822,24 @@ if (typeof zlib.zstdCompressSync !== "function") {
     const parts = frames(['{"a":1}', '{"b":2}', '{"c":3}']);
     const out = decodeZstdFrames(parts);
     check("多帧拼接的 zstd 逐帧全解开（dsh 的日志就是这个形状）", out === '{"a":1}\n{"b":2}\n{"c":3}\n', JSON.stringify(out));
+    const nativeConcat = zlib.zstdDecompressSync(Buffer.concat([zlib.zstdCompressSync(Buffer.from("a")), zlib.zstdCompressSync(Buffer.from("b"))])).toString("utf8") === "ab";
+    const concatZlib = {
+      zstdCompressSync: zlib.zstdCompressSync,
+      zstdDecompressSync(b) {
+        if (nativeConcat) return zlib.zstdDecompressSync(b);
+        const res = [];
+        let p = b.indexOf(Buffer.from([0x28, 0xb5, 0x2f, 0xfd]));
+        while (p >= 0) {
+          try {
+            res.push(zlib.zstdDecompressSync(b.subarray(p)));
+          } catch {}
+          p = b.indexOf(Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), p + 4);
+        }
+        return Buffer.concat(res);
+      },
+    };
+    const outConcat = decodeZstdFrames(parts, { zlib: concatZlib });
+    check("原生支持多帧的 Node 下不会把后续帧重复解出", outConcat === '{"a":1}\n{"b":2}\n{"c":3}\n', JSON.stringify(outConcat));
   }
 
   {
