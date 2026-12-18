@@ -50,7 +50,7 @@ import {
 import crypto from "node:crypto";
 
 const NAME = "agent-in-chrome";
-const VERSION = "0.56.0";
+const VERSION = "0.57.0";
 /** 本进程起来的时刻。CDP 模式下工具层就在本进程里，它也是「工具层代码的加载时刻」 */
 const PROCESS_STARTED_AT = Date.now();
 const SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -1228,7 +1228,7 @@ const obj = (properties, required = []) =>
  * 每个操作类工具都有的可选参数：这一次作用在哪个标签页上。
  * 一个会话同时持有不止一个标签页时不带 tabId 会直接报错——扩展不会替你挑。
  */
-const TAB_ID = S.num("Tab id (needed if >1 held)");
+const TAB_ID = S.num("Tab id");
 const SETTLE_MS_DESC = "DOM settle ms (0-5000, default 0)";
 const CONTAINER_DESC = "CSS subtree selector (errors if unmatched)";
 const ACTIVE_DIALOG_DESC =
@@ -1618,7 +1618,8 @@ async function runTool(spec, rawArgsIn, ctx) {
  *   · reload_extension：会放开**所有会话**接管中的标签页，包括本批次后面几步要用的
  */
 /** 一个 batch 步骤对象上允许出现的键。别的一律在 plan 阶段拒掉，见下面那段头注释 */
-const KNOWN_STEP_KEYS = new Set(["tool", "args", "arguments", "params"]);
+const KNOWN_STEP_KEYS = new Set(["tool", "name", "args", "arguments", "params"]);
+const OWN_MCP_TOOL_PREFIX_RE = /^(?:(?:mcp__)?agent[-_]in[-_]chrome(?:__|[_.:/-]))(browser_[a-z0-9_]+)$/i;
 const BATCH_DENY = {
   browser_batch: "batch 不能套 batch：嵌套之后「第几步断的」不再是一个数，出事就定位不了。把步骤摊平成一串。",
   browser_close_all:
@@ -1828,9 +1829,15 @@ async function batchTool(args, sid, ctx) {
     const s = steps[i];
     const at = `第 ${i + 1} 步`;
     if (!s || typeof s !== "object" || Array.isArray(s)) throw new Error(`${at}不是对象，什么都没做。`);
-    let name = s.tool;
+    if (s.tool !== undefined && s.name !== undefined) {
+      throw new Error(`${at}不能同时给 tool 和 name，二选一（推荐 tool），什么都没做。`);
+    }
+    let name = s.tool ?? s.name;
     if (typeof name !== "string" || !name) throw new Error(`${at}缺 tool（工具名），什么都没做。`);
-    if (!name.startsWith("browser_") && BY_NAME.has(`browser_${name}`)) {
+    const ownPref = OWN_MCP_TOOL_PREFIX_RE.exec(name);
+    if (ownPref && BY_NAME.has(ownPref[1])) {
+      name = ownPref[1];
+    } else if (!name.startsWith("browser_") && BY_NAME.has(`browser_${name}`)) {
       name = `browser_${name}`;
     }
     if (BATCH_DENY[name]) throw new Error(`${at}的 ${name} 不能放进 batch：${BATCH_DENY[name]}什么都没做。`);
@@ -1846,7 +1853,7 @@ async function batchTool(args, sid, ctx) {
     if (strayKeys.length)
       throw new Error(
         `${at}有不认识的字段：${strayKeys.map((k) => JSON.stringify(k)).join("、")}，什么都没做。` +
-          `一步只有两样东西：\`tool\`（工具全名）和 \`args\`（那个工具的参数对象，` +
+          `一步只有两样东西：\`tool\`（工具全名，写成 name 也收）和 \`args\`（那个工具的参数对象，` +
           `写成 params / arguments 也收）。参数写在别的键名下会被整个丢掉，` +
           `而 browser_eval / browser_wait_for 这类没有必填参数的步骤会因此「成功」地什么都不做——` +
           `所以这里在开跑前就拦，整批不动。`
@@ -2211,17 +2218,15 @@ const TOOLS = [
   {
     name: "browser_set",
     description:
-      "Set select/checkbox/radio/date/time/color/range/contenteditable/ARIA controls and verify (fires input+change; don't bypass with eval).",
-    inputSchema: obj(
-      {
-        ref: S.str("ref_N or ref_b123"),
-        value: S.str("Value, true/false, YYYY-MM-DD, HH:MM, #rrggbb"),
-        values: S.arr("Multi-select full replacement", { type: "string" }),
-        force: S.bool(),
-        tabId: TAB_ID,
-      },
-      ["ref"]
-    ),
+      "Set select/checkbox/radio/date/time/color/range/contenteditable/ARIA controls via ref or selector and verify (fires input+change; don't bypass with eval).",
+    inputSchema: obj({
+      ref: S.str("ref_N or ref_b123"),
+      selector: S.str("Unique CSS selector"),
+      value: { description: "Value (string/bool/number), YYYY-MM-DD, HH:MM, #rrggbb" },
+      values: S.arr("Multi-select full replacement", { type: "string" }),
+      force: S.bool(),
+      tabId: TAB_ID,
+    }),
     tool: "set_value",
   },
   {
@@ -2279,7 +2284,7 @@ const TOOLS = [
     inputSchema: obj(
       {
         steps: S.arr(
-          `Max ${BATCH_MAX_STEPS} items {tool, args} (params/arguments accepted; other keys reject batch)`,
+          `Max ${BATCH_MAX_STEPS} items {tool, args} (name/params/arguments accepted; other keys reject batch)`,
           {
             type: "object",
             properties: {
@@ -2299,12 +2304,12 @@ const TOOLS = [
   {
     name: "browser_eval",
     description:
-      "Run JS expression or IIFE (() => ...)() in page (uninvoked function throws). Use browser_fetch for API calls, browser_wait_for for polling; returns JSON-able values (DOM/Map/Set become {}). Background tab: no rAF/IO.",
+      "Run JS expression or IIFE (() => ...)() in page (uninvoked function throws). Single API call -> browser_fetch; multi-call loop/JSON projection -> eval; polling -> browser_wait_for. JSON-able values only. Background tab: no rAF/IO.",
     inputSchema: obj(
       {
         expression: S.str(),
         awaitPromise: S.bool("Default true"),
-        timeoutMs: S.num("Default 45000 (max 600000)"),
+        timeoutMs: S.num("Default 45000 (<=45000 rec, max 600000)"),
         offset: S.num("Slice start"),
         length: S.num("Slice length"),
         outFile: S.str(OUT_FILE_DESC),
@@ -2934,6 +2939,7 @@ const PROGRESS_TOOLS = new Set([
   "browser_upload_file",
   "browser_batch",
 ]);
+const DELAYED_PROGRESS_TOOLS = new Set(["browser_eval", "browser_fetch", "browser_cdp"]);
 const PROGRESS_TICK_MS = 2500;
 const CANCELLED_ERROR = "调用已被客户端取消（notifications/cancelled）";
 
@@ -2965,8 +2971,10 @@ function sendCancelFrame(id) {
  */
 function beginCall(key, toolName, meta) {
   const token = meta && typeof meta === "object" ? meta.progressToken : undefined;
-  const wantsProgress =
-    (typeof token === "string" || (typeof token === "number" && Number.isFinite(token))) && PROGRESS_TOOLS.has(toolName);
+  const hasToken = typeof token === "string" || (typeof token === "number" && Number.isFinite(token));
+  const immediateProgress = hasToken && PROGRESS_TOOLS.has(toolName);
+  const delayedProgress = hasToken && DELAYED_PROGRESS_TOOLS.has(toolName);
+  const wantsProgress = immediateProgress || delayedProgress;
   const bridge = new Map();
   const entry = {
     cancelled: false,
@@ -2989,7 +2997,7 @@ function beginCall(key, toolName, meta) {
     if (!wantsProgress) return;
     write({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: token, progress: ++n, message } });
   };
-  tick(`已发出 ${toolName}，等待浏览器返回`);
+  if (immediateProgress) tick(`已发出 ${toolName}，等待浏览器返回`);
   if (wantsProgress) {
     timer = setInterval(() => tick(`${toolName} 仍在等待浏览器返回（已 ${Date.now() - t0}ms）`), PROGRESS_TICK_MS);
     timer.unref?.();
@@ -3010,7 +3018,7 @@ function beginCall(key, toolName, meta) {
       bridge.clear();
       if (key !== null && inflightCalls.get(key) === entry) inflightCalls.delete(key);
       if (entry.cancelled) return false;
-      tick(`${toolName} 完成（${Date.now() - t0}ms）`);
+      if (immediateProgress || n > 0) tick(`${toolName} 完成（${Date.now() - t0}ms）`);
       return true;
     },
   };

@@ -2,7 +2,7 @@
 
 > 安装器（`npx @liang-hz/agent-in-chrome install`）会自动写好这一切，**正常情况下你不需要读这个文件**。
 > 它存在的用途：核对安装器到底写了什么、或在不能跑安装器的环境里手动登记。
-> 从 [README](../README.md) 挪出来，免得 17 家客户端的配置路径挡在快速开始的正路上。
+> 从 [README](../README.md) 挪出来，免得 19 家客户端的配置路径挡在快速开始的正路上。
 
 安装器会自动写好这些；下面是它实际写入的文件和内容，供你核对或手动登记。把 `<RUNTIME>` 换成安装器打印的实际路径（默认 `~/.agent-in-chrome/agent-in-chrome`）。每个文件改前都会留 `.bak-<时间戳>` 备份，且只动 `agent-in-chrome` 这一个键。
 
@@ -75,6 +75,13 @@ IDE 和 agy CLI 共用这一份）也是标准 `mcpServers`，但它是 GUI 应�
 > `settings.json` 里，`~/.gemini/config/` 这个**目录**只有 Antigravity 会建——探测就认它。
 > 首启建出来的 `mcp_config.json` 可能是 0 字节（本机实测），空文件按 `{}` 处理，不当成「坏 JSON」拒写。
 > 工作区级的 `.agents/mcp_config.json` 是项目内文件，安装器不碰。
+
+**Cursor**（`~/.cursor/mcp.json`）和 **Windsurf**（`~/.codeium/windsurf/mcp_config.json`）都是标准 `mcpServers` 形状，且均为 GUI IDE，走 `mcp-launcher.sh`（Windows 走 `cmd /c <RUNTIME>\mcp-launcher.bat`）：
+```json
+{ "mcpServers": { "agent-in-chrome": {
+  "command": "<RUNTIME>/mcp-launcher.sh", "args": []
+} } }
+```
 
 **Qoder CLI**（`~/.qoder/settings.json`）也是标准 `mcpServers` —— 这个路径是装上 `qodercli` 实测的
 （`qodercli mcp get` 打出 `Location: ~/.qoder/settings.json` / `Status: ✓ Connected`），

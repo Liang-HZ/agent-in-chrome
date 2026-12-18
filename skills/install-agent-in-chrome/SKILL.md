@@ -7,7 +7,7 @@ description: 把 agent-in-chrome 装到用户机器上、接到某个 agent 客�
 
 这份 skill 是**给你（agent）照着执行的流程**，不是给人读的教程。每一步都有判据；判据不满足就停下来问用户，不要往下猜。
 
-安装器（`npx @liang-hz/agent-in-chrome`）负责所有确定性的活：native host 清单该写进哪个目录 / 哪个注册表键、扩展 ID 白名单、固化 node 绝对路径的启动器、17 家已收录客户端各自的配置文件位置与条目形状。**你的活是编排、判断和补空缺**，不是重新推导这些路径——推导出来的路径写进去，客户端只会报一句 `Connection closed`，用户完全无从下手。
+安装器（`npx @liang-hz/agent-in-chrome`）负责所有确定性的活：native host 清单该写进哪个目录 / 哪个注册表键、扩展 ID 白名单（含 Chrome 应用商店 ID）、固化 node 绝对路径的启动器、19 家已收录客户端（含 Cursor / Windsurf）各自的配置文件位置与条目形状，以及将 skill 自动链接到各客户端目录。**你的活是编排、判断和补空缺**，不是重新推导这些路径——推导出来的路径写进去，客户端只会报一句 `Connection closed`，用户完全无从下手。
 
 ## 第 0 步：先探环境，别急着装
 
@@ -24,7 +24,7 @@ npx @liang-hz/agent-in-chrome check           # 已经装过没有（不改任�
 
 | 要确认的 | 怎么看 | 不满足时 |
 |---|---|---|
-| 系统 | macOS / Windows / Linux | Linux 路径已写但未实测，Windows 只有插件模式；见本文最后一节 |
+| 系统 | macOS / Windows / Linux | Linux 路径已写但未实测，Windows 插件模式与 CLI/headless 模式均已支持；见本文最后一节 |
 | 有没有桌面 Chrome（或 Edge / Brave / Vivaldi 等 Chromium 系） | macOS `ls -d /Applications/Google\ Chrome.app`；Windows 看 `%LOCALAPPDATA%\Google\Chrome`；Linux `which google-chrome` | 没有桌面浏览器就别装插件模式，改走 CLI 模式（`AGENT_IN_CHROME_LAUNCH=1`，见 [docs/CLI.md](../../docs/CLI.md)） |
 | 用户想接哪个客户端 | 直接问，或看 `check` 输出里 `detected` 的那几家 | 用户说"都装上"再全装 |
 
@@ -43,7 +43,7 @@ npx @liang-hz/agent-in-chrome@latest install --yes --no-agents           # 只�
 - 你替用户跑（非 TTY）时它**默认全装**，不会弹选择清单。所以装完必须把"注册进了哪几家"原样转告用户，并告诉他 `npx @liang-hz/agent-in-chrome uninstall --agents=<id>` 能单独摘掉一家。这句话是那个默认的正当性来源，不许省。
 - 它会打印**扩展目录**和各个被改动的文件路径。把扩展目录记下来，第 2 步要用。
 
-## 第 2 步：装 Chrome 扩展（唯一必须用户手动做的一步）
+## 第 2 步：装 Chrome 扩展（唯一必须用户手动点一下的步骤）
 
 浏览器不允许命令行静默装扩展，这一步省不掉。先拿准确信息，别背路径：
 
@@ -53,19 +53,22 @@ npx @liang-hz/agent-in-chrome check --print-config    # stdout 只有 JSON，可
 
 看 `extension` 这段：
 
-- `storeUrl` **非 null** → 让用户点这个链接从 Chrome 应用商店装，这是首选。
-- `storeUrl` 是 `null`（**当前就是这一档**：商店还没上架）→ 把下面这几步**逐条**给他，一步都不要省：
+- **`extension.storeUrl` 非 null（当前默认推荐路径）**：
+  1. 让用户在 Chrome 中打开应用商店页，点「添加至 Chrome / Add to Chrome」：
+     `https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml`（以 `extension.storeUrl` 为准）。
+  2. 让他点地址栏右边的拼图图标 🧩 → 把 Agent in Chrome **钉到工具栏**。
+  3. 商店版**不需要开开发者模式、会自动更新**。若之前装过本地「加载已解压」旧版，顺手提醒他去 `chrome://extensions` 移除旧卡避免重复。
+- **离线 / 无法访问 Chrome 应用商店兜底**（仅当用户明确表示打不开商店页，或 `storeUrl` 为 `null` 时）：
+  把下面这几步**逐条**给他，一步都不要省：
 
   1. 地址栏输入 `chrome://extensions` 回车。
-  2. 右上角打开「开发者模式」——**不开这个，下一步那个按钮根本不出现**。这是这一步最常见的卡点。
+  2. 右上角打开「开发者模式」——**不开这个，下一步那个按钮根本不出现**。
   3. 点「加载已解压的扩展程序」，选 `extension.dir` 打印出来的那个目录。
      **把绝对路径逐字给他，不要写成 `~/...` 让他自己展开**——macOS 的文件选择器默认不显示
      `.` 开头的目录，所以还要告诉他：按 `⌘⇧G` 粘路径，或按 `⌘⇧.` 显示隐藏文件。
   4. 让他核对新出现那张卡片上的扩展 ID，必须等于 `extension.id`。**对不上就是选错目录了**
      （native host 的 `allowed_origins` 逐个枚举 ID，不支持通配符，ID 不对必然连不上）。
-  5. 让他点地址栏右边的拼图图标 🧩 → 把 Agent in Chrome **钉到工具栏**。后面所有排障步骤
-     都要他「点扩展图标看弹窗」，不钉住他就得每次翻拼图菜单。
-
+  5. 让他点地址栏右边的拼图图标 🧩 → 把 Agent in Chrome **钉到工具栏**。
   再补一句预期：解压加载的扩展**不会自动更新**，以后升级本机组件后要回 `chrome://extensions`
   点一下那张卡片上的刷新按钮。
 
@@ -237,7 +240,7 @@ reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\org.liangai.agent_in
 
 | | macOS | Windows | Linux |
 |---|---|---|---|
-| 实测程度 | 完整实测 | 插件模式已支持；CLI/headless 模式（`AGENT_IN_CHROME_LAUNCH=1`）**尚未支持** | 路径已写，**未实测**，遇到问题如实告诉用户 |
+| 实测程度 | 完整实测 | 插件模式与 CLI/headless 模式（`AGENT_IN_CHROME_LAUNCH=1`）均已支持 | 路径已写，**未实测**，遇到问题如实告诉用户 |
 | native host 注册 | 各浏览器的 `NativeMessagingHosts/` 目录里一份清单 | **注册表** `HKCU\Software\<厂商>\...\NativeMessagingHosts\`，值指向一份共用的清单文件 | 同 macOS，目录在 `~/.config/<浏览器>/` |
 | 启动器 | `mcp-launcher.sh`（有可执行位） | `mcp-launcher.bat`；客户端配置里写成 `cmd /c <bat>`——批处理不是可执行文件，直接 spawn 会 EINVAL | 同 macOS |
 | 桥接端点 | unix socket（`0600` + 目录 `0700`） | 命名管道，第一道防线是令牌 | 同 macOS |
@@ -249,4 +252,4 @@ Windows 上写客户端配置时，**`command` 一律用 `print-config` 给的�
 
 - [README 快速开始](../../README.md#快速开始) · [两种模式](../../README.md#两种模式) · [安全与透明度](../../README.md#安全与透明度)
 - [docs/CLI.md](../../docs/CLI.md)：没有桌面 Chrome 时的 CLI / headless 模式、环境变量、把登录态借过来
-- [docs/AGENTS.md](../../docs/AGENTS.md)：17 家已收录客户端各自的配置路径与条目形状（安装器写的就是这些，用来核对）
+- [docs/AGENTS.md](../../docs/AGENTS.md)：19 家已收录客户端各自的配置路径与条目形状（安装器写的就是这些，用来核对）

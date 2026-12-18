@@ -84,7 +84,11 @@ if (facts) {
   check("extension.dir 是绝对路径", path.isAbsolute(facts.extension?.dir || ""), facts.extension?.dir);
   check("extension.id 是 32 位扩展 ID", /^[a-p]{32}$/.test(facts.extension?.id || ""), facts.extension?.id);
   check("extension.ids 至少含开发版那个（host 清单按它逐个枚举）", Array.isArray(facts.extension?.ids) && facts.extension.ids[0] === facts.extension.id);
-  check("storeUrl 要么是 null 要么是商店链接（不许是空串这种半吊子）", facts.extension?.storeUrl === null || /^https:\/\//.test(facts.extension?.storeUrl || ""), String(facts.extension?.storeUrl));
+  check("storeUrl 要么是 null 要么是商店链接（不许是空串这种半吊子）", facts.extension?.storeUrl === null || /^https:\/\/chromewebstore\.google\.com\/detail\//.test(facts.extension?.storeUrl || ""), String(facts.extension?.storeUrl));
+  check("AGENT_INSTALL.md 存在且指向商店链接与 npx 安装器", (() => {
+    const doc = fs.readFileSync(path.join(ROOT, "AGENT_INSTALL.md"), "utf8");
+    return doc.includes("https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml") && doc.includes("npx @liang-hz/agent-in-chrome@latest install --yes");
+  })());
 
   check("nativeHost.name 是 host 清单里那个名字", facts.nativeHost?.name === "org.liangai.agent_in_chrome", facts.nativeHost?.name);
   const manifestPaths = Object.values(facts.nativeHost?.manifestPaths || {});
@@ -262,7 +266,7 @@ console.log("\n\x1b[1m文档漂移：README / docs 里的 npx 子命令都得存
   const binSrc = fs.readFileSync(BIN, "utf8");
   const PKG = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).name;
   const PKG_RE = PKG.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
-  const DOCS = ["README.md", "README.en.md", "docs/CLI.md"];
+  const DOCS = ["README.md", "README.en.md", "AGENT_INSTALL.md", "docs/CLI.md"];
   const subs = new Set();
   for (const rel of DOCS) {
     const text = fs.readFileSync(path.join(ROOT, rel), "utf8");

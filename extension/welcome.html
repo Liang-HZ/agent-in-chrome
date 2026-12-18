@@ -1,19 +1,22 @@
 <!doctype html>
 <meta charset="utf-8" />
-<title>Agent in Chrome — 还差一步</title>
-<!-- 扩展装好后自动打开的欢迎页：说明本机那一半还得跑一次安装命令，并给出两段
-     可一键复制的文本——终端里跑的那行 npx 命令，和「交给自己的 agent 代跑」的那句话。
-     页面是静态的，两个复制按钮的行为在 welcome.js 里（MV3 扩展页禁内联脚本）。 -->
+<title>Agent in Chrome — Setup</title>
+<!-- 扩展首次安装打开的双语引导页：实时检测本机组件连接状态，并提供「交给 AI Agent 自动安装」
+     与「终端一行手动安装」两段一键复制入口。脚本分离在 welcome.js（MV3 禁内联脚本）。 -->
 <style>
   :root {
     color-scheme: light dark;
     --bg: #f6f7f9;
     --panel: #ffffff;
     --fg: #1b1e23;
-    --muted: #70757d;
+    --muted: #6b7280;
     --border: rgba(0, 0, 0, 0.09);
     --code-bg: rgba(0, 0, 0, 0.055);
     --accent: #2563eb;
+    --ok: #16a34a;
+    --ok-bg: rgba(22, 163, 74, 0.1);
+    --warn: #b45309;
+    --warn-bg: rgba(217, 119, 6, 0.12);
     --shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
   }
   @media (prefers-color-scheme: dark) {
@@ -25,20 +28,67 @@
       --border: rgba(255, 255, 255, 0.09);
       --code-bg: rgba(255, 255, 255, 0.09);
       --accent: #8ab4f8;
+      --ok: #4ade80;
+      --ok-bg: rgba(74, 222, 128, 0.12);
+      --warn: #fbbf24;
+      --warn-bg: rgba(251, 191, 36, 0.12);
       --shadow: none;
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body {
     margin: 0;
-    padding: 48px 24px 72px;
+    padding: 40px 24px 72px;
     background: var(--bg);
     color: var(--fg);
     font: 15px/1.7 -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   }
-  main { max-width: 640px; margin: 0 auto; }
-  h1 { font-size: 22px; margin: 0 0 8px; }
-  p.lead { color: var(--muted); margin: 0 0 28px; }
+  main { max-width: 680px; margin: 0 auto; }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 650;
+    font-size: 15px;
+  }
+  .brand img { width: 24px; height: 24px; }
+  .lang-btn {
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--muted);
+    border-radius: 999px;
+    padding: 4px 12px;
+    font: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .lang-btn:hover { border-color: var(--accent); color: var(--accent); }
+  h1 { font-size: 24px; margin: 0 0 8px; line-height: 1.3; }
+  p.lead { color: var(--muted); margin: 0 0 20px; }
+  .banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 20px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    font-size: 13.5px;
+  }
+  .banner.ok { background: var(--ok-bg); border-color: transparent; color: var(--ok); font-weight: 550; }
+  .banner.wait { background: var(--warn-bg); border-color: transparent; color: var(--warn); }
+  .banner-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: currentColor; }
   .card {
     background: var(--panel);
     border: 1px solid var(--border);
@@ -47,64 +97,103 @@
     margin-bottom: 16px;
     box-shadow: var(--shadow);
   }
-  .card h2 { font-size: 15px; margin: 0 0 10px; }
-  .cmdrow { display: flex; gap: 8px; align-items: center; }
+  .card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .card h2 { font-size: 15.5px; margin: 0; }
+  .tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 8px;
+    border-radius: 999px;
+    background: var(--ok-bg);
+    color: var(--ok);
+  }
+  .cmdrow { display: flex; gap: 8px; align-items: stretch; }
   code.cmd {
     flex: 1;
     display: block;
     background: var(--code-bg);
     border-radius: 8px;
     padding: 10px 14px;
-    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+    word-break: break-all;
     user-select: all;
   }
-  button {
+  button.act {
+    flex: none;
     border: 1px solid var(--border);
     background: var(--panel);
     color: var(--fg);
     border-radius: 8px;
-    padding: 9px 14px;
+    padding: 8px 14px;
     font: inherit;
     font-size: 13px;
     cursor: pointer;
+    white-space: nowrap;
   }
-  button:hover { border-color: var(--accent); color: var(--accent); }
-  .muted { color: var(--muted); font-size: 13px; }
-  a { color: var(--accent); }
+  button.act:hover { border-color: var(--accent); color: var(--accent); }
+  .muted { color: var(--muted); font-size: 13px; margin: 10px 0 0; }
+  .foot { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--muted); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
 </style>
 <main>
-  <h1>扩展装好了，还差本机那一半</h1>
-  <p class="lead">
-    Agent in Chrome 分两半：这个扩展（浏览器那一半）+ 本机组件（把你的 AI agent
-    和浏览器接起来的那一半）。浏览器扩展没有文件系统，装不了本机组件——这一行命令是唯一省不掉的一步。
+  <div class="topbar">
+    <div class="brand">
+      <img src="icons/icon-32.png" alt="" />
+      <span>Agent in Chrome</span>
+    </div>
+    <button class="lang-btn" id="langToggle" type="button">English</button>
+  </div>
+
+  <h1 id="title">扩展装好了，还差本机那一半</h1>
+  <p class="lead" id="lead">
+    Agent in Chrome 分两半：你刚装好的 Chrome 扩展 + 本机桥接组件（把 AI Agent 和当前 Chrome 直接连通，数据全程不出本机）。选下面任意一种方式，30 秒内即可连上，不用重启 Chrome。
   </p>
 
-  <div class="card">
-    <h2>在终端里跑这一行（需要 Node.js）</h2>
-    <div class="cmdrow">
-      <code class="cmd" id="cmd">npx @liang-hz/agent-in-chrome@latest install</code>
-      <button id="copy">复制</button>
+  <div class="banner wait" id="banner">
+    <div class="banner-left">
+      <span class="dot"></span>
+      <span id="statusText">等待本机组件连接… 装完后 30 秒内自动连上</span>
     </div>
-    <p class="muted">
-      它会写各浏览器的 native host 清单、把 MCP server 注册到本机检测到的 agent
-      （Claude Code、Claude Desktop、Codex、Trae……），改动逐项打印、全部可逆。<b>不用重启 Chrome</b>——
-      装完扩展 30 秒内自动连上，等不及就点扩展图标里的「重连」。
+    <button class="act" id="reconnectBtn" type="button">立即重连</button>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2 id="agentTitle">方式一：交给你的 AI Agent 自动完成</h2>
+      <span class="tag" id="agentTag">推荐</span>
+    </div>
+    <div class="cmdrow">
+      <code class="cmd" id="agentline">帮我安装 Agent in Chrome，按 https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md 执行</code>
+      <button class="act" id="copy2" type="button">复制</button>
+    </div>
+    <p class="muted" id="agentHint">
+      直接粘贴给 Claude Code、Cursor、Windsurf、Codex、Antigravity、Gemini CLI、Trae、WorkBuddy 等任意客户端，它会替你跑完安装并自动配置 MCP 与 Skill。
     </p>
   </div>
 
   <div class="card">
-    <h2>不想开终端？把这句话交给你的 AI agent</h2>
-    <div class="cmdrow">
-      <code class="cmd" id="agentline">帮我跑一下 npx @liang-hz/agent-in-chrome@latest install，装 Agent in Chrome 的本机组件</code>
-      <button id="copy2">复制</button>
+    <div class="card-head">
+      <h2 id="cliTitle">方式二：自己在终端跑一行（需要 Node.js 18+）</h2>
     </div>
+    <div class="cmdrow">
+      <code class="cmd" id="cmd">npx @liang-hz/agent-in-chrome@latest install</code>
+      <button class="act" id="copy" type="button">复制</button>
+    </div>
+    <p class="muted" id="cliHint">
+      写入本机 native host 清单并自动注册本机已安装的 AI 客户端（改前自动备份、全部可逆）。装完顺手点地址栏右侧拼图图标 🧩 把 Agent in Chrome 钉到工具栏。
+    </p>
   </div>
 
-  <p class="muted">
-    验证：在 agent 里说「列一下我打开的标签页」，能列出来就说明整条链路通了。
-    详细文档见 <a href="https://agent-in-chrome.liangai.org" target="_blank">agent-in-chrome.liangai.org</a>。
+  <p class="muted" id="verifyHint">
+    验证：在你的 Agent 里重连 MCP（如 /mcp），说「列一下我打开的标签页」，能列出真实标签页就说明整条链路通了。
   </p>
 
-  <p class="muted">by Liang · <a href="https://liangai.org" target="_blank">liangai.org</a></p>
+  <div class="foot">
+    <a href="https://agent-in-chrome.liangai.org" target="_blank" id="linkHome">官网文档</a>
+    <a href="https://github.com/Liang-HZ/agent-in-chrome" target="_blank" id="linkGitHub">GitHub</a>
+    <a href="about.html" target="_blank" id="linkAbout">属性与本机位置</a>
+    <span>by Liang · <a href="https://liangai.org" target="_blank">liangai.org</a></span>
+  </div>
 </main>
 <script src="welcome.js"></script>

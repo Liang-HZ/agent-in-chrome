@@ -440,6 +440,38 @@ function render(s) {
     const fix = document.createElement("div");
     fix.textContent = s.lastDisconnect.fix;
     box.append(why, fix);
+    if (s.lastDisconnect.code === "not-found" || s.lastDisconnect.code === "forbidden") {
+      const acts = document.createElement("div");
+      acts.className = "diag-acts";
+      const copyBtn = (label, text) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = label;
+        b.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(text);
+            b.textContent = "已复制";
+            setTimeout(() => (b.textContent = label), 1500);
+          } catch {
+            b.textContent = "复制失败";
+          }
+        });
+        return b;
+      };
+      acts.append(
+        copyBtn("复制安装命令", "npx @liang-hz/agent-in-chrome@latest install"),
+        copyBtn(
+          "复制给 Agent 的指令",
+          "帮我安装 Agent in Chrome，按 https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md 执行"
+        )
+      );
+      const guide = document.createElement("a");
+      guide.href = "welcome.html";
+      guide.target = "_blank";
+      guide.textContent = "打开引导页 ↗";
+      acts.append(guide);
+      box.append(acts);
+    }
     if (s.lastDisconnect.raw) {
       const raw = document.createElement("code");
       raw.textContent = s.lastDisconnect.raw;

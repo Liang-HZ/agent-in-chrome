@@ -183,6 +183,17 @@ function el(tag, props = {}) {
     multiple: props.multiple,
     accept: props.accept,
     files: props.files || [],
+    _options: props._options || props.options || null,
+    get options() {
+      if (o.tagName !== "SELECT") return undefined;
+      return (o._options || []).map((opt) => ({
+        value: opt.value ?? "",
+        label: opt.label ?? opt.textContent ?? "",
+        textContent: opt.textContent ?? opt.label ?? "",
+        disabled: !!opt.disabled,
+        selected: !!opt.selected,
+      }));
+    },
     _attrs: attrs,
     _listeners: [],
     _dispatched: [],
@@ -671,11 +682,26 @@ function makeChrome(state) {
               const v = (k === "id" ? hit.id : undefined) ?? (hit.getAttribute && hit.getAttribute(k));
               if (v) attrs.push(`${k}="${String(v).slice(0, 40)}"`);
             }
+            const gotMark = owner ? owner._attrs["data-aic-hit"] : null;
+            let fixed = false;
+            let coversVp = false;
+            if (!gotMark) {
+              const vw = state.viewport?.w ?? state.page?.win?.innerWidth ?? 1200;
+              const vh = state.viewport?.h ?? state.page?.win?.innerHeight ?? 900;
+              const rb = hit.getBoundingClientRect ? hit.getBoundingClientRect() : null;
+              if (rb && vw > 0 && vh > 0 && rb.width * rb.height >= vw * vh * 0.8) coversVp = true;
+              for (let cur = hit, g = 0; cur && g < 20; cur = cur.parentNode, g++) {
+                const pos = cur._style?.position;
+                if (pos === "fixed" || pos === "sticky") { fixed = true; break; }
+              }
+            }
             return cb({
               result: {
                 value: {
-                  mark: owner ? owner._attrs["data-aic-hit"] : null,
+                  mark: gotMark,
                   desc: `<${String(hit.tagName || "?").toLowerCase()}${attrs.length ? " " + attrs.join(" ") : ""}>`,
+                  fixed,
+                  coversVp,
                 },
               },
             });
@@ -10100,8 +10126,8 @@ const focusEmuCalls = (st) => st.cdp.filter((c) => c.method === "Emulation.setFo
 
   const notFound = explain("Specified native messaging host not found.");
   check(
-    "「host 未找到」指向重装，且**不**叫人重启 Chrome（实测配置是每次连接现读的）",
-    /install\.mjs/.test(notFound.fix) && /重连/.test(notFound.fix) && /不用重启/.test(notFound.fix),
+    "「host 未找到」指向 npx 重装，且**不**叫人重启 Chrome（实测配置是每次连接现读的）",
+    notFound.code === "not-found" && /npx @liang-hz\/agent-in-chrome@latest install/.test(notFound.fix) && /install\.mjs/.test(notFound.fix) && /重连/.test(notFound.fix) && /不用重启/.test(notFound.fix),
     JSON.stringify(notFound)
   );
 
@@ -14923,6 +14949,174 @@ console.log("\n\x1b[1mP2-1: read_page 负 textOffset、Radix pointerdown stateCh
   stD.beforeInject = () => { modalChecks++; };
   const modalErr = await throws(() => TD.click({ ref: "ref_1" }), /不可操作（occluded）/);
   check("P2-1: 非瞬态 .ant-modal-mask 遮挡立刻抛错不空等重试", modalErr.threw && modalErr.match && modalChecks === 2, `modalChecks=${modalChecks}`);
+}
+
+console.log("\n\x1b[1m审计回归：set selector、cdpResolveNode 泄漏/自救、select options、fetch 截断 hint\x1b[0m");
+{
+  const st = freshState();
+  const sel = el("select", {
+    id: "status-filter",
+    box: [10, 10, 120, 30],
+    value: "ALL",
+    options: [
+      { value: "ALL", label: "All", selected: true },
+      { value: "CRITICAL", label: "Critical only" },
+    ],
+  });
+  const inp1 = el("input", { id: "dup1", attrs: { class: "dup" }, type: "text", box: [10, 60, 120, 30], value: "" });
+  const inp2 = el("input", { id: "dup2", attrs: { class: "dup" }, type: "text", box: [10, 100, 120, 30], value: "" });
+  const hiddenDup = el("input", { id: "dup-hidden", attrs: { class: "unique-vis" }, type: "text", style: { display: "none" }, box: [0, 0, 0, 0], value: "" });
+  const visDup = el("input", { id: "dup-vis", attrs: { class: "unique-vis" }, type: "checkbox", box: [10, 140, 20, 20], checked: false });
+  st.page = makePage([sel, inp1, inp2, hiddenDup, visDup]);
+  const T = loadSw(st);
+  await T.tab_use({ takeover: true, tabId: 1 });
+
+  const rSetSel = await T.set_value({ selector: "#status-filter", value: "CRITICAL" });
+  check("P0-1: set_value 支持 selector 直接设 <select>", rSetSel.ok === true && rSetSel.value === "CRITICAL", JSON.stringify(rSetSel));
+
+  const rBoth = await throws(() => T.set_value({ ref: "ref_1", selector: "#status-filter", value: "ALL" }), /只能给一个.*什么都没设值/);
+  check("P0-1: set_value 同时传 ref 与 selector 明确报错不静默丢弃", rBoth.threw && rBoth.match, rBoth.msg);
+
+  const rNone = await throws(() => T.set_value({ value: "ALL" }), /需要 ref 或 selector 之一/);
+  check("P0-1: set_value 都不传时报错同时指明 ref 与 selector", rNone.threw && rNone.match, rNone.msg);
+
+  const rMiss = await throws(() => T.set_value({ selector: "#no-such-ctrl", value: "x" }), /什么都没设值/);
+  check("P0-1: set_value selector 找不到时报错说「什么都没设值」而不是「没点」", rMiss.threw && rMiss.match && !/没有点任何东西/.test(rMiss.msg), rMiss.msg);
+
+  const rMulti = await throws(() => T.set_value({ selector: ".dup", value: "abc" }), /匹配到了多个控件.*什么都没设值/);
+  check("P0-1: set_value selector 命中多个可见控件时拒绝静默覆盖首个", rMulti.threw && rMulti.match, rMulti.msg);
+
+  const rOneVis = await T.set_value({ selector: ".unique-vis", value: true });
+  check("P0-1: set_value selector 仅 1 个可见（其余隐藏副本）且传 boolean true 正常勾选", rOneVis.changed === true && rOneVis.value === true, JSON.stringify(rOneVis));
+
+  const stLeak = freshState();
+  const underBtn = el("button", { id: "under", innerText: "被挡按钮", box: [50, 50, 100, 30] });
+  const modalMask = el("div", { id: "mask", attrs: { class: "ant-modal-mask" }, style: { position: "fixed" }, box: [0, 0, 1200, 900] });
+  stLeak.page = makePage([underBtn, modalMask]);
+  const TL = loadSw(stLeak);
+  await TL.tab_use({ takeover: true, tabId: 1 });
+  const fLeak = await TL.find({ query: "被挡按钮" });
+  const leakErr = await throws(() => TL.click({ ref: fLeak.matches[0].ref }), /不可操作（occluded）/);
+  check("P1-1: 全屏模态遮挡仍报 occluded", leakErr.threw && leakErr.match, leakErr.msg);
+  check("P1-1: cdpResolveNode 失败路径已清干净 data-aic-hit 无残留", !underBtn._attrs["data-aic-hit"], JSON.stringify(underBtn._attrs));
+  check("P1-1: 全屏模态遮挡绝不白触发 scrollIntoView 乱滚页面", !underBtn._scrolledIntoView, String(underBtn._scrolledIntoView));
+
+  const stSticky = freshState();
+  const targetBox = [100, 10, 120, 30];
+  const stickyTarget = el("button", {
+    id: "under-sticky",
+    innerText: "保存设置",
+    box: targetBox,
+    onScrollIntoView: () => {
+      targetBox[1] = 400;
+    },
+  });
+  const stickyHeader = el("header", { id: "top-nav", style: { position: "fixed" }, box: [0, 0, 1200, 60] });
+  stSticky.page = makePage([stickyTarget, stickyHeader]);
+  const TS = loadSw(stSticky);
+  await TS.tab_use({ takeover: true, tabId: 1 });
+  const fSticky = await TS.find({ query: "保存设置" });
+  const rSticky = await TS.click({ ref: fSticky.matches[0].ref });
+  check("P1-1: sticky 顶栏遮挡触发单次居中补滚并成功点击", rSticky.verified === "hit" && stickyTarget._scrolledIntoView === 1 && rSticky.at[1] === 415, JSON.stringify({ rSticky, scrolls: stickyTarget._scrolledIntoView }));
+  check("P1-1: 补滚成功后同样无 data-aic-hit 残留", !stickyTarget._attrs["data-aic-hit"], JSON.stringify(stickyTarget._attrs));
+
+  const stSliv = freshState();
+  const slivBox = [100, 896, 120, 30];
+  const slivBtn = el("button", {
+    id: "sliv",
+    innerText: "窄边按钮",
+    box: slivBox,
+    onScrollIntoView: () => {
+      slivBox[1] = 420;
+    },
+  });
+  stSliv.page = makePage([slivBtn]);
+  const TSliv = loadSw(stSliv);
+  await TSliv.tab_use({ takeover: true, tabId: 1 });
+  const fSliv = await TSliv.find({ query: "窄边按钮" });
+  const rSliv = await TSliv.click({ ref: fSliv.matches[0].ref });
+  check("P1-1: <6px 窄边元素事前触发居中滚动再点", rSliv.verified === "hit" && slivBtn._scrolledIntoView === 1 && rSliv.at[1] === 435, JSON.stringify({ rSliv, scrolls: slivBtn._scrolledIntoView }));
+
+  const stPt = freshState();
+  const wideBtn = el("button", { id: "wide-btn", innerText: "带徽标按钮", box: [100, 200, 200, 60] });
+  const centerBadge = el("span", { id: "badge", box: [195, 225, 10, 10] });
+  stPt.page = makePage([wideBtn, centerBadge]);
+  const TPt = loadSw(stPt);
+  await TPt.tab_use({ takeover: true, tabId: 1 });
+  const fPt = await TPt.find({ query: "带徽标按钮" });
+  const rPt = await TPt.click({ ref: fPt.matches[0].ref });
+  check("P1-1: 按钮正中心被小徽标压住时四分位采样点绕开徽标命中", rPt.verified === "hit" && (rPt.at[0] !== 200 || rPt.at[1] !== 230), JSON.stringify(rPt));
+
+  const stOpt = freshState();
+  const normalSel = el("select", {
+    id: "env",
+    box: [10, 10, 120, 30],
+    value: "prod",
+    options: [
+      { value: "dev", label: "dev" },
+      { value: "prod", label: "Production" },
+      { value: "archived", label: "Archived", disabled: true },
+    ],
+  });
+  const secretSel = el("select", {
+    id: "exp-month",
+    attrs: { autocomplete: "cc-exp-month" },
+    box: [10, 50, 120, 30],
+    value: "09",
+    options: [
+      { value: "01", label: "01" },
+      { value: "09", label: "09" },
+    ],
+  });
+  const bigOpts = Array.from({ length: 30 }, (_, i) => ({ value: `v${i}`, label: `v${i}` }));
+  const manySelects = Array.from({ length: 8 }, (_, idx) =>
+    el("select", { id: `big-${idx}`, box: [10, 100 + idx * 35, 120, 30], value: "v0", options: bigOpts })
+  );
+  stOpt.page = makePage([normalSel, secretSel, ...manySelects]);
+  const TOpt = loadSw(stOpt);
+  await TOpt.tab_use({ takeover: true, tabId: 1 });
+  const pgOpt = await TOpt.read_page({});
+  const eEnv = pgOpt.elements.find((e) => e.value === "prod");
+  const eSec = pgOpt.elements.find((e) => e.valueRedacted);
+  const bigEls = pgOpt.elements.filter((e) => e.value === "v0");
+  const totalShownOpts = pgOpt.elements.reduce((n, e) => n + (Array.isArray(e.options) ? e.options.length : 0), 0);
+  check(
+    "P1-2: 普通 <select> 附带紧凑 options（value===label 给字符串，不同给 {v,t}，保留 disabled）",
+    Array.isArray(eEnv?.options) && eEnv.options[0] === "dev" && eEnv.options[1]?.v === "prod" && eEnv.options[1]?.t === "Production" && eEnv.options[2]?.disabled === true,
+    JSON.stringify(eEnv)
+  );
+  check("P1-2: 凭据类 <select autocomplete=cc-exp-month> 不吐 options（与 valueRedacted 一致）", eSec && eSec.options === undefined, JSON.stringify(eSec));
+  check(
+    "P1-2: 单控件最多 20 项且整页总预算 ≤120 项，超限显式标 optionsTotal + optionsTruncated",
+    totalShownOpts <= 120 && bigEls[0]?.options?.length === 20 && bigEls[0]?.optionsTotal === 30 && bigEls[0]?.optionsTruncated === true && bigEls[7]?.optionsTruncated === true,
+    JSON.stringify({ totalShownOpts, first: bigEls[0], last: bigEls[7] })
+  );
+
+  const stF = freshState();
+  stF.tabs[0].url = "https://app.example.com/home";
+  stF.fetchMock = () => ({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    url: "https://app.example.com/api/big",
+    contentType: "application/json",
+    sizeChars: 93953,
+    bodyTruncated: true,
+    text: '{"truncated":true',
+    responseHeaders: { "content-type": "application/json" },
+  });
+  const TF = loadSw(stF);
+  await TF.tab_use({ takeover: true, tabId: 1 });
+  const rFetch = await TF.fetch_http({ url: "/api/big", maxBody: 50000 });
+  check(
+    "Micro: fetch_http 截断时返回顶层 hint（带原始长度与上限、不污染 body、不进 _fromPage）",
+    rFetch.bodyTruncated === true &&
+      /93953/.test(rFetch.hint || "") &&
+      /maxBody=50000/.test(rFetch.hint || "") &&
+      rFetch.body === '{"truncated":true' &&
+      !rFetch._fromPage.includes("hint"),
+    JSON.stringify(rFetch)
+  );
 }
 
 console.log(`\n${failed === 0 ? "\x1b[32m" : "\x1b[31m"}${passed} 通过, ${failed} 失败\x1b[0m\n`);

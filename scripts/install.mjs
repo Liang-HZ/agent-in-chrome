@@ -45,6 +45,9 @@ const EXT_IDS = fs
   .map((l) => l.trim())
   .filter((l) => l && !l.startsWith("#"));
 const EXT_ID = EXT_IDS[0];
+// 商店版 ID（.ext-id.txt 第二行）；有商店 ID 时安装引导默认指向 Chrome 应用商店
+const STORE_ID = EXT_IDS[1] || null;
+const STORE_URL = STORE_ID ? `https://chromewebstore.google.com/detail/agent-in-chrome/${STORE_ID}` : null;
 const DATA_DIR = path.join(HOME, ".agent-in-chrome");
 
 const RUNTIME_DIR = path.join(DATA_DIR, "agent-in-chrome");
@@ -820,12 +823,24 @@ function extVersion() {
 
 function extensionLoadedIn() {
   if (!fs.existsSync(CHROME_BASE)) return null;
+  let storeHit = null;
+  let devHit = null;
+  const hasRealVersionDir = (extDir) => {
+    try {
+      return fs.existsSync(extDir) && fs.readdirSync(extDir).some((n) => !n.startsWith("."));
+    } catch {
+      return false;
+    }
+  };
   for (const p of fs.readdirSync(CHROME_BASE)) {
     const dir = path.join(CHROME_BASE, p);
     if (!fs.existsSync(path.join(dir, "Preferences")) && !fs.existsSync(path.join(dir, "Secure Preferences")))
       continue;
     for (const id of EXT_IDS) {
-      if (fs.existsSync(path.join(dir, "Extensions", id))) return { profile: p, how: "打包安装" };
+      if (hasRealVersionDir(path.join(dir, "Extensions", id))) {
+        if (id === STORE_ID) storeHit ||= { profile: p, how: "Chrome 应用商店", store: true, id };
+        else devHit ||= { profile: p, how: "打包安装", store: false, id };
+      }
     }
     for (const f of ["Secure Preferences", "Preferences"]) {
       const file = path.join(dir, f);
@@ -834,11 +849,15 @@ function extensionLoadedIn() {
         const settings = JSON.parse(fs.readFileSync(file, "utf8"))?.extensions?.settings;
         for (const id of EXT_IDS) {
           const s = settings?.[id];
-          if (s) return { profile: p, how: s.location === 4 ? "加载已解压" : `location=${s.location}` };
+          if (!s) continue;
+          if (id === STORE_ID) storeHit ||= { profile: p, how: "Chrome 应用商店", store: true, id };
+          else devHit ||= { profile: p, how: s.location === 4 ? "加载已解压" : `location=${s.location}`, store: false, id };
         }
       } catch {}
     }
   }
+  if (storeHit) return { ...storeHit, unpackedAlso: !!devHit, unpackedProfile: devHit?.profile || null };
+  if (devHit) return { ...devHit, unpackedAlso: false, unpackedProfile: null };
   return null;
 }
 
@@ -896,7 +915,6 @@ function doManagedCli() {
     } catch {}
     return;
   }
-  if (!IS_GIT_CHECKOUT) return;
   if (MODE === "check") {
     try {
       const st = fs.lstatSync(MANAGED_CLI_PATH);
@@ -927,10 +945,18 @@ function doManagedCli() {
       return;
     }
   }
-  const binEntry = path.join(ROOT, "bin", "agent-in-chrome.mjs");
+  let execLine;
+  if (IS_GIT_CHECKOUT) {
+    const binEntry = path.join(ROOT, "bin", "agent-in-chrome.mjs");
+    execLine = `exec ${shq(RUNTIME.command)} ${shq(binEntry)} "$@"`;
+  } else {
+    const npxBin = path.join(path.dirname(RUNTIME.command), "npx");
+    if (!fs.existsSync(npxBin)) return;
+    execLine = `exec ${shq(npxBin)} -y ${shq(PKG_NAME)} "$@"`;
+  }
   const body = `#!/bin/sh
 ${MANAGED_CLI_MARKER}
-exec ${shq(RUNTIME.command)} ${shq(binEntry)} "$@"
+${execLine}
 `;
   fs.writeFileSync(MANAGED_CLI_PATH, body);
   fs.chmodSync(MANAGED_CLI_PATH, 0o755);
@@ -1015,6 +1041,93 @@ export function copyAsset(from, to) {
   else fs.copyFileSync(from, to);
 }
 
+const SKILL_COPY_MARKER = ".aic-managed-skill";
+
+/*
+ * 各客户端的全局 skill 落点清单。只对检测到的客户端目录写入指向 ~/.agent-in-chrome/skills 的
+ * 软链（Windows 无权限建软链时回退为带标记文件的拷贝），绝不覆盖或删除非本安装器托管的同名目录。
+ */
+export function agentSkillTargets(home = HOME) {
+  return [
+    { name: "全局 Agent Skills", detectDir: path.join(home, ".agents"), dst: path.join(home, ".agents", "skills", "agent-in-chrome") },
+    { name: "Claude Code", detectDir: path.join(home, ".claude"), dst: path.join(home, ".claude", "skills", "agent-in-chrome") },
+    { name: "Codex CLI", detectDir: path.join(home, ".codex"), dst: path.join(home, ".codex", "skills", "agent-in-chrome") },
+    { name: "Cursor", detectDir: path.join(home, ".cursor"), dst: path.join(home, ".cursor", "skills", "agent-in-chrome") },
+    { name: "Antigravity", detectDir: path.join(home, ".gemini", "config"), dst: path.join(home, ".gemini", "config", "skills", "agent-in-chrome") },
+    { name: "Gemini CLI", detectDir: path.join(home, ".gemini"), dst: path.join(home, ".gemini", "skills", "agent-in-chrome") },
+    { name: "opencode", detectDir: path.join(home, ".config", "opencode"), dst: path.join(home, ".config", "opencode", "skills", "agent-in-chrome") },
+    { name: "WorkBuddy", detectDir: path.join(home, ".workbuddy"), dst: path.join(home, ".workbuddy", "skills", "agent-in-chrome") },
+    { name: "WorkBuddy AI", detectDir: path.join(home, ".workbuddy-ai"), dst: path.join(home, ".workbuddy-ai", "skills", "agent-in-chrome") },
+  ];
+}
+
+function isManagedSkillLink(dst, dataDir = DATA_DIR) {
+  let st;
+  try {
+    st = fs.lstatSync(dst);
+  } catch {
+    return null;
+  }
+  if (st.isSymbolicLink()) {
+    try {
+      const target = path.resolve(path.dirname(dst), fs.readlinkSync(dst));
+      const rel = path.relative(dataDir, target);
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) return "symlink";
+    } catch {}
+    return "foreign";
+  }
+  if (st.isDirectory() && fs.existsSync(path.join(dst, SKILL_COPY_MARKER))) return "copy";
+  return "foreign";
+}
+
+function doAgentSkills() {
+  const skillSrc = path.join(DATA_DIR, "skills", "agent-in-chrome");
+  for (const t of agentSkillTargets(HOME)) {
+    const kind = isManagedSkillLink(t.dst, DATA_DIR);
+    if (MODE === "uninstall") {
+      if (kind === "symlink") {
+        fs.unlinkSync(t.dst);
+        ok(`已移除 ${t.name} skill 链接: ${t.dst}`);
+      } else if (kind === "copy") {
+        removeAndReport(`${t.name} skill 副本`, t.dst);
+      }
+      continue;
+    }
+    if (!fs.existsSync(t.detectDir)) continue;
+    if (MODE === "check") {
+      if (kind === "symlink" || kind === "copy") ok(`${t.name} skill: ${t.dst}`);
+      else if (kind === "foreign") skip(`${t.name} skill: ${t.dst}（已有非本安装器托管的版本，保留）`);
+      else warn(`${t.name} skill 未链接到 ${t.dst}，重跑 ${REINSTALL_CMD} 可自动同步`);
+      continue;
+    }
+    if (kind === "foreign") {
+      skip(`${t.name} skill: ${t.dst} 已存在（非本安装器托管，跳过）`);
+      continue;
+    }
+    fs.mkdirSync(path.dirname(t.dst), { recursive: true });
+    if (kind === "symlink") {
+      try {
+        const cur = path.resolve(path.dirname(t.dst), fs.readlinkSync(t.dst));
+        if (cur === skillSrc) {
+          ok(`${t.name} skill: ${t.dst}`);
+          continue;
+        }
+      } catch {}
+      fs.unlinkSync(t.dst);
+    } else if (kind === "copy") {
+      fs.rmSync(t.dst, { recursive: true, force: true });
+    }
+    try {
+      fs.symlinkSync(skillSrc, t.dst, WIN ? "junction" : "dir");
+      ok(`${t.name} skill: ${t.dst} → ${skillSrc}`);
+    } catch {
+      fs.cpSync(skillSrc, t.dst, { recursive: true, force: true });
+      fs.writeFileSync(path.join(t.dst, SKILL_COPY_MARKER), "managed by agent-in-chrome installer\n");
+      ok(`${t.name} skill: ${t.dst}（副本）`);
+    }
+  }
+}
+
 function doAssets() {
   for (const a of ASSETS) {
     if (MODE === "check") {
@@ -1029,6 +1142,7 @@ function doAssets() {
     copyAsset(a.from, a.to);
     ok(`${a.label}: ${a.to}`);
   }
+  doAgentSkills();
 }
 
 export function listSocks(dir) {
@@ -1148,8 +1262,6 @@ function doLeftovers() {
     }
   });
 }
-
-const STORE_URL = EXT_IDS[1] ? `https://chromewebstore.google.com/detail/${EXT_IDS[1]}` : null;
 
 export function configPathsOf(target) {
   return String(target || "")
@@ -1316,12 +1428,33 @@ export async function run(mode, opts = {}) {
   await stepAsync("前台归还 helper", doForegroundHelper);
   console.log("\n\x1b[1m2. Chrome 扩展\x1b[0m");
   if (!WITH_CRX && MODE === "install") {
-    skip("手动加载模式（加 --with-crx 可改为自动装载）");
+    const hit = extensionLoadedIn();
+    if (hit?.store) {
+      ok(`Chrome 已装载商店版扩展（${hit.profile}）`);
+      if (hit.unpackedAlso)
+        warn(`检测到本地开发版扩展同时存在（${hit.unpackedProfile}），建议去 chrome://extensions 移除本地开发版避免重复`);
+    } else if (hit) {
+      STORE_URL
+        ? warn(`Chrome 当前装载的是本地版（${hit.profile}，${hit.how}），建议改用 Chrome 应用商店版（自动更新）：${STORE_URL}`)
+        : ok(`Chrome 已装载（${hit.profile}，${hit.how}）`);
+    } else if (STORE_URL) {
+      skip(`Chrome 尚未装载扩展 — 打开 Chrome 应用商店一键添加：${STORE_URL}`);
+    } else {
+      skip("手动加载模式（加 --with-crx 可改为自动装载）");
+    }
   } else if (!WITH_CRX && MODE === "check") {
     const hit = extensionLoadedIn();
-    hit
-      ? ok(`Chrome 已装载（${hit.profile}，${hit.how}）`)
-      : bad("Chrome 尚未装载扩展（去 chrome://extensions 加载已解压）");
+    if (hit) {
+      ok(`Chrome 已装载（${hit.profile}，${hit.how}）`);
+      if (hit.unpackedAlso)
+        warn(`检测到本地开发版扩展同时存在（${hit.unpackedProfile}），建议去 chrome://extensions 移除本地开发版避免重复`);
+    } else {
+      bad(
+        STORE_URL
+          ? `Chrome 尚未装载扩展 — 打开 Chrome 应用商店一键添加：${STORE_URL}`
+          : "Chrome 尚未装载扩展（去 chrome://extensions 加载已解压）"
+      );
+    }
   } else {
     if (MODE === "install") {
       try {
@@ -1391,12 +1524,28 @@ function printRegistered(res) {
 function printOutro(agentResult) {
   printRegistered(agentResult);
   if (MODE === "install") {
-    const steps = WITH_CRX
-      ? `  \x1b[33m完全退出 Chrome 再重开\x1b[0m（⌘Q，不是关窗口）——只有\x1b[1m自动装扩展\x1b[0m
+    const loaded = !WITH_CRX ? extensionLoadedIn() : null;
+    const extDir = IS_GIT_CHECKOUT ? path.join(ROOT, "extension") : EXT_STABLE_DIR;
+    let steps;
+    if (WITH_CRX) {
+      steps = `  \x1b[33m完全退出 Chrome 再重开\x1b[0m（⌘Q，不是关窗口）——只有\x1b[1m自动装扩展\x1b[0m
   这条路要重启（Chrome 只在启动时扫 External Extensions 目录）。
-  Chrome 可能弹一个「已添加新扩展程序」的气泡，点启用即可。`
-      : `  chrome://extensions → 右上角开「开发者模式」→「加载已解压的扩展程序」→ 选：
-       ${IS_GIT_CHECKOUT ? path.join(ROOT, "extension") : EXT_STABLE_DIR}${
+  Chrome 可能弹一个「已添加新扩展程序」的气泡，点启用即可。`;
+    } else if (STORE_URL && loaded?.store) {
+      steps = `  \x1b[32m✓ Chrome 应用商店版扩展已就位\x1b[0m（${loaded.profile}），不用重启 Chrome。${
+        loaded.unpackedAlso
+          ? `\n  \x1b[33m!\x1b[0m 检测到本地加载版仍在（${loaded.unpackedProfile}），建议到 chrome://extensions 移除旧的本地版。`
+          : ""
+      }`;
+    } else if (STORE_URL) {
+      steps = `  \x1b[1m1. 从 Chrome 应用商店一键安装扩展\x1b[0m（不用开开发者模式、自动更新）：
+     \x1b[36m${STORE_URL}\x1b[0m
+  \x1b[1m2. 把扩展钉到工具栏\x1b[0m：地址栏右边的拼图图标 🧩 → Agent in Chrome → 点图钉。
+  \x1b[1m不用重启 Chrome。\x1b[0m扩展装好后 30 秒内自动连上；等不及就点扩展图标 →「立即重连」。
+  （无法访问 Chrome 应用商店？离线兜底：chrome://extensions 开开发者模式 →「加载已解压」选 ${extDir}）`;
+    } else {
+      steps = `  chrome://extensions → 右上角开「开发者模式」→「加载已解压的扩展程序」→ 选：
+       ${extDir}${
          IS_GIT_CHECKOUT
            ? ""
            : `
@@ -1413,6 +1562,7 @@ function printOutro(agentResult) {
   等不及就点一下扩展图标 →「重连」，立即生效。
   （Chrome 是在每次 connectNative 时现读 native host 配置的，不是只在启动时读——
    这一条 0.31.0 实测推翻了旧说法。）`;
+    }
 
     console.log(`
 \x1b[1m还差这些：\x1b[0m
@@ -1479,8 +1629,9 @@ export const FLAGS_USAGE = `用法：node scripts/install.mjs [--check | --unins
   --yes / -y       跳过逐个确认
   --agents=a,b     只注册这些 agent。可用 id 见 --check 的输出，当前是：
                    claude-code、claude-desktop、workbuddy、workbuddy-ai、zcode、
-                   opencode、kimi、gemini、antigravity、qoder-cli、qoder-cli-cn、
-                   qoder-ide-cn、trae-cn、qoder-ide、trae、deepseek-harness、codex
+                   opencode、kimi、gemini、antigravity、cursor、windsurf、
+                   qoder-cli、qoder-cli-cn、qoder-ide-cn、trae-cn、qoder-ide、
+                   trae、deepseek-harness、codex
   --no-agents      跳过 agent 注册
   --print-config[=json|toml|claude-cli]
                    只把安装事实（路径、启动方式、扩展目录、各 agent 状态）打到 stdout，

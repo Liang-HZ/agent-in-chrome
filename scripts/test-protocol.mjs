@@ -530,7 +530,40 @@ console.log("\n\x1b[1m8. 进度通知（慢工具 + progressToken）\x1b[0m");
   check("不带 progressToken 就一条都不发", s.frames.filter((f) => f.method === "notifications/progress").length === before2);
   await s.rpc("tools/call", { name: "browser_status", arguments: {}, _meta: { progressToken: "pt-2" } });
   check("快工具带了 token 也不发（协议允许「选择不发」）", s.frames.filter((f) => f.params?.progressToken === "pt-2").length === 0);
+
+  const h2 = fakeHost(s.sock, s.token, {
+    status: () => ({ connected: true, tabs: [] }),
+    eval_js: () => ({ value: 42 }),
+  });
   h.c.destroy();
+  await sleep(150);
+  const rFast = await s.rpc("tools/call", {
+    name: "browser_eval",
+    arguments: { expression: "fast" },
+    _meta: { progressToken: "pt-eval-fast" },
+  });
+  check("延迟进度工具短耗时（<2.5s）零通知不刷屏", rFast.result?.isError === false && s.frames.filter((f) => f.params?.progressToken === "pt-eval-fast").length === 0);
+
+  const h3 = fakeHost(s.sock, s.token, { status: () => ({ connected: true, tabs: [] }) });
+  h2.c.destroy();
+  await sleep(150);
+  const slowEvalId = s.nextId();
+  s.send({
+    jsonrpc: "2.0",
+    id: slowEvalId,
+    method: "tools/call",
+    params: { name: "browser_eval", arguments: { expression: "slow" }, _meta: { progressToken: "pt-eval-slow" } },
+  });
+  const slowProg = () => s.frames.filter((f) => f.method === "notifications/progress" && f.params?.progressToken === "pt-eval-slow");
+  await sleep(400);
+  check("延迟进度工具刚发出时不抢发「已发出」", slowProg().length === 0, JSON.stringify(slowProg()));
+  check("延迟进度工具超过 2.5s 后自动发心跳保活", await until(() => slowProg().length >= 1, 5000), JSON.stringify(slowProg()));
+  const evalFrame = h3.seen.find((f) => f.type === "call" && f.tool === "eval_js" && f.args?.expression === "slow");
+  check("慢 eval 确实过了桥", !!evalFrame);
+  h3.c.write(JSON.stringify({ id: evalFrame.id, type: "result", ok: true, data: { value: "done" } }) + "\n");
+  check("慢 eval 正常返回", await until(() => s.frames.some((f) => f.id === slowEvalId && f.result?.isError === false), 5000));
+  check("慢 eval 曾发过心跳则收尾补一条「完成」", await until(() => /完成/.test(slowProg().slice(-1)[0]?.params?.message || ""), 5000), JSON.stringify(slowProg()));
+  h3.c.destroy();
   s.p.kill();
 }
 

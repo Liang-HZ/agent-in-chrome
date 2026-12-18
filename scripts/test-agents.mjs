@@ -43,6 +43,8 @@ const GUARDED = [
   path.join(REAL_HOME, ".config", "opencode", "opencode.json"),
   path.join(REAL_HOME, ".gemini", "settings.json"),
   path.join(REAL_HOME, ".gemini", "config", "mcp_config.json"),
+  path.join(REAL_HOME, ".cursor", "mcp.json"),
+  path.join(REAL_HOME, ".codeium", "windsurf", "mcp_config.json"),
   path.join(REAL_HOME, ".workbuddy", "mcp.json"),
   path.join(REAL_HOME, ".workbuddy-ai", "mcp.json"),
   path.join(REAL_HOME, ".qoder", "settings.json"),
@@ -845,7 +847,7 @@ console.log("\n\x1b[1mWindows 的 GUI 条目形状：cmd /c\x1b[0m");
     const p = list.find((a) => a.id === id)?.preview;
     return JSON.stringify((typeof p === "function" ? p() : p) || []);
   };
-  for (const id of ["claude-desktop", "workbuddy", "workbuddy-ai", "zcode", "antigravity", "qoder-ide", "trae", "qoder-ide-cn", "trae-cn"]) {
+  for (const id of ["claude-desktop", "workbuddy", "workbuddy-ai", "zcode", "antigravity", "cursor", "windsurf", "qoder-ide", "trae", "qoder-ide-cn", "trae-cn"]) {
     const p = entryOf(winAgents, id);
     check(`${id}：win32 上是 cmd /c 包一层`, p.includes('\\"command\\": \\"cmd\\"') && p.includes("/c") && p.includes("mcp-launcher.bat"), p.slice(0, 200));
   }
@@ -856,7 +858,7 @@ console.log("\n\x1b[1mWindows 的 GUI 条目形状：cmd /c\x1b[0m");
     entryOf(winAgents, "deepseek-harness")
   );
   check("CLI 客户端不受影响（还是 node + server.mjs）", entryOf(winAgents, "kimi").includes('\\"command\\": \\"node\\"'), entryOf(winAgents, "kimi"));
-  for (const id of ["claude-desktop", "workbuddy", "workbuddy-ai", "zcode", "trae"]) {
+  for (const id of ["claude-desktop", "workbuddy", "workbuddy-ai", "zcode", "cursor", "windsurf", "trae"]) {
     const p = entryOf(darwinAgents, id);
     check(`${id}：darwin 形状不变（command 就是启动器本身）`, p.includes("/rt/mcp-launcher.sh") && !p.includes("cmd"), p.slice(0, 200));
   }
@@ -1055,6 +1057,66 @@ if (process.platform !== "win32") {
   runInstaller(["--uninstall"], home);
   check("P1-5: --uninstall 不删非受管文件", fs.existsSync(wrapPath));
 
+  fs.rmSync(home, { recursive: true, force: true });
+}
+
+{
+  console.log("\n\x1b[1mCursor & Windsurf：探测、注册、自检、卸载\x1b[0m");
+  const home = makeHome([
+    [".cursor/mcp.json", canonicalJson({ mcpServers: { other: { command: "echo", args: ["ok"] } } })],
+    [".codeium/windsurf/mcp_config.json", canonicalJson({ mcpServers: { keep: { command: "echo", args: ["ok"] } } })],
+  ]);
+  const launcher = path.join(home, ".agent-in-chrome", "agent-in-chrome", "mcp-launcher.sh");
+  fs.mkdirSync(path.dirname(launcher), { recursive: true });
+  fs.writeFileSync(launcher, "#!/bin/sh\n");
+  fs.chmodSync(launcher, 0o755);
+  const o = { home, platform: "darwin", serverPath: SERVER_PATH, mcpLauncher: launcher, yes: true };
+  const detected = buildAgents(o).filter((a) => a.detected).map((a) => a.id);
+  check("认出 Cursor 与 Windsurf", detected.includes("cursor") && detected.includes("windsurf"), detected.join(","));
+
+  const ins = await quiet(() => runAgents("install", { ...o, agents: ["cursor", "windsurf"] }));
+  check("Cursor 与 Windsurf 均注册成功", ins.value.installed.includes("cursor") && ins.value.installed.includes("windsurf"), JSON.stringify(ins.value));
+  const curCfg = JSON.parse(fs.readFileSync(path.join(home, ".cursor/mcp.json"), "utf8"));
+  const wsCfg = JSON.parse(fs.readFileSync(path.join(home, ".codeium/windsurf/mcp_config.json"), "utf8"));
+  check("Cursor 写入 launcher 且保留其他 server", curCfg.mcpServers?.["agent-in-chrome"]?.command === launcher && !!curCfg.mcpServers?.other);
+  check("Windsurf 写入 launcher 且保留其他 server", wsCfg.mcpServers?.["agent-in-chrome"]?.command === launcher && !!wsCfg.mcpServers?.keep);
+
+  await quiet(() => runAgents("uninstall", { ...o, agents: ["cursor", "windsurf"] }));
+  const curAfter = JSON.parse(fs.readFileSync(path.join(home, ".cursor/mcp.json"), "utf8"));
+  const wsAfter = JSON.parse(fs.readFileSync(path.join(home, ".codeium/windsurf/mcp_config.json"), "utf8"));
+  check("卸载只摘 agent-in-chrome，不动其他 server", !curAfter.mcpServers?.["agent-in-chrome"] && !!curAfter.mcpServers?.other && !wsAfter.mcpServers?.["agent-in-chrome"] && !!wsAfter.mcpServers?.keep);
+  fs.rmSync(home, { recursive: true, force: true });
+}
+
+if (process.platform !== "win32") {
+  console.log("\n\x1b[1mSkill 自动链接到各客户端目录 + 商店优先引导\x1b[0m");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "aic-skill-link-"));
+  SANDBOX_HOMES.push(home);
+  fakeBrowserDir(home);
+  fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".cursor"), { recursive: true });
+  const customSkill = path.join(home, ".codex", "skills", "agent-in-chrome");
+  fs.mkdirSync(customSkill, { recursive: true });
+  fs.writeFileSync(path.join(customSkill, "SKILL.md"), "custom-user-skill");
+
+  const r1 = runInstaller(["--yes", "--no-agents"], home);
+  const claudeLink = path.join(home, ".claude", "skills", "agent-in-chrome");
+  const cursorLink = path.join(home, ".cursor", "skills", "agent-in-chrome");
+  check("检测到 ~/.claude 与 ~/.cursor 时自动链接 skill", r1.status === 0 && fs.lstatSync(claudeLink).isSymbolicLink() && fs.lstatSync(cursorLink).isSymbolicLink(), r1.out.slice(-400));
+  check("未装 Chrome 扩展时安装引导指向 Chrome 应用商店", r1.out.includes("https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml"), r1.out.slice(-500));
+  check("非本安装器托管的自定义 skill 绝不覆盖", fs.readFileSync(path.join(customSkill, "SKILL.md"), "utf8") === "custom-user-skill");
+
+  const chromeBase =
+    process.platform === "darwin"
+      ? path.join(home, "Library", "Application Support", "Google", "Chrome")
+      : path.join(home, ".config", "google-chrome");
+  fs.mkdirSync(path.join(chromeBase, "Default", "Extensions", "menddiogpdbejmgoeikokenecambioml", "0.57.0_0"), { recursive: true });
+  fs.writeFileSync(path.join(chromeBase, "Default", "Preferences"), "{}");
+  const r2 = runInstaller(["--yes", "--no-agents"], home);
+  check("检测到商店版扩展时安装器直接报已就位", r2.out.includes("Chrome 已装载商店版扩展"), r2.out.slice(0, 600));
+
+  const un = runInstaller(["--uninstall"], home);
+  check("卸载移除托管 skill 链接且保留用户自定义 skill", un.status === 0 && !fs.existsSync(claudeLink) && !fs.existsSync(cursorLink) && fs.readFileSync(path.join(customSkill, "SKILL.md"), "utf8") === "custom-user-skill", un.out.slice(-400));
   fs.rmSync(home, { recursive: true, force: true });
 }
 

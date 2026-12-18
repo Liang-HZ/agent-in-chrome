@@ -18,7 +18,7 @@ description: 用 browser_* 工具驱动用户自己的 Chrome(复用其登录态
 | 只想给新元素拿号 | `refresh_refs` | 再读一次整页 |
 | 同源带登录态请求接口 | `fetch`（自带 `HttpOnly` Cookie，支持 `outFile`） | `eval` 里手写 `fetch()` |
 | 批量取数据、读尾部正文 | 一条 `eval` 在页内 map 完 / `read_page` 负 `textOffset` | 逐元素读页面 |
-| 填下拉/勾选/单选/日期/滑块 | `set`(`read_page` 的 `ref_N` 和 `find` 的 `ref_b…`都收;填表就 `read_page` 一次拿全所有 ref 再逐个 set) | `type`(对它们静默无效) |
+| 填下拉/勾选/单选/日期/滑块 | `set`(支持 `ref_N`、`ref_b…` 或唯一 CSS `selector`;`read_page` 已为 `<select>` 附带 `options` 摘要) | `type`(对它们静默无效) |
 | 知道在等什么（含取单个表达式返回值） | `wait_for`（`js` 直接返回 `jsValue`，`selector` 返回 `matchedText`，能塞进 `batch`） | `eval` 里手写 `while`/`setTimeout` 轮询 |
 | 不知道在等什么 | `settleMs`（`read_page` / `click` 均支持） | 固定 sleep(永远不用) |
 | 版式、对齐、遮挡 | `screenshot` | 读文字猜 |

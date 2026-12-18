@@ -8,11 +8,11 @@ by Liang · [liangai.org](https://liangai.org)
 
 It inherits the sessions you're already logged into: intranet tools, Gmail, admin dashboards, staging environments. No re-authentication, no profile migration.
 
-[中文](./README.md) · [Quick start](#quick-start) · [Extension vs CLI mode](#two-modes) · [Tools](#tool-reference) · [Security](#security-and-transparency)
+[中文](./README.md) · [Chrome Web Store](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml) · [Let your agent install it](./AGENT_INSTALL.md) · [Quick start](#quick-start) · [Extension vs CLI mode](#two-modes) · [Tools](#tool-reference) · [Security](#security-and-transparency)
 
+[![Chrome Web Store](https://img.shields.io/badge/Chrome%20Web%20Store-Install-4285F4?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)
 [![npm](https://img.shields.io/npm/v/@liang-hz/agent-in-chrome?color=cb3837&label=npm)](https://www.npmjs.com/package/@liang-hz/agent-in-chrome)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
-[![Chrome](https://img.shields.io/badge/Chrome-125%2B-4285F4?logo=googlechrome&logoColor=white)](#quick-start)
 [![tests](https://img.shields.io/github/actions/workflow/status/Liang-HZ/agent-in-chrome/test.yml?branch=main&label=tests)](https://github.com/Liang-HZ/agent-in-chrome/actions/workflows/test.yml)
 
 </div>
@@ -79,19 +79,31 @@ Agent in Chrome connects an AI agent (Claude Code, Claude Desktop, Trae, Codex, 
 > Node's global `WebSocket` — **Node 22+ only**; the default pipe transport works fine on older Node.
 > See [docs/CLI.md](docs/CLI.md).
 
-### Step one: run the installer
+### Option A (fastest): let your AI agent install it
 
-The fastest route is to **paste this at your agent and let it install for you**:
+**Paste this single line into your agent** (Claude Code, Cursor, Windsurf, Codex, Antigravity, Gemini CLI, Trae, WorkBuddy, or any MCP agent — no pre-installed skill needed):
 
+```text
+Install Agent in Chrome for me by following https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md
 ```
-Install agent-in-chrome for me: npx @liang-hz/agent-in-chrome@latest install
-Then tell me which steps I still have to do by hand.
-```
 
-Or run it yourself:
+Your agent installs the local bridge from npm, configures MCP, links the skill, and hands you the single Chrome Web Store link to click.
+
+---
+
+### Option B: manual 2-step setup (30 seconds, in either order)
+
+#### Step one: install the Chrome Web Store extension (1 click)
+
+1. Open **[Agent in Chrome on the Chrome Web Store](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)** and click **Add to Chrome**.
+2. Click the puzzle-piece icon 🧩 next to the address bar and **pin Agent in Chrome** to the toolbar.
+
+No Developer Mode required, and the store keeps the extension auto-updated. A welcome page opens with one-click copy buttons for the local bridge step.
+
+#### Step two: run the local bridge installer
 
 ```bash
-npx @liang-hz/agent-in-chrome@latest install     # install (from a git clone: node scripts/install.mjs, equivalent)
+npx @liang-hz/agent-in-chrome@latest install     # install (reversible, backs up configs)
 npx @liang-hz/agent-in-chrome check              # self-check, changes nothing (non-zero exit if anything failed)
 npx @liang-hz/agent-in-chrome uninstall          # uninstall, fully reversible
 ```
@@ -100,42 +112,27 @@ All three subcommands exit on whether anything failed: 0 when everything passed,
 check did not; a mistyped flag prints the help and also exits non-zero. So
 `npx @liang-hz/agent-in-chrome check && your-command` works.
 
-**Installing into a client the installer doesn't cover yet, or it installed but nothing connects?**
-Have your agent run `/install-agent-in-chrome` (or just say "install agent-in-chrome for me"). It
-starts from `npx @liang-hz/agent-in-chrome check --print-config`, which prints this machine's exact
-configuration — runtime absolute paths, native host name, extension ID, launcher command — and only
-then goes looking for where that client keeps its MCP config, writing the entry in that client's own
-schema. Guessing the paths is how this usually fails: a wrong path gets you a bare
-`Connection closed` and nothing else.
-
 The installer will (every step reversible, and every file it's about to touch is listed before it touches it):
 
-1. Sync the runtime into `~/.agent-in-chrome/agent-in-chrome/` and write the native host manifest into each Chromium browser's `NativeMessagingHosts/` directory.
-2. Detect the agents on your machine (Claude Code, Claude Desktop, WorkBuddy, WorkBuddy AI, ZCode, opencode, Kimi CLI, Gemini CLI, Antigravity, Qoder CLI, Qoder IDE, Trae, Codex CLI, DeepSeek Harness, plus the China builds Qoder CN CLI / Qoder CN IDE / Trae CN — 17 in total), show you the exact file and content it would write for each, and register the MCP server after you confirm (originals backed up automatically; `--yes` skips the per-agent prompts, `--agents=claude-code,trae` narrows the set, `--no-agents` skips this entirely).
+1. Sync the runtime into `~/.agent-in-chrome/agent-in-chrome/` and write the native host manifest into each Chromium browser's `NativeMessagingHosts/` directory (allowing the official Chrome Web Store ID `menddiogpdbejmgoeikokenecambioml`).
+2. Detect the agents on your machine (Claude Code, Claude Desktop, Cursor, Windsurf, Codex CLI, Antigravity, Gemini CLI, opencode, Kimi CLI, WorkBuddy, WorkBuddy AI, ZCode, Qoder CLI, Qoder IDE, Trae, DeepSeek Harness, plus the China builds Qoder CN CLI / Qoder CN IDE / Trae CN — 19 in total), show you the exact file and content it would write for each, and register the MCP server after you confirm (originals backed up automatically; `--yes` skips prompts, `--agents=claude-code,cursor,codex` narrows the set, `--no-agents` skips registration).
 3. Generate a **connection token unique to this machine** (mode `0600`, never committed, never uploaded) — see [Security and transparency](#security-and-transparency).
-4. Install **two skills and two commands**: `skills/agent-in-chrome/` (including the reference handbooks under `references/`, which teach the agent how to use the browser tools) and `skills/install-agent-in-chrome/` (which teaches it how to install this into another client) are copied to `~/.agent-in-chrome/skills/`, and the `/agent-in-chrome` and `/install-agent-in-chrome` commands to `~/.agent-in-chrome/commands/`.
+4. Install the skills and commands into `~/.agent-in-chrome/` and automatically symlink `agent-in-chrome` into detected clients' global skills directories (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/config/skills`, etc. — skipping any non-managed existing directory).
 
-### Step two: install the Chrome extension (the only manual step)
+**Installing into a client the installer doesn't cover yet, or it installed but nothing connects?**
+Point your agent at [AGENT_INSTALL.md](./AGENT_INSTALL.md) or run `/install-agent-in-chrome`. It starts from `npx @liang-hz/agent-in-chrome check --print-config` to get exact machine paths and writes the entry in that client's own schema.
 
-> **Load unpacked is currently the only route.** The Chrome Web Store listing is still going through
-> review, so you won't find it by searching the store. Browsers don't allow silent extension installs
-> from the command line either — so these few clicks can't be automated away. You only do them once.
-> The cost is that **an unpacked extension does not auto-update** (see [Updates and versioning](#updates-and-versioning)
-> for how to upgrade it); the store build, once live, updates itself and becomes the recommended entry point.
+**The two steps work in either order, with no Chrome restart required.** Once installed, the extension dials in automatically within 30 seconds (or click the extension icon → **Reconnect**). Reconnect MCP in your agent (e.g. `/mcp`).
 
-1. Type `chrome://extensions` in the address bar and hit Enter.
-2. Turn on **Developer mode** (top right) — **without it, the button in step 3 does not appear**.
-3. Click **Load unpacked** (top left) and pick **the extension directory the installer printed at the end**:
-   - npx / npm install: `~/.agent-in-chrome/extension`
-     (macOS file pickers hide dot-directories by default: press `⇧⌘.` to show hidden files, or `⇧⌘G` to paste the path)
-   - git clone: `extension/` in the repo
-4. An "Agent in Chrome" card appears — that's it installed. The ID on that card must read
-   `eknmigackgheebnojadpjepdoebpfnil`; **if it doesn't, you picked the wrong directory** (the native
-   host only accepts that ID).
-5. **Pin it to the toolbar**: click the puzzle-piece icon 🧩 next to the address bar, find Agent in
-   Chrome, click the pin. Every "click the extension icon" below means that one.
+<details>
+<summary>Can't reach the Chrome Web Store? Offline / developer "Load unpacked" fallback</summary>
 
-**The two steps work in either order.** The native host manifest names a fixed extension ID and doesn't care whether the extension exists yet; once installed, the extension dials in on its own (every 30 seconds, backing off to 60s and at most 2 minutes while no agent is connected, and resetting the moment a call arrives — the popup's 「立即重连」(reconnect now) button is the instant fallback). **You don't need to restart Chrome or your agent**: Chrome re-reads the host config on every `connectNative`, and on the agent side `/mcp` reconnects (supported by Claude Code and WorkBuddy).
+1. Run `npx @liang-hz/agent-in-chrome@latest install` first (it copies the full extension to `~/.agent-in-chrome/extension`; git clones use `extension/`).
+2. Open `chrome://extensions`, turn on **Developer mode** (top right), and click **Load unpacked** → choose `~/.agent-in-chrome/extension` (on macOS press `⇧⌘G` to paste hidden paths).
+3. Confirm the card ID is `eknmigackgheebnojadpjepdoebpfnil` and pin it to the toolbar.
+4. Unpacked builds do not auto-update — hit the reload button on the card after upgrading the local package.
+
+</details>
 
 ### Step three: check that it connected
 
@@ -316,13 +313,13 @@ actually landed. It passes through `--yes`, `--agents=claude-code,codex`, and `-
 
 **The Chrome extension** ships through a separate channel and `update` does not touch it:
 
-- **Loaded unpacked (everyone, today)**: after upgrading the local components, go to
+- **Installed from the Chrome Web Store (recommended)**: the store updates it automatically; nothing
+  to do. (npm running one or two minors ahead of the store is normal review lag and the extension
+  won't nag about it; it only speaks up when the gap is large enough that the update has probably stalled.)
+- **Loaded unpacked (offline / dev fallback)**: after upgrading the local components, go to
   `chrome://extensions` and hit the reload button on the card — `install` / `update` has already
   replaced the copy in `~/.agent-in-chrome/extension`, and reload is what makes Chrome re-read it.
   No Chrome restart, and no need to "Load unpacked" a second time.
-- **Installed from the Web Store** (once the listing is live): the store updates it for you; nothing
-  to do. (npm running one or two minors ahead of the store is normal review lag and the extension
-  won't nag about it; it only speaks up when the gap is large enough that the update has probably stalled.)
 
 When the two sides disagree, `browser_status`'s `versions` field reports it honestly and the agent
 gets a one-time version-mismatch notice — that's not a fault; npm and the store release

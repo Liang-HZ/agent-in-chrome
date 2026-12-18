@@ -517,6 +517,8 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
   const kimiConfig = path.join(home, ".kimi", "mcp.json");
   const geminiConfig = path.join(home, ".gemini", "settings.json");
   const antigravityConfig = path.join(home, ".gemini", "config", "mcp_config.json");
+  const cursorConfig = path.join(home, ".cursor", "mcp.json");
+  const windsurfConfig = path.join(home, ".codeium", "windsurf", "mcp_config.json");
   const qoderCliConfig = path.join(home, ".qoder", "settings.json");
   const qoderCliBin = findOnPath("qodercli", platform) || (fs.existsSync(path.join(home, ".qoder", "bin", "qodercli")) ? path.join(home, ".qoder", "bin", "qodercli") : null);
   const qoderLive = (dataFolder, appDataName) => {
@@ -735,6 +737,28 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       install: () => installJsonEntry("Antigravity", antigravityConfig, desktopEntry),
       check: () => checkJsonEntry("Antigravity", antigravityConfig, desktopEntry, guiCheck),
       uninstall: () => uninstallJsonEntry("Antigravity", antigravityConfig),
+    },
+    {
+      // Cursor：标准 mcpServers，GUI 应用走 launcher
+      id: "cursor",
+      name: "Cursor",
+      detected: fs.existsSync(path.join(home, ".cursor")),
+      target: cursorConfig,
+      preview: previewJson(desktopEntry),
+      install: () => installJsonEntry("Cursor", cursorConfig, desktopEntry),
+      check: () => checkJsonEntry("Cursor", cursorConfig, desktopEntry, guiCheck),
+      uninstall: () => uninstallJsonEntry("Cursor", cursorConfig),
+    },
+    {
+      // Windsurf：标准 mcpServers，GUI 应用走 launcher
+      id: "windsurf",
+      name: "Windsurf",
+      detected: fs.existsSync(path.join(home, ".codeium", "windsurf")),
+      target: windsurfConfig,
+      preview: previewJson(desktopEntry),
+      install: () => installJsonEntry("Windsurf", windsurfConfig, desktopEntry),
+      check: () => checkJsonEntry("Windsurf", windsurfConfig, desktopEntry, guiCheck),
+      uninstall: () => uninstallJsonEntry("Windsurf", windsurfConfig),
     },
     {
       id: "qoder-cli",

@@ -1265,6 +1265,27 @@ console.log("\n\x1b[1mP4-7 batch 步骤参数：兼容 params + 未知键要在�
   const okArguments = await call({ steps: [{ tool: "browser_eval", arguments: { expression: "1" } }] });
   check("arguments 这个既有别名照旧收", !/什么都没做/.test(okArguments), oneline(okArguments, 200));
 
+  seen.length = 0;
+  const ownPref1 = await call({ steps: [{ tool: "mcp__agent-in-chrome__browser_eval", args: { expression: "1+1" } }] });
+  const ownPref2 = await call({ steps: [{ tool: "agent-in-chrome_browser_eval", args: { expression: "2+2" } }] });
+  check("batch 剥离 mcp__agent-in-chrome__ 前缀正常执行", /"ok":true/.test(ownPref1) && seen.some((x) => x.tool === "eval_js" && x.args?.expression === "1+1"), oneline(ownPref1, 200));
+  check("batch 剥离 agent-in-chrome_ 前缀正常执行", /"ok":true/.test(ownPref2) && seen.some((x) => x.tool === "eval_js" && x.args?.expression === "2+2"), oneline(ownPref2, 200));
+
+  const ownDeny = await call({ steps: [{ tool: "mcp__agent-in-chrome__browser_close_all", args: {} }] });
+  check("batch 前缀剥离排在 BATCH_DENY 之前，禁进 batch 的工具照拦", /不能放进 batch/.test(ownDeny) && /什么都没做/.test(ownDeny), oneline(ownDeny, 200));
+
+  const foreign1 = await call({ steps: [{ tool: "foo_browser_status", args: {} }] });
+  const foreign2 = await call({ steps: [{ tool: "mcp__other-server__browser_click", args: { ref: "ref_1" } }] });
+  check("batch 绝不剥离陌生/第三方前缀（foo_browser_status 拒）", /不存在/.test(foreign1) && /什么都没做/.test(foreign1), oneline(foreign1, 200));
+  check("batch 绝不剥离第三方 MCP 前缀（mcp__other-server__ 拒）", /不存在/.test(foreign2) && /什么都没做/.test(foreign2), oneline(foreign2, 200));
+
+  seen.length = 0;
+  const byName = await call({ steps: [{ name: "browser_eval", arguments: { expression: "3+3" } }] });
+  check("batch 步骤兼容 MCP 风格的 name 键", /"ok":true/.test(byName) && seen.some((x) => x.tool === "eval_js" && x.args?.expression === "3+3"), oneline(byName, 200));
+
+  const conflict = await call({ steps: [{ tool: "browser_eval", name: "browser_status", args: { expression: "1" } }] });
+  check("batch 同一步同时给 tool 和 name 显式拒掉", /不能同时给 tool 和 name/.test(conflict) && /什么都没做/.test(conflict), oneline(conflict, 200));
+
   clearInterval(pump);
   h.c.destroy();
   S.kill();

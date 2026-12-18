@@ -8,11 +8,11 @@ by Liang · [liangai.org](https://liangai.org)
 
 直接继承你现有的登录态——内网系统、OA、Gmail、后台管理页，不用再解决一遍身份问题。
 
-[English](./README.en.md) · [快速开始](#快速开始) · [插件模式 vs CLI 模式](#两种模式) · [工具清单](#工具清单) · [安全与透明度](#安全与透明度)
+[English](./README.en.md) · [Chrome 应用商店](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml) · [让 Agent 替你装](./AGENT_INSTALL.md) · [快速开始](#快速开始) · [插件模式 vs CLI 模式](#两种模式) · [工具清单](#工具清单) · [安全与透明度](#安全与透明度)
 
+[![Chrome Web Store](https://img.shields.io/badge/Chrome%20Web%20Store-安装扩展-4285F4?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)
 [![npm](https://img.shields.io/npm/v/@liang-hz/agent-in-chrome?color=cb3837&label=npm)](https://www.npmjs.com/package/@liang-hz/agent-in-chrome)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
-[![Chrome](https://img.shields.io/badge/Chrome-125%2B-4285F4?logo=googlechrome&logoColor=white)](#快速开始)
 [![测试](https://img.shields.io/github/actions/workflow/status/Liang-HZ/agent-in-chrome/test.yml?branch=main&label=%E6%B5%8B%E8%AF%95)](https://github.com/Liang-HZ/agent-in-chrome/actions/workflows/test.yml)
 
 </div>
@@ -78,19 +78,31 @@ Agent in Chrome 把 AI agent（Claude Code、Claude Desktop、Trae、Codex……
 > CLI 模式的 `AGENT_IN_CHROME_KEEP=1` 那条路上——它要 Node 的全局 `WebSocket`，**Node 22 才有**；
 > 老 Node 上默认的管道通道照常能跑，见 [docs/CLI.md](docs/CLI.md)。
 
-### 第一步：跑安装器
+### 方式 A（最省事）：让你的 AI agent 自动装
 
-最快的方式——**把下面这句话贴给你的 agent，让它替你装**：
+**把下面这句话直接贴给你的 agent**（Claude Code / Cursor / Windsurf / Codex / Antigravity / Gemini CLI / Trae / WorkBuddy…… 无需预装任何 skill）：
 
+```text
+帮我安装 Agent in Chrome，按 https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md 执行
 ```
-帮我安装 agent-in-chrome：npx @liang-hz/agent-in-chrome@latest install
-装完告诉我还需要我手动做哪几步。
-```
 
-或者自己跑：
+agent 会自动跑通本机桥接组件安装、MCP 注册与 skill 同步，然后只把唯一需要你点一下的 Chrome 应用商店链接发给你。
+
+---
+
+### 方式 B：自己手动两步装（30 秒，两步顺序随意）
+
+#### 第一步：在 Chrome 应用商店一键安装扩展
+
+1. 打开 **[Chrome 应用商店 — Agent in Chrome](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)**，点「添加至 Chrome」。
+2. 点地址栏右边的拼图图标 🧩 → 找到 Agent in Chrome → 点图钉**钉到工具栏**。
+
+商店版**不需要开开发者模式、会自动更新**，装完后会自动打开欢迎页，提供一键复制的本机安装命令。
+
+#### 第二步：在终端跑一行装本机桥接组件
 
 ```bash
-npx @liang-hz/agent-in-chrome@latest install     # 装（git 克隆用户：node scripts/install.mjs，等价）
+npx @liang-hz/agent-in-chrome@latest install     # 安装（全部可逆，改前自动备份）
 npx @liang-hz/agent-in-chrome check              # 自检，不改任何东西（有一项没过就非零退出）
 npx @liang-hz/agent-in-chrome uninstall          # 卸载，全部可逆
 ```
@@ -98,40 +110,27 @@ npx @liang-hz/agent-in-chrome uninstall          # 卸载，全部可逆
 三个子命令的退出码都是「有没有 ✗」：全绿 0，任一项没过非零；旗标写错时打印帮助并以非零退出。
 所以 `npx @liang-hz/agent-in-chrome check && 你的命令` 这种串写法是成立的。
 
-**装到安装器没收录的客户端，或者装完不通？**让 agent 跑 `/install-agent-in-chrome`
-（或者直接说「帮我装 agent-in-chrome」）。它会先用
-`npx @liang-hz/agent-in-chrome check --print-config` 拿到本机的精确配置——运行时绝对路径、
-native host 名、扩展 ID、启动器命令——再去探那家客户端把 MCP 配置放在哪，照着它自己的
-schema 写进去。路径靠猜是这件事最常见的失败方式：猜错了客户端只报一句 `Connection closed`。
-
 安装器会（全部可逆、动手前列出将改动的文件）：
 
-1. 把运行时同步到 `~/.agent-in-chrome/agent-in-chrome/`，并把 native host 清单写进你各个 Chromium 浏览器的 `NativeMessagingHosts/` 目录；
-2. 探测本机的 agent（Claude Code / Claude Desktop / WorkBuddy / WorkBuddy AI / ZCode / opencode / Kimi CLI / Gemini CLI / Antigravity / Qoder CLI / Qoder IDE / Trae / Codex CLI / DeepSeek Harness，以及国内版 Qoder CN CLI / Qoder CN IDE / Trae CN，共 17 家），逐个展示将写入的文件和内容、确认后在各自的 MCP 配置里注册（改前自动备份；`--yes` 跳过逐个确认，`--agents=claude-code,trae` 限定范围，`--no-agents` 完全跳过）；
+1. 把运行时同步到 `~/.agent-in-chrome/agent-in-chrome/`，并把 native host 清单写进你各个 Chromium 浏览器的 `NativeMessagingHosts/` 目录（白名单已包含官方商店扩展 ID `menddiogpdbejmgoeikokenecambioml`）；
+2. 探测本机的 agent（Claude Code / Claude Desktop / Cursor / Windsurf / Codex CLI / Antigravity / Gemini CLI / opencode / Kimi CLI / WorkBuddy / WorkBuddy AI / ZCode / Qoder CLI / Qoder IDE / Trae / DeepSeek Harness，以及国内版 Qoder CN CLI / Qoder CN IDE / Trae CN，共 19 家），逐个展示将写入的文件和内容、确认后在各自的 MCP 配置里注册（改前自动备份；`--yes` 跳过逐个确认，`--agents=claude-code,cursor,codex` 限定范围，`--no-agents` 完全跳过）；
 3. 在本机生成一个**每台机器唯一的连接令牌**（`0600`，不写进仓库、不上传）——见[安全与透明度](#安全与透明度)；
-4. 把**两份 skill 和两条命令**装好：`skills/agent-in-chrome/`（含 `references/` 下的分册手册，教 agent 怎么用这些浏览器工具）和 `skills/install-agent-in-chrome/`（教 agent 怎么把它装到别的客户端上）拷到 `~/.agent-in-chrome/skills/`，`/agent-in-chrome` 与 `/install-agent-in-chrome` 两条命令拷到 `~/.agent-in-chrome/commands/`。
+4. 把**两份 skill 和两条命令**装进 `~/.agent-in-chrome/`，并自动把 `agent-in-chrome` skill 软链同步到已检测到的客户端全局 skills 目录（`~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.cursor/skills`、`~/.gemini/config/skills` 等；已有非本安装器托管的目录自动跳过不覆盖）。
 
-### 第二步：装 Chrome 扩展（唯一需要你手动做的一步）
+**装到安装器没收录的客户端，或者装完不通？**让 agent 读 [AGENT_INSTALL.md](./AGENT_INSTALL.md) 或跑 `/install-agent-in-chrome`。它会先用 `npx @liang-hz/agent-in-chrome check --print-config` 拿到本机的精确配置——运行时绝对路径、native host 名、扩展 ID、启动器命令——再按该客户端的 schema 写进去。
 
-> **现在只有「加载已解压」这一条路。** 商店版还在上架流程里，Chrome 应用商店上搜不到它。
-> 浏览器又不允许命令行静默装扩展，所以这几下点击省不掉——但只需要做一次。
-> 代价是**扩展不会自动更新**（升级办法见[更新与版本](#更新与版本)）；上架之后从商店装的那份会自动更新，那时它就是推荐入口。
+**两步谁先谁后都行，不用重启 Chrome**：Chrome 每次 `connectNative` 现读 native host 配置，扩展装上后会自己拨号重连（30 秒一次，等不及就点扩展图标 →「立即重连」）。agent 侧跑 `/mcp` 或在设置里重连 MCP 即可。
 
-1. 地址栏输入 `chrome://extensions` 回车；
-2. 右上角打开「开发者模式」开关——**不开这个，第 3 步那个按钮不会出现**；
-3. 点左上角「加载已解压的扩展程序」，在文件选择器里选**安装器最后打印的那个 extension 目录**：
-   - npx / npm 装的：`~/.agent-in-chrome/extension`
-     （macOS 的文件选择器默认不显示 `.` 开头的目录：按 `⌘⇧.` 显示隐藏文件，或按 `⌘⇧G` 直接粘路径）
-   - git 克隆的：仓库里的 `extension/`
-4. 页面上出现一张「Agent in Chrome」的卡片，就装上了。卡片上的 ID 应该是
-   `eknmigackgheebnojadpjepdoebpfnil`——**对不上说明选错目录了**（native host 只认这个 ID）。
-5. **把它钉到工具栏**：点地址栏右边的拼图图标 🧩 → 找到 Agent in Chrome → 点后面的图钉。
-   下文和排障提示里所有「点扩展图标」都是指它，不钉住就得每次翻拼图菜单。
+<details>
+<summary>无法访问 Chrome 应用商店？离线 / 开发者「加载已解压」备选步骤</summary>
 
-**两步谁先谁后都行**——native host 清单写的是固定的扩展 ID、跟浏览器现状无关，
-扩展装上后会自己拨号重连（30 秒一次；一直没有 agent 来连就退避到 60 秒、最长 2 分钟，
-有调用进来立刻复位。等不及就点扩展弹窗里的「立即重连」，即时生效）。**不用重启 Chrome，也不用重启 agent**：Chrome 在每次
-`connectNative` 时现读 host 配置；agent 那边跑 `/mcp` 重连即可（Claude Code / WorkBuddy 都支持）。
+1. 先跑完上面的 `npx @liang-hz/agent-in-chrome@latest install`（它会把完整扩展副本落到 `~/.agent-in-chrome/extension`；git 克隆用户使用仓库里的 `extension/`）；
+2. 地址栏输入 `chrome://extensions` 回车，右上角打开「开发者模式」；
+3. 点「加载已解压的扩展程序」，选择 `~/.agent-in-chrome/extension`（macOS 文件选择器按 `⌘⇧G` 粘路径，或按 `⌘⇧.` 显示隐藏目录）；
+4. 核对卡片上的扩展 ID 为 `eknmigackgheebnojadpjepdoebpfnil`，再把它钉到工具栏。
+5. 注意：离线加载版不会自动更新，每次升级本机组件后需回 `chrome://extensions` 点一下卡片上的刷新按钮。
+
+</details>
 
 ### 第三步：验一下通没通
 
@@ -313,11 +312,11 @@ npx @liang-hz/agent-in-chrome@latest update
 
 **Chrome 扩展**是另一条发布渠道，`update` 管不到：
 
-- **手动「加载已解压」装的（现在所有人都是这一档）**：升级完本机组件后，去 `chrome://extensions`
+- **Chrome 应用商店版（推荐）**：商店自动更新，你什么都不用做。（npm 领先商店一两个
+  minor 属正常审核时差，扩展不会为此唠叨；落后太多——更新多半卡住了——才提示。）
+- **离线「加载已解压」装的**：升级完本机组件后，去 `chrome://extensions`
   点一下那张卡片上的刷新按钮——`~/.agent-in-chrome/extension` 那份副本已经被 `install` / `update`
   换成新的了，点刷新是让 Chrome 重读它。不用重启 Chrome，也不用重新「加载已解压」。
-- **应用商店装的**（上架之后才有这一档）：商店自动更新，你什么都不用做。（npm 领先商店一两个
-  minor 属正常审核时差，扩展不会为此唠叨；落后太多——更新多半卡住了——才提示。）
 
 两边版本对不上时，`browser_status` 的 `versions` 字段会如实显示，agent 也会收到一次
 「版本不匹配」的提示——这不是故障，npm 和商店本来就是各发各的。

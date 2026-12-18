@@ -9,7 +9,7 @@
 // 所有 browser_* 工具的实现都在这个文件里（工具表见 TOOLS）。
 
 const HOST_NAME = "org.liangai.agent_in_chrome";
-const VERSION = "0.56.0";
+const VERSION = "0.57.0";
 /* 这个 service worker 实例是什么时候起来的（= 磁盘上的代码是什么时候读进来的），见 hello */
 const SW_BOOTED_AT = Date.now();
 /* agent 开的标签页统一收进这一组，跟用户自己的标签页视觉隔离 */
@@ -844,6 +844,7 @@ function explainDisconnect(raw) {
   if (/forbidden|not allowed/i.test(s)) {
     const myId = (globalThis.chrome?.runtime?.id) || "(未知)";
     return {
+      code: "forbidden",
       raw: s,
       why: `host 配置里的扩展 ID 与本扩展不匹配（本扩展的实际 ID：${myId}）`,
       fix: "跑 npx @liang-hz/agent-in-chrome@latest install 重装（会把已知扩展 ID 都写进 host 配置）；装完不用重启 Chrome，扩展 30 秒内自动重连。若重装后仍不匹配，把上面的实际 ID 报给 https://github.com/Liang-HZ/agent-in-chrome/issues",
@@ -851,13 +852,15 @@ function explainDisconnect(raw) {
   }
   if (/not found|no such native/i.test(s)) {
     return {
+      code: "not-found",
       raw: s,
       why: "找不到 native host 配置",
-      fix: "在终端里跑 npx @liang-hz/agent-in-chrome@latest install 装上本机组件（从 git 克隆跑的是 node scripts/install.mjs）。不用重启 Chrome——每次连接都会现读它，扩展 30 秒内会自己重连，点弹窗里的「重连」可以立即生效",
+      fix: "在终端里跑 npx @liang-hz/agent-in-chrome@latest install 装上本机组件，或把下面的指令发给你的 AI agent 代劳（git 克隆用户跑 node scripts/install.mjs）。不用重启 Chrome——装完 30 秒内自动重连，点「立即重连」即时生效",
     };
   }
   if (/exited|crashed|Native host has exited/i.test(s)) {
     return {
+      code: "exited",
       raw: s,
       why: "native host 启动后立刻退出了",
       fix: "看 ~/.agent-in-chrome/agent-in-chrome-host.log；多半是 launcher.sh 里的 node 路径失效了，重装可修",
@@ -4632,6 +4635,7 @@ function pageAgent(op, arg) {
     }
   }
 
+  let selectOptionsBudget = 120;
   const collectEl = (el) => {
     const tag = el.tagName;
     if (tag === "IFRAME" || tag === "FRAME") return;
@@ -4678,6 +4682,29 @@ function pageAgent(op, arg) {
       }
       if (el.disabled || (el.getAttribute && el.getAttribute("aria-disabled") === "true")) item.disabled = true;
       if (el.type === "checkbox" || el.type === "radio") item.checked = !!el.checked;
+      if (el.tagName === "SELECT" && !isSecretField(el) && el.options && el.options.length) {
+        const opts = Array.prototype.slice.call(el.options);
+        const allow = Math.min(opts.length, 20, selectOptionsBudget);
+        if (allow > 0) {
+          const mapped = [];
+          for (let oi = 0; oi < allow; oi++) {
+            const o = opts[oi];
+            const ov = String(o.value ?? "").slice(0, 60);
+            const ot = String(o.textContent ?? o.label ?? "")
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 60);
+            if (ov === ot && !o.disabled) mapped.push(ot);
+            else mapped.push({ v: ov, ...(ot !== ov ? { t: ot } : {}), ...(o.disabled ? { disabled: true } : {}) });
+          }
+          item.options = mapped;
+          selectOptionsBudget -= mapped.length;
+        }
+        if (opts.length > allow) {
+          item.optionsTotal = opts.length;
+          item.optionsTruncated = true;
+        }
+      }
       const r = el.getRootNode && el.getRootNode();
       if (r && r.host) item.inShadow = true;
     } catch {}
@@ -5202,9 +5229,25 @@ async function cdpProbeHit(tabId, mark, x, y, { sessionId = null } = {}) {
         const v = e.getAttribute && e.getAttribute(k);
         if (v) attrs.push(k + '="' + String(v).slice(0, 40) + '"');
       }
+      const gotMark = owner ? owner.getAttribute("data-aic-hit") : null;
+      let fixed = false;
+      let coversVp = false;
+      if (!gotMark) {
+        try {
+          const vw = innerWidth || 0, vh = innerHeight || 0;
+          const rb = e.getBoundingClientRect ? e.getBoundingClientRect() : null;
+          if (rb && vw > 0 && vh > 0 && rb.width * rb.height >= vw * vh * 0.8) coversVp = true;
+          for (let n = e, g = 0; n && n.nodeType === 1 && g < 20; n = n.parentElement, g++) {
+            const pos = getComputedStyle(n).position;
+            if (pos === "fixed" || pos === "sticky") { fixed = true; break; }
+          }
+        } catch {}
+      }
       return {
-        mark: owner ? owner.getAttribute("data-aic-hit") : null,
+        mark: gotMark,
         desc: "<" + e.tagName.toLowerCase() + (attrs.length ? " " + attrs.join(" ") : "") + ">",
+        fixed,
+        coversVp,
       };
     })()`,
   }).catch(() => null);
@@ -5212,7 +5255,14 @@ async function cdpProbeHit(tabId, mark, x, y, { sessionId = null } = {}) {
   if (!v) return { ok: false, kind: "nohit", why: "页面没有回答命中测试（可能刚刚导航走了）", blocker: null };
   if (v.none) return { ok: false, kind: "nohit", why: "这个位置上没有任何节点", blocker: null };
   if (v.mark === mark) return { ok: true };
-  return { ok: false, kind: "occluded", why: "被别的元素压在上面", blocker: v.desc || null };
+  return {
+    ok: false,
+    kind: "occluded",
+    why: "被别的元素压在上面",
+    blocker: v.desc || null,
+    blockerFixed: !!v.fixed,
+    blockerCoversVp: !!v.coversVp,
+  };
 }
 
 async function cdpPointInfo(tabId, x, y) {
@@ -5302,6 +5352,49 @@ async function cdpResolveNode(tabId, handle, { force = false, label = null } = {
 
   let c = null;
   let vp = null;
+  let scrolledToCenter = false;
+  const SLIVER_MIN_PX = 6;
+  const isSliver = (p, v) => {
+    if (!p?.box || !v) return false;
+    const [bx, by, bw, bh] = p.box;
+    if (bx < 0 && bx + bw > 0 && bx + bw < SLIVER_MIN_PX) return true;
+    if (bx < v.w && bx + bw > v.w && v.w - bx < SLIVER_MIN_PX) return true;
+    if (by < 0 && by + bh > 0 && by + bh < SLIVER_MIN_PX) return true;
+    if (by < v.h && by + bh > v.h && v.h - by < SLIVER_MIN_PX) return true;
+    return false;
+  };
+  const scrollToCenter = async () => {
+    if (ownerBackendNodeId != null) {
+      await cdp(tabId, "DOM.scrollIntoViewIfNeeded", { backendNodeId: ownerBackendNodeId }).catch(() => {});
+    }
+    try {
+      const o = await send("DOM.resolveNode", { backendNodeId });
+      await send("Runtime.callFunctionOn", {
+        objectId: o.object.objectId,
+        functionDeclaration:
+          "function(){this.scrollIntoView({block:'center',inline:'center',behavior:'instant'})}",
+      });
+    } catch {}
+    scrolledToCenter = true;
+  };
+  const settleCoords = async (pt) => {
+    await new Promise((s) => setTimeout(s, SETTLE_GAP_MS));
+    const again = await cdpCenter(tabId, backendNodeId, { sessionId });
+    if (again && (Math.abs(again.x - pt.x) > 2 || Math.abs(again.y - pt.y) > 2)) {
+      await new Promise((s) => setTimeout(s, SETTLE_GAP_MS));
+      const third = await cdpCenter(tabId, backendNodeId, { sessionId });
+      if (third && (Math.abs(third.x - again.x) > 2 || Math.abs(third.y - again.y) > 2)) {
+        throw new Error(
+          `不可操作（moving）：${shown} <${tag}> ${name} 一直在动` +
+            `（${pt.x},${pt.y} → ${again.x},${again.y} → ${third.x},${third.y}）。` +
+            `坐标要经几次进程往返才变成真的点击，现在下发多半打在别的元素上，所以直接报错而不是拿过期坐标点下去。` +
+            `等它停下来：用 browser_wait_for 的 js 参数等一个明确条件，或等动画/懒加载结束。确需强行下发传 force:true。`
+        );
+      }
+      return third || again;
+    }
+    return again || pt;
+  };
   if (force) {
     await send("DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(() => {});
     c = await cdpCenter(tabId, backendNodeId, { sessionId });
@@ -5313,15 +5406,8 @@ async function cdpResolveNode(tabId, handle, { force = false, label = null } = {
     ]);
     vp = vpNow;
     const inViewport = !vp || (probe && probe.x >= 0 && probe.y >= 0 && probe.x < vp.w && probe.y < vp.h);
-    if (probe && !inViewport) {
-      try {
-        const o = await send("DOM.resolveNode", { backendNodeId });
-        await send("Runtime.callFunctionOn", {
-          objectId: o.object.objectId,
-          functionDeclaration:
-            "function(){this.scrollIntoView({block:'center',inline:'center',behavior:'instant'})}",
-        });
-      } catch {}
+    if (probe && (!inViewport || isSliver(probe, vp))) {
+      await scrollToCenter();
       c = await cdpCenter(tabId, backendNodeId, { sessionId });
     } else {
       c = probe;
@@ -5335,86 +5421,137 @@ async function cdpResolveNode(tabId, handle, { force = false, label = null } = {
     );
   }
   if (!force) {
-    await new Promise((s) => setTimeout(s, SETTLE_GAP_MS));
-    const again = await cdpCenter(tabId, backendNodeId, { sessionId });
-    if (again && (Math.abs(again.x - c.x) > 2 || Math.abs(again.y - c.y) > 2)) {
-      await new Promise((s) => setTimeout(s, SETTLE_GAP_MS));
-      const third = await cdpCenter(tabId, backendNodeId, { sessionId });
-      if (third && (Math.abs(third.x - again.x) > 2 || Math.abs(third.y - again.y) > 2)) {
-        throw new Error(
-          `不可操作（moving）：${shown} <${tag}> ${name} 一直在动` +
-            `（${c.x},${c.y} → ${again.x},${again.y} → ${third.x},${third.y}）。` +
-            `坐标要经几次进程往返才变成真的点击，现在下发多半打在别的元素上，所以直接报错而不是拿过期坐标点下去。` +
-            `等它停下来：用 browser_wait_for 的 js 参数等一个明确条件，或等动画/懒加载结束。确需强行下发传 force:true。`
-        );
-      }
-      c = third || again;
-    } else if (again) {
-      c = again;
-    }
+    c = await settleCoords(c);
   }
 
   const hitCtx = { sessionId };
-  let hit = force ? { ok: true } : await cdpHitCheck(tabId, backendNodeId, c.x, c.y, hitCtx, { sessionId });
-  if (!force && !hit.ok && hit.kind !== "nohit" && isTransientLoaderText(hit.blocker)) {
-    for (let lr = 0; lr < 2 && !hit.ok && hit.kind !== "nohit" && isTransientLoaderText(hit.blocker); lr++) {
-      await new Promise((s) => setTimeout(s, 250));
-      hit = await cdpHitCheck(tabId, backendNodeId, c.x, c.y, hitCtx, { sessionId });
-    }
-  }
-  if (!hit.ok && hit.kind === "nohit") {
+  const tryInsetPoints = async () => {
+    if (!c.box) return null;
     if (!vp) vp = await cdpViewport(tabId, { sessionId });
-    const outside = vp && (c.x < 0 || c.y < 0 || c.x >= vp.w || c.y >= vp.h);
-    throw new Error(
-      `不可操作（offscreen）：${shown} <${tag}> ${name} 算出来的落点是 (${c.x}, ${c.y})，` +
-        (outside
-          ? `而视口只有 ${vp.w}×${vp.h}——它在可视区之外，已经替它滚过两次仍然到不了` +
-            `（多半是浏览器窗口太矮，或者它在一个自身滚不动的容器里）。把 Chrome 窗口调大，` +
-            `或先 browser_scroll 把它所在的区域滚进来。`
-          : `那个位置上没有任何节点——多半是它被祖先容器裁掉了，或者刚好压在一个不接收命中的区域上。`) +
-        `确需强行下发传 force:true。`
-    );
-  }
-  if (!hit.ok) {
-    throw new Error(
-      `不可操作（occluded）：${shown} <${tag}> ${name} 在 (${c.x}, ${c.y}) 处${hit.why}` +
-        (hit.blocker ? `——挡住它的是 ${hit.blocker}` : "") +
-        `。点下去打的是它而不是目标。先把遮挡物关掉（cookie 横幅、浮层遮罩、置顶导航都是常见的），` +
-        `或滚动一下让目标离开被压住的位置。确需强行下发传 force:true。`
-    );
-  }
-  if (!force && ownerBackendNodeId != null) {
-    const oc = await cdpCenter(tabId, ownerBackendNodeId);
-    let ohit = oc ? await cdpHitCheck(tabId, ownerBackendNodeId, oc.x, oc.y) : null;
-    if (oc && ohit && !ohit.ok && ohit.kind !== "nohit" && isTransientLoaderText(ohit.blocker)) {
-      for (let lr = 0; lr < 2 && ohit && !ohit.ok && ohit.kind !== "nohit" && isTransientLoaderText(ohit.blocker); lr++) {
+    const [bx, by, bw, bh] = c.box;
+    const ix0 = Math.max(0, bx);
+    const iy0 = Math.max(0, by);
+    const ix1 = vp ? Math.min(vp.w, bx + bw) : bx + bw;
+    const iy1 = vp ? Math.min(vp.h, by + bh) : by + bh;
+    if (ix1 - ix0 < 6 || iy1 - iy0 < 6) return null;
+    const mx = (ix0 + ix1) / 2;
+    const my = (iy0 + iy1) / 2;
+    const dx = Math.max(1, (ix1 - ix0) / 4);
+    const dy = Math.max(1, (iy1 - iy0) / 4);
+    for (const [px, py] of [
+      [mx - dx, my - dy],
+      [mx + dx, my - dy],
+      [mx - dx, my + dy],
+      [mx + dx, my + dy],
+    ]) {
+      const rx = Math.round(px);
+      const ry = Math.round(py);
+      if (rx === c.x && ry === c.y) continue;
+      const ptHit = await cdpHitCheck(tabId, backendNodeId, rx, ry, hitCtx, { sessionId });
+      if (ptHit.ok) return { hit: ptHit, x: rx, y: ry };
+    }
+    return null;
+  };
+  try {
+    let hit = force ? { ok: true } : await cdpHitCheck(tabId, backendNodeId, c.x, c.y, hitCtx, { sessionId });
+    if (!force && !hit.ok && hit.kind !== "nohit" && isTransientLoaderText(hit.blocker)) {
+      for (let lr = 0; lr < 2 && !hit.ok && hit.kind !== "nohit" && isTransientLoaderText(hit.blocker); lr++) {
         await new Promise((s) => setTimeout(s, 250));
-        ohit = await cdpHitCheck(tabId, ownerBackendNodeId, oc.x, oc.y);
+        hit = await cdpHitCheck(tabId, backendNodeId, c.x, c.y, hitCtx, { sessionId });
       }
     }
-    if (oc && ohit && !ohit.ok && ohit.kind !== "nohit") {
+    if (!force && !hit.ok && hit.kind === "occluded" && !hit.blockerCoversVp && !isTransientLoaderText(hit.blocker)) {
+      const alt = await tryInsetPoints();
+      if (alt) {
+        c = { ...c, x: alt.x, y: alt.y };
+        hit = alt.hit;
+      }
+    }
+    if (!force && !hit.ok && !scrolledToCenter) {
+      if (!vp) vp = await cdpViewport(tabId, { sessionId });
+      const nearEdge = !!vp && (c.x < 80 || c.y < 80 || c.x > vp.w - 80 || c.y > vp.h - 80);
+      const canRescue =
+        hit.kind === "nohit" ||
+        (hit.kind === "occluded" && !hit.blockerCoversVp && !isTransientLoaderText(hit.blocker) && (hit.blockerFixed || nearEdge));
+      if (canRescue) {
+        if (hitCtx.mark) {
+          await cdpClearHit(tabId, hitCtx.mark, { sessionId }).catch(() => {});
+          hitCtx.mark = null;
+        }
+        await scrollToCenter();
+        const c2 = await cdpCenter(tabId, backendNodeId, { sessionId });
+        if (c2 && (Math.abs(c2.x - c.x) > 1 || Math.abs(c2.y - c.y) > 1)) {
+          c = await settleCoords(c2);
+          hit = await cdpHitCheck(tabId, backendNodeId, c.x, c.y, hitCtx, { sessionId });
+          if (!hit.ok && hit.kind === "occluded" && !hit.blockerCoversVp && !isTransientLoaderText(hit.blocker)) {
+            const alt = await tryInsetPoints();
+            if (alt) {
+              c = { ...c, x: alt.x, y: alt.y };
+              hit = alt.hit;
+            }
+          }
+        }
+      }
+    }
+    if (!hit.ok && hit.kind === "nohit") {
+      if (!vp) vp = await cdpViewport(tabId, { sessionId });
+      const outside = vp && (c.x < 0 || c.y < 0 || c.x >= vp.w || c.y >= vp.h);
       throw new Error(
-        `不可操作（occluded）：${shown} <${tag}> ${name} 本身在那个跨进程 iframe 里没被挡，` +
-          `但**承载它的那个 iframe 被父页面挡住了**（父页面 (${oc.x}, ${oc.y}) 处${ohit.why}` +
-          (ohit.blocker ? `——挡住它的是 ${ohit.blocker}` : "") +
-          `）。真人在这一页上点不到它，所以这里也不点。先把父页面上的遮挡物关掉。` +
+        `不可操作（offscreen）：${shown} <${tag}> ${name} 算出来的落点是 (${c.x}, ${c.y})，` +
+          (outside
+            ? `而视口只有 ${vp.w}×${vp.h}——它在可视区之外，已经替它滚过仍然到不了` +
+              (sessionId
+                ? `（多半是承载它的 iframe 或容器自身滚不动）。先 browser_scroll 把对应容器滚进来。`
+                : `（多半是浏览器窗口太矮，或者它在一个自身滚不动的容器里）。把 Chrome 窗口调大，或先 browser_scroll 把它所在的区域滚进来。`)
+            : `那个位置上没有任何节点——多半是它被祖先容器裁掉了，或者刚好压在一个不接收命中的区域上。`) +
           `确需强行下发传 force:true。`
       );
     }
+    if (!hit.ok) {
+      throw new Error(
+        `不可操作（occluded）：${shown} <${tag}> ${name} 在 (${c.x}, ${c.y}) 处${hit.why}` +
+          (hit.blocker ? `——挡住它的是 ${hit.blocker}` : "") +
+          `。点下去打的是它而不是目标。先把遮挡物关掉（cookie 横幅、浮层遮罩、置顶导航都是常见的），` +
+          `或滚动一下让目标离开被压住的位置。确需强行下发传 force:true。`
+      );
+    }
+    if (!force && ownerBackendNodeId != null) {
+      const oc = await cdpCenter(tabId, ownerBackendNodeId);
+      let ohit = oc ? await cdpHitCheck(tabId, ownerBackendNodeId, oc.x, oc.y) : null;
+      if (oc && ohit && !ohit.ok && ohit.kind !== "nohit" && isTransientLoaderText(ohit.blocker)) {
+        for (let lr = 0; lr < 2 && ohit && !ohit.ok && ohit.kind !== "nohit" && isTransientLoaderText(ohit.blocker); lr++) {
+          await new Promise((s) => setTimeout(s, 250));
+          ohit = await cdpHitCheck(tabId, ownerBackendNodeId, oc.x, oc.y);
+        }
+      }
+      if (oc && ohit && !ohit.ok && ohit.kind !== "nohit") {
+        throw new Error(
+          `不可操作（occluded）：${shown} <${tag}> ${name} 本身在那个跨进程 iframe 里没被挡，` +
+            `但**承载它的那个 iframe 被父页面挡住了**（父页面 (${oc.x}, ${oc.y}) 处${ohit.why}` +
+            (ohit.blocker ? `——挡住它的是 ${ohit.blocker}` : "") +
+            `）。真人在这一页上点不到它，所以这里也不点。先把父页面上的遮挡物关掉。` +
+            `确需强行下发传 force:true。`
+        );
+      }
+    }
+    return {
+      x: c.x,
+      y: c.y,
+      box: c.box,
+      tag,
+      name,
+      backendNodeId,
+      via: "cdp",
+      sessionId,
+      hitCtx,
+      scrolled: scrolledToCenter || undefined,
+      forced: force || undefined,
+      hitCheck: hit.ok ? "命中目标" : undefined,
+    };
+  } catch (e) {
+    if (hitCtx.mark) await cdpClearHit(tabId, hitCtx.mark, { sessionId }).catch(() => {});
+    throw e;
   }
-  return {
-    x: c.x,
-    y: c.y,
-    box: c.box,
-    tag,
-    name,
-    backendNodeId,
-    via: "cdp",
-    sessionId,
-    hitCtx,
-    forced: force || undefined,
-    hitCheck: hit.ok ? "命中目标" : undefined,
-  };
 }
 
 function roleSelector(role) {
@@ -5441,12 +5578,23 @@ async function clickVerifiedNode(tabId, backendNodeId, x, y, opts = {}, hitCtx =
   const navBefore = lastNav.get(tabId) || 0;
   const sentAt = Date.now();
 
-  await clickAt(tabId, x, y, { ...opts, sessionId });
+  let after = null;
+  let seen = [];
+  let cleared = false;
+  try {
+    await clickAt(tabId, x, y, { ...opts, sessionId });
 
-  const after = await cdpHitCheck(tabId, backendNodeId, x, y, hitCtx, { sessionId }).catch(() => null);
-  const usedMark = hitCtx?.mark || mark;
-  const seen = (hitReports.get(tabId) || []).filter((r) => r.mark && r.mark === usedMark);
-  await cdpClearHit(tabId, usedMark, { sessionId });
+    after = await cdpHitCheck(tabId, backendNodeId, x, y, hitCtx, { sessionId }).catch(() => null);
+    const usedMark = hitCtx?.mark || mark;
+    seen = (hitReports.get(tabId) || []).filter((r) => r.mark && r.mark === usedMark);
+    await cdpClearHit(tabId, usedMark, { sessionId });
+    cleared = true;
+  } finally {
+    if (!cleared) {
+      const m = hitCtx?.mark || mark;
+      if (m) await cdpClearHit(tabId, m, { sessionId }).catch(() => {});
+    }
+  }
 
   const kinds = [...new Set(seen.map((r) => r.type))];
   if (kinds.length) {
@@ -6016,7 +6164,7 @@ async function resolveRef(tabId, ref, { force = false, label = null } = {}) {
   };
 }
 
-async function resolveSelector(tabId, selector) {
+async function resolveSelector(tabId, selector, { verb = "点", tool = "browser_click" } = {}) {
   const sel = String(selector == null ? "" : selector).trim();
   if (!sel) {
     throw new Error(`selector 是空的。给一个能直接喂给 document.querySelector 的 CSS 选择器，例如 "#apply" 或 "button.filter-apply"。`);
@@ -6031,8 +6179,8 @@ async function resolveSelector(tabId, selector) {
   const bad = all.find((r) => r.badSelector);
   if (bad) {
     throw new Error(
-      `${bad.error}。什么都没点。写成能直接喂给 document.querySelector 的形式（不支持 :contains()、XPath 这类非标准写法；` +
-        `按文字找元素用 browser_read_page 看可访问名，再用 ref 点）。`
+      `${bad.error}。什么都没${verb}。写成能直接喂给 document.querySelector 的形式（不支持 :contains()、XPath 这类非标准写法；` +
+        `按文字找元素用 browser_read_page 看可访问名，再用 ref ${verb}）。`
     );
   }
   const hits = all.filter((r) => r.ok);
@@ -6041,7 +6189,7 @@ async function resolveSelector(tabId, selector) {
     const frames = Math.max(0, all.length - 1);
     throw new Error(
       `selector ${JSON.stringify(sel)} 在页面上一个元素都没匹配到（主文档、shadow DOM、${frames} 个 iframe 里都找过了）。` +
-        `没有点任何东西，页面没有任何变化。` +
+        `${verb === "点" ? "没有点任何东西" : `什么都没${verb}`}，页面没有任何变化。` +
         `先确认选择器：browser_eval 跑 document.querySelectorAll(${JSON.stringify(sel)}).length，` +
         `或 browser_read_page 看看页面结构。目标在弹层/折叠面板里的话，得先把那层展开它才存在。`
     );
@@ -6055,8 +6203,8 @@ async function resolveSelector(tabId, selector) {
       throw new Error(
         `selector ${JSON.stringify(sel)} 在 ${cands.length} 个 iframe 里都匹配到了：` +
           cands.map((h) => `f${h.frameId}（${h.url}）里的 ${refOf(h)} ${h.what}`).join("；") +
-          `。挑错帧就是把点击打到不该打的地方，所以这里直接拦下，什么都没点。` +
-          `上面这些 ref 是现成有效的，用 browser_click({ref: "${refOf(cands[0])}"}) 点名要哪一个，` +
+          `。挑错帧就是把${verb === "点" ? "点击" : verb}打到不该打的地方，所以这里直接拦下，什么都没${verb}。` +
+          `上面这些 ref 是现成有效的，用 ${tool}({ref: "${refOf(cands[0])}"}) 点名要哪一个，` +
           `或者把 selector 写具体到只剩一个帧能匹配。`
       );
     }
@@ -6067,6 +6215,7 @@ async function resolveSelector(tabId, selector) {
     ref: refOf(picked),
     what: picked.what,
     matchCount: hits.reduce((n, h) => n + (Number(h.count) || 0), 0),
+    visibleCount: hits.reduce((n, h) => n + (Number(h.visibleCount) || 0), 0),
     frameMatches: hits.length,
     pickedVisible: (picked.visibleCount || 0) > 0,
     otherRefs: others.length ? others : undefined,
@@ -9012,7 +9161,7 @@ const TOOLS = {
           item.box = e.box;
           item.coordsUnknown = true;
         }
-        for (const k of ["href", "value", "valueRedacted", "disabled", "checked", "inShadow"]) {
+        for (const k of ["href", "value", "valueRedacted", "disabled", "checked", "inShadow", "options", "optionsTotal", "optionsTruncated"]) {
           if (e[k] !== undefined) item[k] = e[k];
         }
         if (tag) item.frame = tag;
@@ -9743,13 +9892,37 @@ const TOOLS = {
 
   // 给表单控件设值——按控件类型选对机制，并且**设完回读校验**：checkbox / radio 与 ARIA 控件
   // 走真点击，select 按 value / 文本 / 序号匹配选项再派发 input+change，文本类走可信输入。
-  async set_value({ ref, value, values, force = false, tabId: wantTab } = {}, sid) {
+  async set_value({ ref, selector, value, values, force = false, tabId: wantTab } = {}, sid) {
     const tabId = await withTarget(sid, wantTab);
     markTabDirty(tabId);
+    const hasRef = ref !== undefined && ref !== null && String(ref).trim() !== "";
+    const hasSel = selector !== undefined && selector !== null && String(selector).trim() !== "";
+    if (hasRef && hasSel) {
+      throw new Error(
+        `ref 和 selector 只能给一个，收到了两个（ref=${JSON.stringify(ref)}、selector=${JSON.stringify(selector)}），什么都没设值。` +
+          `手上有 ref 就只给 ref；否则给能唯一匹配目标控件的 CSS selector。`
+      );
+    }
+    if (!hasRef && !hasSel) {
+      throw new Error(
+        "需要 ref 或 selector 之一：ref 来自 browser_read_page（ref_N / ref_N@f7）或 browser_find（ref_b123）；" +
+          "或者给唯一匹配目标表单控件的 CSS selector（如 \"#status-filter\"）。"
+      );
+    }
     const vals = Array.isArray(values) ? values : Array.isArray(value) ? value : null;
     if (vals === null && (value === undefined || value === null))
       throw new Error('需要 value（要设的值）。清空传空字符串；多选下拉用 values: ["甲","乙"]（这一组就是最终选中集，传 [] 清空）。');
     const scalar = vals === null ? value : vals.length === 1 ? vals[0] : undefined;
+    if (hasSel) {
+      const found = await resolveSelector(tabId, selector, { verb: "设值", tool: "browser_set" });
+      if (found.visibleCount > 1 || (found.visibleCount === 0 && found.matchCount > 1)) {
+        throw new Error(
+          `selector ${JSON.stringify(String(selector).trim())} 匹配到了多个控件（共 ${found.matchCount} 个，可见 ${found.visibleCount} 个），什么都没设值。` +
+            `首项是 ${found.ref} ${found.what || ""}；请把 selector 写精确到唯一控件，或先 browser_read_page / browser_find 拿准确 ref 再调用 browser_set。`
+        );
+      }
+      ref = found.ref;
+    }
     const bridged = await handleFromRef(tabId, ref);
     const handle = bridged.handle;
     const nodeId = handle.backendNodeId;
@@ -10707,6 +10880,11 @@ const TOOLS = {
     }
     const payloadField = parsedJson !== undefined ? { data: parsedJson } : { body: rawText };
     const bodyNote = !forOutFile ? bodyRedactNote(bodyHits) : null;
+    const truncHint = v.bodyTruncated
+      ? forOutFile
+        ? `响应体原长 ${v.sizeChars ?? rawText.length} 字符，已按上限 ${wantMax} 字符截断（outFile 上限 10MB）。`
+        : `响应体原长 ${v.sizeChars ?? rawText.length} 字符，已按 maxBody=${wantMax} 截断（未做 JSON 解析）。需完整结果请调大 maxBody（上限 500000）或传 outFile 落盘（上限 10MB）；仅需提取少数字段可用 browser_eval 页内 fetch 后投影。`
+      : null;
     return {
       ok: !!v.ok,
       status: v.status,
@@ -10718,6 +10896,7 @@ const TOOLS = {
       bodyTruncated: !!v.bodyTruncated,
       responseHeaders,
       ...payloadField,
+      ...(truncHint ? { hint: truncHint } : {}),
       ...(bodyNote ? { bodyRedactNote: bodyNote } : {}),
       ...(!reveal && !forOutFile ? { headersNote: "凭据类响应头已打码；确需原文传 revealSecrets:true" } : {}),
       _fromPage: ["url", "responseHeaders", parsedJson !== undefined ? "data" : "body"],

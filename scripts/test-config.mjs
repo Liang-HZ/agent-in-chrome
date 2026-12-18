@@ -413,12 +413,16 @@ console.log("\n\x1b[1mschema 要暴露 sw.js 真收的参数\x1b[0m");
     ["browser_find", "find", "container"],
     ["browser_eval", "eval_js", "awaitPromise"],
     ["browser_network_wait", "network_wait", "pollMs"],
+    ["browser_set", "set_value", "selector"],
   ]) {
     const ps = swParams(tool);
     check(`sw.js 的 ${tool} 确实收 ${param}（判据没跑偏）`, !!ps && ps.includes(param), JSON.stringify(ps));
     const props = byName.get(name)?.inputSchema?.properties || {};
     check(`${name} 的 schema 暴露了 ${param}`, param in props, Object.keys(props).join("、"));
   }
+  const setSchema = byName.get("browser_set")?.inputSchema || {};
+  check("browser_set 不再强绑 required:['ref']（可单独用 selector）", !Array.isArray(setSchema.required) || !setSchema.required.includes("ref"), JSON.stringify(setSchema.required));
+  check("browser_set 的 value 不锁死单 type（跨端兼容 string/bool/number）", setSchema.properties?.value?.type === undefined, JSON.stringify(setSchema.properties?.value));
   const desc = (n, p) => String(byName.get(n)?.inputSchema?.properties?.[p]?.description || "");
   check("awaitPromise 的默认值和 sw.js 一致（true）", /default true/i.test(desc("browser_eval", "awaitPromise")), desc("browser_eval", "awaitPromise"));
   check("pollMs 的默认值和 sw.js 一致（150）", /150/.test(desc("browser_network_wait", "pollMs")), desc("browser_network_wait", "pollMs"));

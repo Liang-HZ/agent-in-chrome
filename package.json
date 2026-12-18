@@ -1,6 +1,6 @@
 {
   "name": "@liang-hz/agent-in-chrome",
-  "version": "0.56.0",
+  "version": "0.57.0",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
@@ -19,6 +19,7 @@
     "commands/",
     "README.md",
     "README.en.md",
+    "AGENT_INSTALL.md",
     "LICENSE",
     "NOTICE",
     "PRIVACY.md",

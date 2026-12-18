@@ -25,9 +25,10 @@ const USAGE = `agent-in-chrome — 让 AI agent 操作你已经登录的那个 C
 
 子命令：
   install     安装：同步运行时到 ~/.agent-in-chrome、写各浏览器的 native host 清单、
-              注册到本机检测到的 agent（Claude Code / Claude Desktop / Codex / Trae /
-              Qoder / ZCode / opencode / Kimi / Gemini / WorkBuddy / DeepSeek Harness）。
-              旗标：--yes 跳过逐个确认；--agents=claude-code,codex 只注册这些
+              注册到本机检测到的 agent（Claude Code / Claude Desktop / Cursor / Windsurf /
+              Codex / Antigravity / Gemini / Trae / Qoder / WorkBuddy / ZCode / opencode /
+              Kimi / DeepSeek Harness），并同步 skill 到各客户端目录。
+              旗标：--yes 跳过逐个确认；--agents=claude-code,cursor,codex 只注册这些
                     （id 清单以 check 的输出为准）；
                     --no-agents 跳过 agent 注册；
                     --with-crx 自动装载扩展（仅对克隆了仓库的开发者可用，需要签名私钥）
@@ -48,7 +49,9 @@ const USAGE = `agent-in-chrome — 让 AI agent 操作你已经登录的那个 C
   help        显示本帮助
   --version   显示版本
 
-装完还差一步手动的（安装器会打印精确路径）：到 chrome://extensions 加载扩展。不用重启 Chrome。
+Chrome 扩展直接从应用商店一键安装（自动更新，不用开开发者模式、不用重启 Chrome）：
+  https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml
+让你的 AI agent 自动完成安装：把 https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md 发给它即可。
 `;
 
 if (cmd === "--version" || cmd === "-v" || cmd === "version") {
