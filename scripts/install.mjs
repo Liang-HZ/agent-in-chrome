@@ -849,7 +849,7 @@ function extensionLoadedIn() {
         const settings = JSON.parse(fs.readFileSync(file, "utf8"))?.extensions?.settings;
         for (const id of EXT_IDS) {
           const s = settings?.[id];
-          if (!s) continue;
+          if (!s || (s.location == null && !s.path && !s.manifest)) continue;
           if (id === STORE_ID) storeHit ||= { profile: p, how: "Chrome 应用商店", store: true, id };
           else devHit ||= { profile: p, how: s.location === 4 ? "加载已解压" : `location=${s.location}`, store: false, id };
         }

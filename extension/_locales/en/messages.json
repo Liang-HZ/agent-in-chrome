@@ -1,0 +1,6 @@
+{
+  "extDescription": {
+    "message": "Connect your local AI agent to the Chrome you already use. Read pages, click, capture network traffic. Open source, zero telemetry.",
+    "description": "Extension description shown in Chrome and Chrome Web Store (English, <= 132 chars)."
+  }
+}

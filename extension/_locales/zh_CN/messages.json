@@ -1,0 +1,6 @@
+{
+  "extDescription": {
+    "message": "让 AI agent 操作你已经登录的那个 Chrome，而不是另起一个空白浏览器。读页面、点按钮、抓网络请求，全在后台进行。开源、零遥测。",
+    "description": "Extension description shown in Chrome and Chrome Web Store (Simplified Chinese)."
+  }
+}

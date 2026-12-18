@@ -1111,9 +1111,13 @@ if (process.platform !== "win32") {
       ? path.join(home, "Library", "Application Support", "Google", "Chrome")
       : path.join(home, ".config", "google-chrome");
   fs.mkdirSync(path.join(chromeBase, "Default", "Extensions", "menddiogpdbejmgoeikokenecambioml", "0.57.0_0"), { recursive: true });
+  fs.writeFileSync(
+    path.join(chromeBase, "Default", "Secure Preferences"),
+    JSON.stringify({ extensions: { settings: { eknmigackgheebnojadpjepdoebpfnil: {} } } })
+  );
   fs.writeFileSync(path.join(chromeBase, "Default", "Preferences"), "{}");
   const r2 = runInstaller(["--yes", "--no-agents"], home);
-  check("检测到商店版扩展时安装器直接报已就位", r2.out.includes("Chrome 已装载商店版扩展"), r2.out.slice(0, 600));
+  check("检测到商店版扩展时安装器直接报已就位且不误报空残壳", r2.out.includes("Chrome 已装载商店版扩展") && !r2.out.includes("检测到本地开发版扩展同时存在"), r2.out.slice(0, 600));
 
   const un = runInstaller(["--uninstall"], home);
   check("卸载移除托管 skill 链接且保留用户自定义 skill", un.status === 0 && !fs.existsSync(claudeLink) && !fs.existsSync(cursorLink) && fs.readFileSync(path.join(customSkill, "SKILL.md"), "utf8") === "custom-user-skill", un.out.slice(-400));
