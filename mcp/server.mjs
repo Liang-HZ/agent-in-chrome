@@ -26,6 +26,7 @@ import {
   pruneDeadSocks,
 } from "./token.mjs";
 import { createUpdateNotice } from "./update-notice.mjs";
+import { createAutoUpdater } from "./auto-update.mjs";
 import { foregroundGuard } from "./foreground-guard.mjs";
 import { deriveSessionId, pruneClaims } from "./session-id.mjs";
 import { probeLocal, readSessionIdentity, composeAgent, procSource, readClaudeSubagent, readDshSubagent, antigravityConversationId, codexThreadId, workbuddyConversationId, isOpencodeClient } from "./agent-identity.mjs";
@@ -50,7 +51,7 @@ import {
 import crypto from "node:crypto";
 
 const NAME = "agent-in-chrome";
-const VERSION = "0.57.2";
+const VERSION = "0.58.0";
 /** 本进程起来的时刻。CDP 模式下工具层就在本进程里，它也是「工具层代码的加载时刻」 */
 const PROCESS_STARTED_AT = Date.now();
 const SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -700,7 +701,10 @@ function onIncoming(conn) {
     }
 
     if (msg.type === "hello") {
-      if (msg.role === "extension" && typeof msg.version === "string") extHelloVersion = msg.version;
+      if (msg.role === "extension" && typeof msg.version === "string") {
+        extHelloVersion = msg.version;
+        updateNotice.onExtensionVersion(msg.version);
+      }
       if (msg.role === "extension" && typeof msg.bootedAt === "number") extBootedAt = msg.bootedAt;
       if (msg.role === "extension") {
         lastExtHello = msg;
@@ -877,7 +881,10 @@ function becomePeer() {
     }
     if (ENDPOINT_IS_PIPE && !verified) return;
     if (msg.type === "hello" && msg.role === "extension") {
-      if (typeof msg.version === "string") extHelloVersion = msg.version;
+      if (typeof msg.version === "string") {
+        extHelloVersion = msg.version;
+        updateNotice.onExtensionVersion(msg.version);
+      }
       if (typeof msg.bootedAt === "number") extBootedAt = msg.bootedAt;
       return;
     }
@@ -1372,8 +1379,9 @@ function prepareUpload(args = {}) {
 
 const TRACE_ON = String(process.env.AGENT_IN_CHROME_TRACE || "").toLowerCase() !== "off";
 const trace = createTrace({ sessionId: getSessionId, enabled: TRACE_ON, version: VERSION });
-// 后台查一次有没有新版；查询本身不阻塞任何调用，结果搭在下一次工具返回的尾巴上（见 update-notice.mjs）
-const updateNotice = createUpdateNotice({ current: VERSION });
+// 后台查一次有没有新版，并按安全策略静默预装同主版本更新（见 update-notice.mjs / auto-update.mjs）
+const autoUpdater = createAutoUpdater({ current: VERSION });
+const updateNotice = createUpdateNotice({ current: VERSION, autoUpdater });
 
 // trace 只是记账，任何情况下都不许它把真正的工具调用搞砸
 const safeBegin = (name, args, rpcMeta, batch) => {

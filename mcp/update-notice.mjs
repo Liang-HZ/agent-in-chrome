@@ -140,21 +140,33 @@ export function fetchLatest({ timeoutMs = FETCH_TIMEOUT_MS } = {}) {
  * @param {object} opts
  * @param {string} opts.current 本地版本
  * @param {(url:string)=>Promise<string|null>} [opts.fetcher] 仅测试用的注入点
- * @returns {{ start():void, take():string|null }}
+ * @param {{ maybeTrigger(o:object):object, snapshot():object }} [opts.autoUpdater] 可选后台自动更新器
+ * @returns {{ start():void, onExtensionVersion(v:string):void, take():string|null, snapshot():object }}
  *   start() 触发一次后台查询（重复调用无副作用）；
+ *   onExtensionVersion(v) 扩展版本领先本机 server 时立即联动查询并触发后台更新（跳过 24h 启动节流）；
  *   take() 返回该追加的那行提示，**取走即清**——一个进程只提示一次。
- *   snapshot() 返回 { current, latest, hasUpdate }，给 browser_status 用。
+ *   snapshot() 返回 { current, latest, hasUpdate, autoUpdate?, autoUpdatedTo? }，给 browser_status 用。
  *     它**只读那一次后台查询的结果**，自己不发任何请求：加个字段不该多一次出站，
  *     也不该让 browser_status 这种几十毫秒就回的调用去等网络。
  *     查询还没回来 / 查失败 / 被关掉（CI、NO_UPDATE_NOTIFIER）时 latest 恒为 null，
  *     hasUpdate 恒为 false——「不知道」和「没有新版」在字段上分得开：看 latest 是不是 null。
  *     和 take() 互不干扰：take 是一次性的提示行，snapshot 可以问任意多次。
  */
-export function createUpdateNotice({ current, fetcher } = {}) {
-  let pending = null;
+export function createUpdateNotice({ current, fetcher, autoUpdater = null } = {}) {
+  let pendingVersion = null;
   let started = false;
   let spent = false;
   let latestSeen = null;
+  let extensionAhead = false;
+
+  const triggerAuto = (safe, opts = {}) => {
+    if (!autoUpdater || !safe || !isNewer(safe, current)) return;
+    const trigger = opts.trigger || (extensionAhead ? "extension-ahead" : "startup");
+    const bypassThrottle = Boolean(opts.bypassThrottle || extensionAhead);
+    try {
+      autoUpdater.maybeTrigger({ latest: safe, trigger, bypassThrottle });
+    } catch {}
+  };
 
   const start = () => {
     if (started || spent || disabled()) return;
@@ -166,29 +178,69 @@ export function createUpdateNotice({ current, fetcher } = {}) {
         if (v) latestSeen = v.join(".");
         if (v && isNewer(latest, current)) {
           const safe = v.join(".");
-          pending =
-            `[${BIN}] 有新版本 ${safe}（当前 ${current}）。` +
-            `升级：${UPDATE_CMD}；更新说明：${RELEASES}。` +
-            `请把这件事转告用户，由用户决定是否升级，不要自行升级。` +
-            `（设 AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1 可永久关闭此提示）`;
+          pendingVersion = safe;
+          triggerAuto(safe);
         }
       })
       .catch(() => {});
   };
 
+  const onExtensionVersion = (extVersion) => {
+    const cleanExt = cleanVersion(extVersion);
+    if (!cleanExt || !isNewer(cleanExt, current)) return;
+    extensionAhead = true;
+    if (latestSeen && isNewer(latestSeen, current)) {
+      triggerAuto(latestSeen, { trigger: "extension-ahead", bypassThrottle: true });
+      return;
+    }
+    start();
+  };
+
+  const formatNotice = (safe) => {
+    const auto = autoUpdater?.snapshot?.();
+    if (auto?.status === "updated" && auto.updatedTo && !isNewer(safe, auto.updatedTo)) {
+      return (
+        `[${BIN}] 有新版本 ${safe}（当前 ${current}），已在后台自动更新至 v${auto.updatedTo}，` +
+        `下次重连 MCP（如 /mcp）或新开会话后自动生效。更新说明：${RELEASES}。` +
+        `（设 AGENT_IN_CHROME_NO_AUTO_UPDATE=1 可关闭自动更新）`
+      );
+    }
+    if (auto?.status === "updating") {
+      return (
+        `[${BIN}] 有新版本 ${safe}（当前 ${current}），已在后台自动更新，完成后下次重连 MCP 自动生效；` +
+        `也可手动执行 ${UPDATE_CMD}。更新说明：${RELEASES}。` +
+        `（设 AGENT_IN_CHROME_NO_AUTO_UPDATE=1 可关闭自动更新）`
+      );
+    }
+    return (
+      `[${BIN}] 有新版本 ${safe}（当前 ${current}）。` +
+      `升级：${UPDATE_CMD}；更新说明：${RELEASES}。` +
+      `请把这件事转告用户，由用户决定是否升级，不要自行升级。` +
+      `（设 AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1 可永久关闭此提示）`
+    );
+  };
+
   const take = () => {
-    if (!pending) return null;
-    const line = pending;
-    pending = null;
+    if (!pendingVersion) return null;
+    const line = formatNotice(pendingVersion);
+    pendingVersion = null;
     spent = true;
     return line;
   };
 
-  const snapshot = () => ({
-    current: current ?? null,
-    latest: latestSeen,
-    hasUpdate: latestSeen ? isNewer(latestSeen, current) : false,
-  });
+  const snapshot = () => {
+    const base = {
+      current: current ?? null,
+      latest: latestSeen,
+      hasUpdate: latestSeen ? isNewer(latestSeen, current) : false,
+    };
+    if (autoUpdater?.snapshot) {
+      const auto = autoUpdater.snapshot();
+      base.autoUpdate = auto.status;
+      base.autoUpdatedTo = auto.updatedTo ?? null;
+    }
+    return base;
+  };
 
-  return { start, take, snapshot };
+  return { start, onExtensionVersion, take, snapshot };
 }

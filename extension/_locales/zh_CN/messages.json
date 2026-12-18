@@ -1,6 +1,10 @@
 {
+  "extName": {
+    "message": "Agent in Chrome – 本地 AI 浏览器 MCP",
+    "description": "Extension title shown in Chrome Web Store (Simplified Chinese)."
+  },
   "extDescription": {
-    "message": "让 AI agent 操作你已经登录的那个 Chrome，而不是另起一个空白浏览器。读页面、点按钮、抓网络请求，全在后台进行。开源、零遥测。",
-    "description": "Extension description shown in Chrome and Chrome Web Store (Simplified Chinese)."
+    "message": "本地 MCP 桥接：让 Claude Code、Cursor、Codex 等 AI agent 操作你已登录的 Chrome。支持自动化、抓包与调试，开源零遥测。",
+    "description": "Extension summary shown in Chrome and Chrome Web Store (Simplified Chinese)."
   }
 }

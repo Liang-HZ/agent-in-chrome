@@ -275,17 +275,21 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 
 ## 更新与版本
 
-不自动更新，也不静默更新——**什么时候升级由你决定**。你有四条途径知道「有新版了」，
-和两条动手升级的路。
+**商店扩展 + 本机组件双端联动自动更新**（全程无中断、可一键关闭）：
+
+- **Chrome 扩展（商店版）**：由 Chrome 应用商店自动更新，用户零操作。
+- **本机组件（MCP server + native host + skill）**：MCP server 启动时（每 24 小时最多一次）或检测到**商店扩展版本领先于本机 MCP server** 时，会在后台静默拉取同主版本的精确新版并原子同步到 `~/.agent-in-chrome`（只传 `--yes --no-agents`，不改客户端配置、不打断当前会话），下次重连 MCP（如 `/mcp`）或新开会话后自动生效。跨主版本（major 升级）与本地 git 源码目录不自动安装，仅提示由你决定；设 `AGENT_IN_CHROME_NO_AUTO_UPDATE=1` 可关闭自动更新。
+
+你同时有四条途径随时感知版本状态，也可以随时手动升级：
 
 ### 怎么感知到有新版
 
 | 通道 | 什么时候出现 | 看到的是 |
 |---|---|---|
-| **工具返回的尾巴** | agent 正常干活时，一个 MCP 进程只出现一次 | 追加在某次工具结果末尾的一句话，agent 读到后转告你 |
+| **工具返回的尾巴** | agent 正常干活时，一个 MCP 进程只出现一次 | 追加在某次工具结果末尾的一句话（告知已后台更新待重连生效，或提示手动升级） |
 | **扩展弹窗** | 你点开浏览器工具栏那个图标时（结果缓存 6 小时） | 弹窗里多一行「有新版」和链接 |
-| **`check` 子命令** | 你主动跑的时候 | 自检末尾一行：`版本：本机 vX · npm 最新 vY · 有/无新版` |
-| **`browser_status` 工具** | agent 主动问的时候 | 返回里的 `update: { current, latest, hasUpdate }` |
+| **`check` 子命令** | 你主动跑的时候 | 自检末尾一行：`版本：本机 vX · npm 最新 vY · 有/无新版`（按真实已装运行时版本比对） |
+| **`browser_status` 工具** | agent 主动问的时候 | 返回里的 `update: { current, latest, hasUpdate, autoUpdate, autoUpdatedTo }` |
 
 前两条是**被动**的：会自己找上门，但都是一次性的（工具返回那句被读走就没了，弹窗要你去点）。
 后两条是**主动查**的口子——想确认「我现在到底是不是最新」，跑 `check` 或让 agent 看
@@ -294,11 +298,9 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 `browser_status` 里 `latest` 为 `null` 表示**没查到**（没联网、被关掉、或查询还没回来），
 这时 `hasUpdate` 一定是 `false`——「不知道」和「确认没有新版」靠 `latest` 是不是 `null` 分辨。
 
-版本检查本身是**轻量、可关、不阻塞**的：只问 npm registry「最新版本号是多少」，不带任何本机
-信息，也绝不让任何一次工具调用等它。`AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1` 或任何 CI 环境
-下完全不查。
+版本检查与自动更新都是**轻量、可关、不阻塞**的：检查阶段只问 npm registry「最新版本号是多少」，不带任何本机信息，也绝不让任何一次工具调用等它。设 `AGENT_IN_CHROME_NO_AUTO_UPDATE=1` 只保留提示不自动安装；设 `AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1` 或任何 CI 环境下完全不查、不更新。
 
-### 怎么升级
+### 手动升级
 
 **本机组件（MCP server + native host）**：
 
@@ -306,9 +308,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 npx @liang-hz/agent-in-chrome@latest update
 ```
 
-它会查 npm 上的最新版；已经是最新就什么都不做，有新版才用**精确版本号**拉取并运行新版的
-安装器，装完再核对一次真正落地的版本。透传 `--yes`、`--agents=claude-code,codex`、`--no-agents`，
-和 `install` 一样。断网时它只说一句「未能联网查询」，不会报错退出。
+它会拿 `~/.agent-in-chrome/agent-in-chrome/server.mjs` 里实际已装的运行时版本去和 npm 最新版对比；已经是最新就什么都不做，有新版才用**精确版本号**拉取并运行新版的安装器，装完再核对一次真正落地的版本。透传 `--yes`、`--agents=claude-code,codex`、`--no-agents`，和 `install` 一样。断网时它只说一句「未能联网查询」，不会报错退出。
 
 **Chrome 扩展**是另一条发布渠道，`update` 管不到：
 

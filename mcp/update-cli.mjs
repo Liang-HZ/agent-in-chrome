@@ -9,8 +9,34 @@
  */
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { BIN, PKG, cleanVersion, fetchLatest, isNewer } from "./update-notice.mjs";
+
+/* 本机数据目录（~/.agent-in-chrome），支持通过 AGENT_IN_CHROME_DATA_DIR 覆盖 */
+export function defaultDataDir(env = process.env) {
+  if (env.AGENT_IN_CHROME_DATA_DIR) return env.AGENT_IN_CHROME_DATA_DIR;
+  const home = env.HOME || env.USERPROFILE || os.homedir();
+  return path.join(home, `.${BIN}`);
+}
+
+/* 读取本机运行时目录（~/.agent-in-chrome/agent-in-chrome/server.mjs）实际安装的版本号 */
+export function readInstalledRuntimeVersion({ dataDir = defaultDataDir() } = {}) {
+  try {
+    const src = fs.readFileSync(path.join(dataDir, BIN, "server.mjs"), "utf8");
+    const m = /^const VERSION = "([^"]+)";/m.exec(src);
+    return m ? cleanVersion(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+/* 计算当前应参与版本判断的本机版本：本地 git 检出用 pkgVersion，其余优先读已装运行时版本 */
+export function resolveCurrentVersion({ pkgVersion, dataDir = defaultDataDir(), isGitCheckout = false } = {}) {
+  if (isGitCheckout) return cleanVersion(pkgVersion) || pkgVersion;
+  return readInstalledRuntimeVersion({ dataDir }) || cleanVersion(pkgVersion) || pkgVersion;
+}
 
 const NPM = process.platform === "win32" ? "npm.cmd" : "npm";
 

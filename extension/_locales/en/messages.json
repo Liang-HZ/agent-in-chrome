@@ -1,6 +1,10 @@
 {
+  "extName": {
+    "message": "Agent in Chrome – Local MCP",
+    "description": "Extension title shown in Chrome Web Store (English)."
+  },
   "extDescription": {
-    "message": "Connect your local AI agent to the Chrome you already use. Read pages, click, capture network traffic. Open source, zero telemetry.",
-    "description": "Extension description shown in Chrome and Chrome Web Store (English, <= 132 chars)."
+    "message": "Local MCP bridge connecting Claude Code, Cursor, Codex & AI agents to your real signed-in Chrome. Open source, zero telemetry.",
+    "description": "Extension summary shown in Chrome and Chrome Web Store (English, <= 132 chars)."
   }
 }

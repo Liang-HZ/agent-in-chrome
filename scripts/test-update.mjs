@@ -1,12 +1,21 @@
 #!/usr/bin/env node
 
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import fs from "node:fs";
 
 import { isNewer, cleanVersion, UPDATE_CMD, BIN, PKG, REGISTRY, createUpdateNotice } from "../mcp/update-notice.mjs";
-import { runUpdate, execArgs, passthroughFlags, printVersionLine } from "../mcp/update-cli.mjs";
+import {
+  runUpdate,
+  execArgs,
+  passthroughFlags,
+  printVersionLine,
+  readInstalledRuntimeVersion,
+  resolveCurrentVersion,
+} from "../mcp/update-cli.mjs";
+import { createAutoUpdater, isMajorJump, autoUpdateDisabled } from "../mcp/auto-update.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -285,6 +294,188 @@ console.log("\n\x1b[1mbrowser_status.update 的数据源\x1b[0m");
 
   if (prev !== undefined) process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prev;
   if (prevCI !== undefined) process.env.CI = prevCI;
+}
+
+console.log("\n\x1b[1m已装运行时版本读取（防 npx @latest update 误判已是最新）\x1b[0m");
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aic-upd-ver-"));
+  try {
+    check("未安装运行时目录时返回 null", readInstalledRuntimeVersion({ dataDir: tmp }) === null);
+    check(
+      "未安装时回退到 pkgVersion",
+      resolveCurrentVersion({ pkgVersion: "0.58.0", dataDir: tmp, isGitCheckout: false }) === "0.58.0"
+    );
+    fs.mkdirSync(path.join(tmp, BIN), { recursive: true });
+    fs.writeFileSync(path.join(tmp, BIN, "server.mjs"), 'const NAME = "agent-in-chrome";\nconst VERSION = "0.57.1";\n');
+    check("读出已装运行时的真实版本 0.57.1", readInstalledRuntimeVersion({ dataDir: tmp }) === "0.57.1");
+    check(
+      "npx @latest 拉到 0.58.0 时，resolveCurrentVersion 仍返回磁盘已装的 0.57.1",
+      resolveCurrentVersion({ pkgVersion: "0.58.0", dataDir: tmp, isGitCheckout: false }) === "0.57.1"
+    );
+    check(
+      "本地 git 检出仍以源码 pkgVersion 为准",
+      resolveCurrentVersion({ pkgVersion: "0.58.0", dataDir: tmp, isGitCheckout: true }) === "0.58.0"
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+console.log("\n\x1b[1m后台自动更新引擎（mcp/auto-update.mjs）\x1b[0m");
+{
+  check("跨主版本判定：0.57.2 → 1.0.0 为 major 跃迁", isMajorJump("1.0.0", "0.57.2") === true);
+  check("同主版本判定：0.57.2 → 0.58.0 不是 major 跃迁", isMajorJump("0.58.0", "0.57.2") === false);
+  check("开关判定：NO_AUTO_UPDATE=1 关闭", autoUpdateDisabled({ AGENT_IN_CHROME_NO_AUTO_UPDATE: "1" }) === true);
+  check("开关判定：NO_UPDATE_NOTIFIER=1 连带关闭", autoUpdateDisabled({ AGENT_IN_CHROME_NO_UPDATE_NOTIFIER: "1" }) === true);
+  check("开关判定：CI 环境关闭", autoUpdateDisabled({ CI: "true" }) === true);
+  check("开关判定：默认开启", autoUpdateDisabled({}) === false);
+
+  const mkTmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "aic-auto-upd-"));
+
+  {
+    const dir = mkTmp();
+    try {
+      let diskVersion = "0.57.2";
+      let spawned = null;
+      const u = createAutoUpdater({
+        current: "0.57.2",
+        dataDir: dir,
+        isGitCheckout: false,
+        env: {},
+        readRuntimeVersion: () => diskVersion,
+        spawnUpdater: (opts) => {
+          spawned = opts;
+          return { pid: 424242 };
+        },
+      });
+      const r = u.maybeTrigger({ latest: "0.58.0", trigger: "startup" });
+      check("同主版本新版触发后台更新", r.started === true && u.snapshot().status === "updating", JSON.stringify(r));
+      check(
+        "后台命令钉死精确版本且只传 --yes --no-agents（不动客户端配置）",
+        spawned &&
+          spawned.args.includes("--package=@liang-hz/agent-in-chrome@0.58.0") &&
+          spawned.args.includes("--yes") &&
+          spawned.args.includes("--no-agents"),
+        JSON.stringify(spawned?.args)
+      );
+      check("运行期间持有排他锁文件", fs.existsSync(path.join(dir, "auto-update.lock")));
+      diskVersion = "0.58.0";
+      spawned.onExit(0);
+      check("安装成功且磁盘核对一致后状态变为 updated", u.snapshot().status === "updated" && u.snapshot().updatedTo === "0.58.0", JSON.stringify(u.snapshot()));
+      check("完成后锁文件已释放", !fs.existsSync(path.join(dir, "auto-update.lock")));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const dir = mkTmp();
+    try {
+      let spawns = 0;
+      const countSpawn = () => { spawns++; return { pid: 1 }; };
+      const uMajor = createAutoUpdater({ current: "0.57.2", dataDir: dir, isGitCheckout: false, env: {}, readRuntimeVersion: () => "0.57.2", spawnUpdater: countSpawn });
+      const rMajor = uMajor.maybeTrigger({ latest: "1.0.0" });
+      check("跨主版本不自动更新（status=skipped, reason=major-jump）", !rMajor.started && rMajor.reason === "major-jump" && spawns === 0, JSON.stringify(rMajor));
+
+      const uGit = createAutoUpdater({ current: "0.57.2", dataDir: dir, isGitCheckout: true, env: {}, readRuntimeVersion: () => "0.57.2", spawnUpdater: countSpawn });
+      const rGit = uGit.maybeTrigger({ latest: "0.58.0" });
+      check("本地 git 检出跳过自动更新", !rGit.started && rGit.reason === "git-checkout" && spawns === 0, JSON.stringify(rGit));
+
+      const uOff = createAutoUpdater({ current: "0.57.2", dataDir: dir, isGitCheckout: false, env: { AGENT_IN_CHROME_NO_AUTO_UPDATE: "1" }, readRuntimeVersion: () => "0.57.2", spawnUpdater: countSpawn });
+      const rOff = uOff.maybeTrigger({ latest: "0.58.0" });
+      check("NO_AUTO_UPDATE=1 跳过自动更新", !rOff.started && rOff.status === "disabled" && spawns === 0, JSON.stringify(rOff));
+
+      const uStaged = createAutoUpdater({ current: "0.57.2", dataDir: dir, isGitCheckout: false, env: {}, readRuntimeVersion: () => "0.58.0", spawnUpdater: countSpawn });
+      const rStaged = uStaged.maybeTrigger({ latest: "0.58.0" });
+      check("另一进程已预装到磁盘时直接报 updated 不重拉", !rStaged.started && rStaged.status === "updated" && rStaged.updatedTo === "0.58.0" && spawns === 0, JSON.stringify(rStaged));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const dir = mkTmp();
+    try {
+      let clock = 1_700_000_000_000;
+      let spawns = 0;
+      let lastOnExit = null;
+      const make = (alive = false) =>
+        createAutoUpdater({
+          current: "0.57.2",
+          dataDir: dir,
+          isGitCheckout: false,
+          env: {},
+          now: () => clock,
+          isPidAlive: () => alive,
+          readRuntimeVersion: () => "0.57.2",
+          spawnUpdater: (o) => {
+            spawns++;
+            lastOnExit = o.onExit;
+            return { pid: 99999 };
+          },
+        });
+
+      fs.writeFileSync(path.join(dir, "auto-update.json"), JSON.stringify({ lastVersion: "0.58.0", lastStatus: "updating", lastAt: clock - 3600_000 }));
+      const u1 = make();
+      const rThrottled = u1.maybeTrigger({ latest: "0.58.0", trigger: "startup" });
+      check("同版本 24h 内普通启动被节流", !rThrottled.started && rThrottled.reason === "throttled" && spawns === 0, JSON.stringify(rThrottled));
+
+      const rExt = u1.maybeTrigger({ latest: "0.58.0", trigger: "extension-ahead", bypassThrottle: true });
+      check("扩展版本领先时跳过 24h 节流立刻触发", rExt.started === true && spawns === 1, JSON.stringify(rExt));
+
+      lastOnExit(1);
+      const u2 = make();
+      const rBackoff = u2.maybeTrigger({ latest: "0.58.0", trigger: "extension-ahead", bypassThrottle: true });
+      check("失败后 15 分钟内不反复重试（backoff）", !rBackoff.started && rBackoff.reason === "backoff" && spawns === 1, JSON.stringify(rBackoff));
+
+      clock += 20 * 60 * 1000;
+      fs.writeFileSync(path.join(dir, "auto-update.lock"), JSON.stringify({ pid: 12345, target: "0.58.0", at: clock - 1000 }));
+      const uLocked = make(true);
+      const rLocked = uLocked.maybeTrigger({ latest: "0.58.0" });
+      check("活进程持锁时并发进程不重复起子进程", !rLocked.started && rLocked.reason === "locked" && spawns === 1, JSON.stringify(rLocked));
+
+      const uStale = make(false);
+      const rRecovered = uStale.maybeTrigger({ latest: "0.58.0" });
+      check("死进程残留锁被自动清理并正常启动更新", rRecovered.started === true && spawns === 2, JSON.stringify(rRecovered));
+      lastOnExit(0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const prev = process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+    const prevCI = process.env.CI;
+    delete process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+    delete process.env.CI;
+    const dir = mkTmp();
+    try {
+      let diskVersion = "0.57.2";
+      let spawnOpts = null;
+      const auto = createAutoUpdater({
+        current: "0.57.2",
+        dataDir: dir,
+        isGitCheckout: false,
+        env: {},
+        readRuntimeVersion: () => diskVersion,
+        spawnUpdater: (o) => { spawnOpts = o; return { pid: 77777 }; },
+      });
+      const n = createUpdateNotice({ current: "0.57.2", fetcher: async () => "0.58.0", autoUpdater: auto });
+      n.onExtensionVersion("0.58.0");
+      await new Promise((r) => setTimeout(r, 10));
+      check("扩展版本领先时自动触发查询并启动后台更新", !!spawnOpts && n.snapshot().autoUpdate === "updating", JSON.stringify(n.snapshot()));
+      diskVersion = "0.58.0";
+      spawnOpts.onExit(0);
+      const snap = n.snapshot();
+      check("snapshot 带回 autoUpdate=updated 与 autoUpdatedTo", snap.autoUpdate === "updated" && snap.autoUpdatedTo === "0.58.0", JSON.stringify(snap));
+      const msg = n.take();
+      check("take 提示语如实告知已在后台自动更新待下次重连生效", /有新版本 0\.58\.0/.test(msg || "") && /已在后台自动更新至 v0\.58\.0/.test(msg || ""), String(msg));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      if (prev !== undefined) process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prev;
+      if (prevCI !== undefined) process.env.CI = prevCI;
+    }
+  }
 }
 
 console.log("\n\x1b[1mUSAGE\x1b[0m");

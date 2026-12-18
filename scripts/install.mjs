@@ -1205,6 +1205,10 @@ const SHOT_DIR = path.resolve(process.env.AGENT_IN_CHROME_SHOT_DIR || path.join(
 const LOG_FILES = [
   path.join(DATA_DIR, "agent-in-chrome-cli.log"),
   path.join(DATA_DIR, "agent-in-chrome-host.log"),
+  path.join(DATA_DIR, "auto-update.log"),
+  path.join(DATA_DIR, "auto-update.log.1"),
+  path.join(DATA_DIR, "auto-update.json"),
+  path.join(DATA_DIR, "auto-update.lock"),
 ];
 
 function countFiles(dir) {

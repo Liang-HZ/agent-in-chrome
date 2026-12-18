@@ -1,6 +1,6 @@
 {
   "name": "@liang-hz/agent-in-chrome",
-  "version": "0.57.2",
+  "version": "0.58.0",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
@@ -28,7 +28,27 @@
     "docs/AGENTS.md",
     "docs/client-compat.json"
   ],
-  "description": "让 AI agent 操作你已经登录的那个 Chrome，而不是另起一个空白浏览器",
+  "description": "Local MCP bridge connecting Claude Code, Cursor, Windsurf, Codex & AI agents to your real signed-in Chrome — open source, zero telemetry | 让 AI agent 操作你已登录的 Chrome",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "mcp-server",
+    "chrome",
+    "chrome-extension",
+    "browser-automation",
+    "claude-code",
+    "claude-desktop",
+    "cursor",
+    "windsurf",
+    "codex",
+    "gemini-cli",
+    "ai-agent",
+    "chrome-devtools",
+    "cdp",
+    "native-messaging",
+    "local-first",
+    "privacy"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Liang-HZ/agent-in-chrome.git"

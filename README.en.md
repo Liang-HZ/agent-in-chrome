@@ -274,17 +274,21 @@ Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome 
 
 ## Updates and versioning
 
-Nothing updates automatically, and nothing updates silently — **when to upgrade is your call**.
-There are four ways to find out a new version exists, and two ways to install it.
+**Automatic, non-disruptive updates across both halves** (fully opt-out):
+
+- **Chrome extension (Chrome Web Store)**: Chrome updates it automatically in the background.
+- **Local bridge (MCP server + native host + skills)**: on startup (throttled to once every 24h) or immediately when the Chrome Web Store extension updates ahead of the local MCP server, Agent in Chrome fetches the pinned same-major version in the background and atomically syncs `~/.agent-in-chrome` (`install --yes --no-agents` — never modifies client MCP configs and never kills your active session). The new version takes effect on your next MCP reconnect or new session. Major version jumps and local git checkouts are never auto-installed; set `AGENT_IN_CHROME_NO_AUTO_UPDATE=1` to disable automatic updates while keeping update notices.
+
+You also have four channels to inspect version status and a manual upgrade command:
 
 ### Finding out there's a new version
 
 | Channel | When it shows up | What you see |
 |---|---|---|
-| **Tail of a tool result** | While the agent is working; once per MCP process | A one-line notice appended to some tool result; the agent reads it and passes it along |
+| **Tail of a tool result** | While the agent is working; once per MCP process | A one-line notice appended to some tool result (reporting background update status or upgrade command) |
 | **Extension popup** | When you click the toolbar icon (result cached 6 hours) | An extra line in the popup with a link |
-| **`check` subcommand** | When you run it | A line at the end of the self-check: local vX, npm latest vY, update available or not |
-| **`browser_status` tool** | When the agent asks | `update: { current, latest, hasUpdate }` in the result |
+| **`check` subcommand** | When you run it | A line at the end of the self-check: installed runtime vX, npm latest vY, update available or not |
+| **`browser_status` tool** | When the agent asks | `update: { current, latest, hasUpdate, autoUpdate, autoUpdatedTo }` in the result |
 
 The first two are **passive** — they come to you, but each is a one-shot (the tool-result line is
 consumed once it's read; the popup needs a click). The last two are **the ways to ask**: to confirm
@@ -294,11 +298,9 @@ In `browser_status`, `latest: null` means **not known** (offline, checking disab
 hasn't returned yet), and `hasUpdate` is then always `false` — "don't know" and "confirmed current"
 are told apart by whether `latest` is `null`.
 
-The check itself is **lightweight, disableable, and non-blocking**: it asks the npm registry for one
-number and sends nothing about your machine, and it never makes a tool call wait. It's skipped
-entirely with `AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1` or in any CI environment.
+The check and updater are **lightweight, disableable, and non-blocking**: the version check asks the npm registry for one number and sends nothing about your machine, and it never makes a tool call wait. Disable background auto-update with `AGENT_IN_CHROME_NO_AUTO_UPDATE=1`, or disable all update checks with `AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1` (also skipped automatically in any CI environment).
 
-### Upgrading
+### Manual upgrade
 
 **Local components (MCP server + native host):**
 
@@ -306,10 +308,7 @@ entirely with `AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1` or in any CI environment.
 npx @liang-hz/agent-in-chrome@latest update
 ```
 
-It queries npm for the latest version; if you're already current it does nothing. Otherwise it
-fetches and runs that version's installer **pinned to the exact version number**, then verifies what
-actually landed. It passes through `--yes`, `--agents=claude-code,codex`, and `--no-agents`, same as
-`install`. Offline, it just says it couldn't check — it does not fail.
+It compares your actually installed runtime (`~/.agent-in-chrome/agent-in-chrome/server.mjs`) against npm's latest version; if you're already current it does nothing. Otherwise it fetches and runs that version's installer **pinned to the exact version number**, then verifies what actually landed. It passes through `--yes`, `--agents=claude-code,codex`, and `--no-agents`, same as `install`. Offline, it just says it couldn't check — it does not fail.
 
 **The Chrome extension** ships through a separate channel and `update` does not touch it:
 

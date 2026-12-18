@@ -18,8 +18,8 @@ Agent in Chrome（MCP server + native host + 扩展）
 ```
 
 产品自身唯一的「网络」活动是访问 `127.0.0.1`（本机 Chrome 的调试端口）。
-版本更新检查（向 npm registry 问一次 `agent-in-chrome` 的最新版本号）是唯一的例外，它**可以关**
-（`AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1`），且只发出「查一下最新版本号」这一个请求，不携带任何本机信息。
+版本更新检查与后台同主版本自动更新（向 npm registry 问一次 `@liang-hz/agent-in-chrome` 的最新版本号并在有同主版本更新时后台同步本机运行时）是唯一的例外，且不携带任何本机信息。
+设 `AGENT_IN_CHROME_NO_AUTO_UPDATE=1` 可关闭自动更新（仅保留提示）；设 `AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1` 或在任何 CI 环境下完全不发版本检查请求、也不自动更新。
 
 ## 它在你本机写什么、写在哪
 
@@ -30,6 +30,7 @@ Agent in Chrome（MCP server + native host + 扩展）
 | `~/.agent-in-chrome/traces/` | 操作留痕（每步的工具名、打码后入参、当时页面 URL 和标题） | 最近 40 个会话 / 7 天，`AGENT_IN_CHROME_TRACE=off` 可整体关闭 |
 | `~/.agent-in-chrome/screenshots/` | agent 要求的截图 | 保留最近 100 张 |
 | `~/.agent-in-chrome/cookies/` | 你显式要求导出的 cookie（目录 `0700`、文件 `0600`） | 不自动清理——**这是明文凭据，不用了请自己删** |
+| `~/.agent-in-chrome/auto-update.*` | 后台自动更新状态、排他锁与日志（仅记版本与安装输出，不含页面内容） | 卸载时删除 |
 | `~/.agent-in-chrome/*.log` | 连接日志（不含页面内容） | 超过 2MB 轮转一代（`.log.1`），只留当前和上一代 |
 | 各浏览器的 `NativeMessagingHosts/org.liangai.agent_in_chrome.json` | native host 注册清单 | 卸载时删除 |
 | 你的 agent 的 MCP 配置文件 | 一条 server 注册（写前自动备份原文件） | 卸载时移除 |
@@ -83,4 +84,4 @@ Agent in Chrome（MCP server + native host + 扩展）
 
 ## English summary
 
-Agent in Chrome makes **zero network calls of its own** — no telemetry, no analytics, no crash reporting. All traffic is local IPC (stdio, unix sockets, localhost CDP). The only optional exception is a version check against the npm registry that carries no local data and can be disabled. Everything it writes lives under `~/.agent-in-chrome/` with restrictive permissions (cookie exports `0600`, traces auto-pruned). Credential values are redacted at every exit, by two complementary tests — *what the field is called* and *what the value looks like*: passwords, card numbers, CVV, SMS codes, `type=hidden` fields (CSRF tokens, OAuth `state`/`code`) and credential-marked contenteditable regions never appear in page-reading results; credential request/response **headers and bodies** (JWTs, `access_token`, `refresh_token`, `client_secret`, OAuth `code`) are masked in network results and in generated `curl` commands; typed text is logged as length only; cookie exports return a file path, not plaintext. Pass `revealSecrets:true` when you genuinely need the original. Deliberate limit: opaque-looking blobs (hashes, ids, base64 images) are *not* masked — over-redacting normal data is worse than not redacting it. The uninstaller removes everything it installed. Which websites the tool touches is decided entirely by the instructions you give your agent.
+Agent in Chrome makes **zero network calls of its own** — no telemetry, no analytics, no crash reporting. All traffic is local IPC (stdio, unix sockets, localhost CDP). The only optional exception is querying the npm registry for the latest version (and background same-major runtime updates when enabled), which carries no local data and can be disabled (`AGENT_IN_CHROME_NO_AUTO_UPDATE=1` disables auto-install; `AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1` or CI disables all update checks). Everything it writes lives under `~/.agent-in-chrome/` with restrictive permissions (cookie exports `0600`, traces auto-pruned). Credential values are redacted at every exit, by two complementary tests — *what the field is called* and *what the value looks like*: passwords, card numbers, CVV, SMS codes, `type=hidden` fields (CSRF tokens, OAuth `state`/`code`) and credential-marked contenteditable regions never appear in page-reading results; credential request/response **headers and bodies** (JWTs, `access_token`, `refresh_token`, `client_secret`, OAuth `code`) are masked in network results and in generated `curl` commands; typed text is logged as length only; cookie exports return a file path, not plaintext. Pass `revealSecrets:true` when you genuinely need the original. Deliberate limit: opaque-looking blobs (hashes, ids, base64 images) are *not* masked — over-redacting normal data is worse than not redacting it. The uninstaller removes everything it installed. Which websites the tool touches is decided entirely by the instructions you give your agent.

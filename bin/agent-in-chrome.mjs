@@ -18,6 +18,7 @@ const cmd = argv[0];
 
 const PKG_JSON = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
 const PKG = PKG_JSON.name;
+const IS_GIT_CHECKOUT = fs.existsSync(path.join(ROOT, ".git"));
 
 const USAGE = `agent-in-chrome — 让 AI agent 操作你已经登录的那个 Chrome
 
@@ -36,8 +37,9 @@ const USAGE = `agent-in-chrome — 让 AI agent 操作你已经登录的那个 C
               「本机 vX · npm 最新 vY · 有/无新版」（查不到就说未能联网检查，不影响退出码）
               旗标：--print-config[=json|toml|claude-cli] 只输出机器可读的 MCP 配置，
                     供还没被自动收录的客户端手工（或让 agent 代劳）配进去
-  update      升级本机组件：查 npm 上的最新版，已是最新就什么都不做；有新版就用精确版本号
-              拉取并运行新版的安装器。透传 --yes / --agents=… / --no-agents。
+  update      升级本机组件：对比实际已装运行时版本与 npm 最新版，已是最新就什么都不做；
+              有新版就用精确版本号拉取并运行新版的安装器。透传 --yes / --agents=… / --no-agents。
+              日常使用中同主版本更新会自动在后台预装（设 AGENT_IN_CHROME_NO_AUTO_UPDATE=1 可关）。
               扩展不归它管：商店版自动更新，手动加载的去 chrome://extensions 点刷新
   uninstall   卸载：移除安装写入的一切（agent 配置只摘我们自己的键，改前有备份）
   borrow-login  把指定域的登录态从你自己那个 Chrome 借给 CLI 模式的隔离实例，
@@ -57,8 +59,8 @@ Chrome 扩展直接从应用商店一键安装（自动更新，不用开开发�
 if (cmd === "--version" || cmd === "-v" || cmd === "version") {
   console.log(PKG_JSON.version);
 } else if (cmd === "update") {
-  const { runUpdate } = await import("../mcp/update-cli.mjs");
-  const current = PKG_JSON.version;
+  const { runUpdate, resolveCurrentVersion } = await import("../mcp/update-cli.mjs");
+  const current = resolveCurrentVersion({ pkgVersion: PKG_JSON.version, isGitCheckout: IS_GIT_CHECKOUT });
   process.exitCode = await runUpdate({ current, argv: argv.slice(1) });
 } else if (cmd === "install" || cmd === "check" || cmd === "uninstall") {
   const { run, parseFlags } = await import("../scripts/install.mjs");
@@ -73,8 +75,9 @@ if (cmd === "--version" || cmd === "-v" || cmd === "version") {
   } else {
     process.exitCode = await run(cmd, flags);
     if (cmd === "check" && !flags.printConfig) {
-      const { printVersionLine } = await import("../mcp/update-cli.mjs");
-      await printVersionLine({ current: PKG_JSON.version });
+      const { printVersionLine, resolveCurrentVersion } = await import("../mcp/update-cli.mjs");
+      const current = resolveCurrentVersion({ pkgVersion: PKG_JSON.version, isGitCheckout: IS_GIT_CHECKOUT });
+      await printVersionLine({ current });
     }
   }
 } else if (cmd === "borrow-login") {
