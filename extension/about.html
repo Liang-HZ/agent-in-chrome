@@ -176,7 +176,8 @@
         <tr><td><code>~/.agent-in-chrome/traces/</code></td><td>操作留痕：每步工具名、打码后入参、当时页面 URL 与标题</td><td class="keep">40 会话 / 7 天</td></tr>
         <tr><td><code>~/.agent-in-chrome/screenshots/</code></td><td>agent 要求的截图</td><td class="keep">最近 100 张</td></tr>
         <tr><td><code>~/.agent-in-chrome/cookies/</code></td><td>你显式要求导出的 cookie（目录 <code>0700</code>、文件 <code>0600</code>）</td><td class="keep forever">不自动清理</td></tr>
-        <tr><td><code>~/.agent-in-chrome/*.log</code></td><td>连接日志（不含页面内容）</td><td class="keep">不自动清理</td></tr>
+        <tr><td><code>~/.agent-in-chrome/auto-update.*</code></td><td>后台自动更新状态、排他锁与日志（不含页面内容）</td><td class="keep">卸载时删除</td></tr>
+        <tr><td><code>~/.agent-in-chrome/*.log</code></td><td>连接日志（不含页面内容，超过 2MB 轮转一代）</td><td class="keep">卸载时删除</td></tr>
         <tr><td>各浏览器 <code>NativeMessagingHosts/</code></td><td>一份 host 注册清单 <code id="hostname">…</code></td><td class="keep">卸载时删除</td></tr>
         <tr><td>你的 agent 的 MCP 配置</td><td>一条 server 注册（写前自动备份原文件）</td><td class="keep">卸载时移除</td></tr>
       </table>
@@ -200,7 +201,7 @@
     </div>
 
     <h2 id="net">网络出站</h2>
-    <p class="prose">产品自身<b>不向任何服务器发送数据</b>：没有遥测、没有统计、没有崩溃上报，全部是本机进程间通信。唯一例外是版本更新检查（向 npm 查询最新版本号），不携带任何本机信息，设 <code>AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1</code> 可关闭。agent 访问哪些网页，完全由你的指令决定。</p>
+    <p class="prose">产品自身<b>不向任何服务器发送数据</b>：没有遥测、没有统计、没有崩溃上报，全部是本机进程间通信。唯一例外是版本更新检查与后台同主版本自动更新（向 npm 查询最新版本号并在发现同主版本新版时静默同步本机运行时），不携带任何本机信息；设 <code>AGENT_IN_CHROME_NO_AUTO_UPDATE=1</code> 可关闭自动更新，设 <code>AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1</code> 或 CI 环境下完全不查。agent 访问哪些网页，完全由你的指令决定。</p>
 
     <h2 id="blind">哪些东西读不到</h2>
     <ul class="prose">
@@ -218,9 +219,9 @@
       <div class="card">
         <div class="k">怎么更新</div>
         <div class="v">
-          Git / npm 装的：跑 <code>npx @liang-hz/agent-in-chrome@latest install</code>。<br />
-          商店装的：走商店的常规更新。
-          <div style="margin-top: 8px; font-weight: 600">我们不会自动更新，由你决定。</div>
+          商店装的扩展：Chrome 自动更新。<br />
+          本机组件：同主版本更新会在后台自动预装（下次重连 MCP 生效），也可随时手动跑 <code>npx @liang-hz/agent-in-chrome@latest update</code>。
+          <div style="margin-top: 8px; font-weight: 600">跨主版本不自动覆盖；设 <code>AGENT_IN_CHROME_NO_AUTO_UPDATE=1</code> 可随时关闭自动更新。</div>
         </div>
       </div>
     </div>

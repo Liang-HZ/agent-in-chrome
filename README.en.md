@@ -8,7 +8,7 @@ by Liang · [liangai.org](https://liangai.org)
 
 It inherits the sessions you're already logged into: intranet tools, Gmail, admin dashboards, staging environments. No re-authentication, no profile migration.
 
-[中文](./README.md) · [Chrome Web Store](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml) · [Let your agent install it](./AGENT_INSTALL.md) · [Quick start](#quick-start) · [Extension vs CLI mode](#two-modes) · [Tools](#tool-reference) · [Security](#security-and-transparency)
+[中文](./README.md) · [Website](https://agent-in-chrome.liangai.org/en/) · [Chrome Web Store](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml) · [Let your agent install it](./AGENT_INSTALL.md) · [Quick start](#quick-start) · [Comparison](#how-it-compares) · [Two modes](#two-modes) · [Tools](#tool-reference) · [Security](#security-and-transparency)
 
 [![Chrome Web Store](https://img.shields.io/badge/Chrome%20Web%20Store-Install-4285F4?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)
 [![npm](https://img.shields.io/npm/v/@liang-hz/agent-in-chrome?color=cb3837&label=npm)](https://www.npmjs.com/package/@liang-hz/agent-in-chrome)
@@ -21,9 +21,97 @@ It inherits the sessions you're already logged into: intranet tools, Gmail, admi
 
 ## What this is
 
-Agent in Chrome connects an AI agent (Claude Code, Claude Desktop, Trae, Codex, and others) to **the Chrome sitting in front of you**. It exposes a browser toolset over [MCP](https://modelcontextprotocol.io) so the agent can read pages, click, fill forms, and capture network traffic — all carrying your existing login state, all in background tabs that never steal your foreground.
+Agent in Chrome connects your local AI coding agents (Claude Code, Cursor, Windsurf, OpenAI Codex CLI, Antigravity, Gemini CLI, Claude Desktop, Trae, opencode, and more — 19 clients auto-configured) directly to **the real, signed-in Chrome sitting in front of you**. It exposes 38 browser tools over [MCP](https://modelcontextprotocol.io) so your agent can read pages, click, fill forms, inspect console logs, and capture network requests as runnable `curl` commands — all with your existing login sessions, in background tabs, 100% locally with zero cloud relay and zero telemetry.
 
-**How does it compare?** The table below scores only **native, out-of-the-box capability**: ✅ = works without writing code, ❌ = not available. (Most of these tools ship an arbitrary-code-execution escape hatch, so in principle anything can be rebuilt by hand — count that and every cell turns ✅ and the table stops meaning anything.) Based on a source-code read and hands-on measurement on 2026-08-18 (the Playwright MCP, browser-use, and ego lite columns re-verified on 2026-09-10 with the same task books plus targeted probes; Playwright MCP and ego lite matched agent-in-chrome / chrome-devtools-mcp on task completion, while browser-use showed real tool-surface gaps — see footnotes), against @playwright/mcp 0.0.80 · chrome-devtools-mcp 1.7.0 · browser-use 0.13.10 · ego lite 0.5.0.28. No recommendation implied — pick by your situation.
+---
+
+## Quick start
+
+> Requires Node.js 18+ and Chrome 125+ (or Edge / Brave / Vivaldi / Opera / Arc). macOS is fully tested; Windows extension mode and CLI/headless mode are both supported (named pipes + registry + `.bat` launcher); Linux is written but unverified — see [Known limitations](#known-limitations).
+>
+> Node 18 really is enough (measured on Node 18.20.8: `check` passes end to end, MCP server boots with all 38 tools; only CLI mode's optional `AGENT_IN_CHROME_KEEP=1` needs Node 22's global `WebSocket` — see [docs/CLI.md](docs/CLI.md)).
+
+### Option A (fastest): let any AI agent install it for you
+
+**No pre-installed skill required.** Paste this single line into Claude Code, Cursor, Windsurf, Codex, Antigravity, Gemini CLI, Trae, WorkBuddy, or any MCP agent:
+
+```text
+Install Agent in Chrome for me by following https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md
+```
+
+Your agent checks Node.js, installs the local bridge from npm, registers MCP across detected clients, links the `agent-in-chrome` skill, and hands you the single Chrome Web Store link to click.
+
+### Option B: 30-second manual setup (in either order, no Chrome restart)
+
+1. **Install the extension from Chrome Web Store**: open **[Agent in Chrome on the Chrome Web Store](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)** → click **Add to Chrome** → pin it from the puzzle icon 🧩 (auto-updates, no Developer Mode; opens a bilingual setup page with a live connection indicator).
+2. **Install the local MCP bridge**:
+
+```bash
+npx @liang-hz/agent-in-chrome@latest install     # install (reversible, backs up configs)
+npx @liang-hz/agent-in-chrome check              # self-check, changes nothing (non-zero exit if anything failed)
+npx @liang-hz/agent-in-chrome uninstall          # uninstall, fully reversible
+```
+
+The installer will (all reversible, every touched file backed up automatically):
+1. Sync the runtime into `~/.agent-in-chrome/agent-in-chrome/` and write the Native Messaging manifest for all detected Chromium browsers (whitelisting the official Chrome Web Store ID `menddiogpdbejmgoeikokenecambioml`);
+2. Detect up to **19 AI clients** (Claude Code, Claude Desktop, Cursor, Windsurf, Codex CLI, Antigravity, Gemini CLI, opencode, Kimi CLI, WorkBuddy, WorkBuddy AI, ZCode, Qoder CLI/IDE, Trae, DeepSeek Harness, plus China builds Qoder CN / Trae CN) and register MCP (`--yes` skips prompts, `--agents=claude-code,cursor,codex` narrows the set, `--no-agents` skips registration);
+3. Generate a per-machine connection token (`~/.agent-in-chrome/token`, mode `0600`);
+4. Install the `agent-in-chrome` skill into `~/.agent-in-chrome/skills/` and symlink it into detected clients' global skill directories (never overwriting user-managed directories).
+
+> Installing into a client outside the 19 auto-detected list? Point your agent at [AGENT_INSTALL.md](./AGENT_INSTALL.md) or run `/install-agent-in-chrome` (uses `npx @liang-hz/agent-in-chrome check --print-config` for exact machine paths).
+
+<details>
+<summary>Can't reach the Chrome Web Store? Offline / developer "Load unpacked" fallback</summary>
+
+1. Run `npx @liang-hz/agent-in-chrome@latest install` first (copies the full extension to `~/.agent-in-chrome/extension`; git clones use `extension/`).
+2. Open `chrome://extensions`, turn on **Developer mode** (top right), and click **Load unpacked** → choose `~/.agent-in-chrome/extension` (on macOS press `⇧⌘G` to paste hidden paths).
+3. Confirm the card ID is `eknmigackgheebnojadpjepdoebpfnil` and pin it to the toolbar.
+4. Unpacked builds do not auto-update — hit the reload button on the card after upgrading the local package.
+
+</details>
+
+### Try asking your agent right away
+
+Reconnect MCP in your client (e.g. `/mcp` in Claude Code, or refresh MCP in Cursor / Windsurf / Antigravity), then paste any of these:
+
+```text
+List all my open Chrome tabs and summarize them by topic
+```
+```text
+Check the console errors and failed network requests on my current page and explain why
+```
+```text
+Capture the next API request on this page and export it as a runnable cURL command
+```
+```text
+Open my signed-in admin dashboard and summarize today's alerts in a table
+```
+
+Click the toolbar icon to confirm the top status reads **Connected**. Still stuck? Quit your agent and run `npx @liang-hz/agent-in-chrome check` — every ✗ line tells you the exact command to fix it.
+
+<details>
+<summary>Per-agent MCP configuration details live in <a href="docs/AGENTS.md">docs/AGENTS.md</a> (the installer writes these for you; you rarely need them)</summary>
+</details>
+
+---
+
+## Core features
+
+- **Attaches to the Chrome you already use.** No new browser, no data migration. Wherever you're logged in is where the agent works.
+- **Runs in the background.** Page reads and input happen in background tabs; you keep using the foreground for something else. Pages that pop their own new tab (`target=_blank`, `window.open`, middle-click) get raised by Chrome itself — that line is hard-coded in the browser process and nothing can intercept it — so on macOS a local causal guard hands the foreground back to the app you were in, within tens of milliseconds (measured: 11–100ms).
+- **Visible, and revocable.** Tabs the agent opens land in a per-session colored, named tab group; the extension popup lists in real time which tabs each session holds, with one click to release every session's hold or close everything the agent opened. To step in on a single page, click **Take over manually** on its card: the debug banner disappears and the agent is told you have it; click **Hand back to AI** to return it. Tabs *you* dragged into the group are **handed back** at the end, never closed.
+- **Page understanding that pierces Shadow DOM and cross-origin iframes.** Interactive elements carry stable `ref`s, and modal overlays inside out-of-process iframes are still detected.
+- **A genuinely complete network layer**: request lists, raw headers (including `Set-Cookie` and rejection reasons), request/response bodies, initiator stacks, WebSocket messages sent and received, and export-as-curl for replay. **Captured credentials are redacted by default** — you get "Cookie, 1258 chars, starts with `_octo=…`", and the plaintext only if you ask for it explicitly. For a tool whose output flows straight into a model's context, this is a requirement, not fastidiousness. Comparable tools either can't see raw headers at all, or hand the model plaintext cookies.
+- **Two modes, one toolset.** If there's a Chrome on your desktop, use extension mode. For terminal agents, cron, CI, and remote machines with no desktop Chrome, CLI mode launches a real Chrome and drives it over CDP directly — identical tool behavior.
+- **An audit trail** (`browser_trace`). Every step records a sequence number, the tool, redacted arguments, success or failure, and which page it happened on. Survives context compaction and session restarts. Credential fields are always redacted.
+- **Safe defaults**: never takes over a tab on its own; irreversible actions (sending messages, placing orders, deleting, changing settings) require your confirmation first; page content is always treated as data, never as instructions (prompt-injection defense); the values of passwords, CVVs, and one-time codes never appear in any result.
+- **Zero runtime dependencies.** The MCP server, native host, and CDP client are all hand-written dependency-free Node. `npm install` pulls in nothing.
+
+---
+
+## How it compares
+
+The table below scores only **native, out-of-the-box capability**: ✅ = works without writing code, ❌ = not available. (Most of these tools ship an arbitrary-code-execution escape hatch, so in principle anything can be rebuilt by hand — count that and every cell turns ✅ and the table stops meaning anything.) Based on a source-code read and hands-on measurement on 2026-08-18 (the Playwright MCP, browser-use, and ego lite columns re-verified on 2026-09-10 with the same task books plus targeted probes; Playwright MCP and ego lite matched agent-in-chrome / chrome-devtools-mcp on task completion, while browser-use showed real tool-surface gaps — see footnotes), against @playwright/mcp 0.0.80 · chrome-devtools-mcp 1.7.0 · browser-use 0.13.10 · ego lite 0.5.0.28. No recommendation implied — pick by your situation.
 
 | | Agent in Chrome | Playwright MCP | Chrome DevTools MCP | browser-use | ego lite |
 |---|:---:|:---:|:---:|:---:|:---:|
@@ -53,110 +141,6 @@ Agent in Chrome connects an AI agent (Claude Code, Claude Desktop, Trae, Codex, 
 | Chrome DevTools MCP | 1252ms | 288ms | 13ms | 6954 |
 
 <sup>1</sup> Our page read returns an interactive-element table + pixel coordinates + cross-origin frame geometry + isolated body text + credential redaction + overlay adjudication; the others return an accessibility tree with no coordinates. Strictly more content, in fewer bytes.
-
----
-
-## Core features
-
-- **Attaches to the Chrome you already use.** No new browser, no data migration. Wherever you're logged in is where the agent works.
-- **Runs in the background.** Page reads and input happen in background tabs; you keep using the foreground for something else. Pages that pop their own new tab (`target=_blank`, `window.open`, middle-click) get raised by Chrome itself — that line is hard-coded in the browser process and nothing can intercept it — so on macOS a local causal guard hands the foreground back to the app you were in, within tens of milliseconds (measured: 11–100ms).
-- **Visible, and revocable.** Tabs the agent opens land in a per-session colored, named tab group; the extension popup lists in real time which tabs each session holds, with one click to 「解除全部托管」(drop every session's hold) or to close everything the agent opened. To step in on a single page, hit 「手动接管」(take over) on its card: the debug banner disappears and the agent is told you have it; 「交给AI接管」(hand back to the AI) returns it. Tabs *you* dragged into the group are **handed back** at the end, never closed.
-- **Page understanding that pierces Shadow DOM and cross-origin iframes.** Interactive elements carry stable `ref`s, and modal overlays inside out-of-process iframes are still detected.
-- **A genuinely complete network layer**: request lists, raw headers (including `Set-Cookie` and rejection reasons), request/response bodies, initiator stacks, WebSocket messages sent and received, and export-as-curl for replay. **Captured credentials are redacted by default** — you get "Cookie, 1258 chars, starts with `_octo=…`", and the plaintext only if you ask for it explicitly. For a tool whose output flows straight into a model's context, this is a requirement, not fastidiousness. Comparable tools either can't see raw headers at all, or hand the model plaintext cookies.
-- **Two modes, one toolset.** If there's a Chrome on your desktop, use extension mode. For terminal agents, cron, CI, and remote machines with no desktop Chrome, CLI mode launches a real Chrome and drives it over CDP directly — identical tool behavior.
-- **An audit trail** (`browser_trace`). Every step records a sequence number, the tool, redacted arguments, success or failure, and which page it happened on. Survives context compaction and session restarts. Credential fields are always redacted.
-- **Safe defaults**: never takes over a tab on its own; irreversible actions (sending messages, placing orders, deleting, changing settings) require your confirmation first; page content is always treated as data, never as instructions (prompt-injection defense); the values of passwords, CVVs, and one-time codes never appear in any result.
-- **Zero runtime dependencies.** The MCP server, native host, and CDP client are all hand-written dependency-free Node. `npm install` pulls in nothing.
-
----
-
-## Quick start
-
-> Requires Node.js 18+ and Chrome 125+ (or Edge / Brave / Vivaldi / any Chromium-based browser). macOS is fully tested; Windows extension mode and CLI/headless mode are both supported (named pipes + registry + `.bat` launcher; CLI-mode process management goes through the PowerShell process table); the Linux path is written but unverified — see [Known limitations](#known-limitations).
->
-> 18 really is enough, and that's measured: on Node 18.20.8 `check` passes end to end, the MCP server
-> boots and lists all 38 tools. The one exception is CLI mode's `AGENT_IN_CHROME_KEEP=1`, which needs
-> Node's global `WebSocket` — **Node 22+ only**; the default pipe transport works fine on older Node.
-> See [docs/CLI.md](docs/CLI.md).
-
-### Option A (fastest): let your AI agent install it
-
-**Paste this single line into your agent** (Claude Code, Cursor, Windsurf, Codex, Antigravity, Gemini CLI, Trae, WorkBuddy, or any MCP agent — no pre-installed skill needed):
-
-```text
-Install Agent in Chrome for me by following https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md
-```
-
-Your agent installs the local bridge from npm, configures MCP, links the skill, and hands you the single Chrome Web Store link to click.
-
----
-
-### Option B: manual 2-step setup (30 seconds, in either order)
-
-#### Step one: install the Chrome Web Store extension (1 click)
-
-1. Open **[Agent in Chrome on the Chrome Web Store](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)** and click **Add to Chrome**.
-2. Click the puzzle-piece icon 🧩 next to the address bar and **pin Agent in Chrome** to the toolbar.
-
-No Developer Mode required, and the store keeps the extension auto-updated. A welcome page opens with one-click copy buttons for the local bridge step.
-
-#### Step two: run the local bridge installer
-
-```bash
-npx @liang-hz/agent-in-chrome@latest install     # install (reversible, backs up configs)
-npx @liang-hz/agent-in-chrome check              # self-check, changes nothing (non-zero exit if anything failed)
-npx @liang-hz/agent-in-chrome uninstall          # uninstall, fully reversible
-```
-
-All three subcommands exit on whether anything failed: 0 when everything passed, non-zero when any
-check did not; a mistyped flag prints the help and also exits non-zero. So
-`npx @liang-hz/agent-in-chrome check && your-command` works.
-
-The installer will (every step reversible, and every file it's about to touch is listed before it touches it):
-
-1. Sync the runtime into `~/.agent-in-chrome/agent-in-chrome/` and write the native host manifest into each Chromium browser's `NativeMessagingHosts/` directory (allowing the official Chrome Web Store ID `menddiogpdbejmgoeikokenecambioml`).
-2. Detect the agents on your machine (Claude Code, Claude Desktop, Cursor, Windsurf, Codex CLI, Antigravity, Gemini CLI, opencode, Kimi CLI, WorkBuddy, WorkBuddy AI, ZCode, Qoder CLI, Qoder IDE, Trae, DeepSeek Harness, plus the China builds Qoder CN CLI / Qoder CN IDE / Trae CN — 19 in total), show you the exact file and content it would write for each, and register the MCP server after you confirm (originals backed up automatically; `--yes` skips prompts, `--agents=claude-code,cursor,codex` narrows the set, `--no-agents` skips registration).
-3. Generate a **connection token unique to this machine** (mode `0600`, never committed, never uploaded) — see [Security and transparency](#security-and-transparency).
-4. Install the skills and commands into `~/.agent-in-chrome/` and automatically symlink `agent-in-chrome` into detected clients' global skills directories (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/config/skills`, etc. — skipping any non-managed existing directory).
-
-**Installing into a client the installer doesn't cover yet, or it installed but nothing connects?**
-Point your agent at [AGENT_INSTALL.md](./AGENT_INSTALL.md) or run `/install-agent-in-chrome`. It starts from `npx @liang-hz/agent-in-chrome check --print-config` to get exact machine paths and writes the entry in that client's own schema.
-
-**The two steps work in either order, with no Chrome restart required.** Once installed, the extension dials in automatically within 30 seconds (or click the extension icon → **Reconnect**). Reconnect MCP in your agent (e.g. `/mcp`).
-
-<details>
-<summary>Can't reach the Chrome Web Store? Offline / developer "Load unpacked" fallback</summary>
-
-1. Run `npx @liang-hz/agent-in-chrome@latest install` first (it copies the full extension to `~/.agent-in-chrome/extension`; git clones use `extension/`).
-2. Open `chrome://extensions`, turn on **Developer mode** (top right), and click **Load unpacked** → choose `~/.agent-in-chrome/extension` (on macOS press `⇧⌘G` to paste hidden paths).
-3. Confirm the card ID is `eknmigackgheebnojadpjepdoebpfnil` and pin it to the toolbar.
-4. Unpacked builds do not auto-update — hit the reload button on the card after upgrading the local package.
-
-</details>
-
-### Step three: check that it connected
-
-Click the extension icon and read the status line at the top of the popup: **connected** means you're
-done. If it says not connected, the popup translates Chrome's disconnect reason into one concrete next
-action — do that first (most often: the native half isn't installed yet, so go back to step one).
-
-Then ask your agent to "list my open tabs" or run `/agent-in-chrome`. If it comes back with your real
-tabs, the whole chain works. If the `browser_*` tools aren't in the agent's tool list at all, that
-client simply hasn't reconnected its MCP servers — it isn't an install failure.
-
-Still stuck? Run the per-item self check (**quit your agent first**: the bridge socket is
-single-owner, so the check can't get in while an agent holds it):
-
-```bash
-npx @liang-hz/agent-in-chrome check
-```
-
-Every ✗ line tells you the exact command to run next. The full troubleshooting tree lives in the
-`/install-agent-in-chrome` skill.
-
-<details>
-<summary>Per-agent MCP configuration details live in <a href="docs/AGENTS.md">docs/AGENTS.md</a> (the installer writes these for you; you rarely need them)</summary>
-</details>
 
 ---
 

@@ -8,7 +8,7 @@ by Liang · [liangai.org](https://liangai.org)
 
 直接继承你现有的登录态——内网系统、OA、Gmail、后台管理页，不用再解决一遍身份问题。
 
-[English](./README.en.md) · [Chrome 应用商店](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml) · [让 Agent 替你装](./AGENT_INSTALL.md) · [快速开始](#快速开始) · [插件模式 vs CLI 模式](#两种模式) · [工具清单](#工具清单) · [安全与透明度](#安全与透明度)
+[English](./README.en.md) · [官网](https://agent-in-chrome.liangai.org) · [Chrome 应用商店](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml) · [让 Agent 替你装](./AGENT_INSTALL.md) · [快速开始](#快速开始) · [对比其他方案](#和其他方案怎么选) · [两种模式](#两种模式) · [工具清单](#工具清单) · [安全与透明度](#安全与透明度)
 
 [![Chrome Web Store](https://img.shields.io/badge/Chrome%20Web%20Store-安装扩展-4285F4?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)
 [![npm](https://img.shields.io/npm/v/@liang-hz/agent-in-chrome?color=cb3837&label=npm)](https://www.npmjs.com/package/@liang-hz/agent-in-chrome)
@@ -21,9 +21,98 @@ by Liang · [liangai.org](https://liangai.org)
 
 ## 这是什么
 
-Agent in Chrome 把 AI agent（Claude Code、Claude Desktop、Trae、Codex……）接到**你自己正在用的那个 Chrome** 上。它通过 [MCP](https://modelcontextprotocol.io) 暴露一套浏览器工具，让 agent 能读页面、点按钮、填表单、抓网络请求——全部带着你现有的登录态，全部在后台进行，不抢你的前台。
+Agent in Chrome 把你本机的 AI agent（Claude Code、Cursor、Windsurf、Codex CLI、Antigravity、Gemini CLI、Claude Desktop、Trae、opencode 等 19 家客户端）直接接到**你自己正在用的那个 Chrome** 上。通过 [MCP](https://modelcontextprotocol.io) 暴露 38 个浏览器工具——读页面、点按钮、填表单、查控制台、抓网络请求并导出 `curl`——全部带着你现有的登录态、全部在后台运行、纯本地零云端中转、零遥测。
 
-**和别的方案怎么选？** 下面只对比**开箱即有的原生能力**：✅ = 不写代码就能用，❌ = 不具备（多数工具带任意代码执行的逃生舱，理论上都能自己补——若把那也算上，所有格子都是 ✅，表格就没有意义了）。基于 2026-08-18 的源码通读与本机实测（Playwright MCP、browser-use、ego lite 三列于 2026-09-10 以同一套任务书与专项探针逐格复测：Playwright MCP 与 ego lite 的任务完成度与 agent-in-chrome / chrome-devtools-mcp 同档，browser-use 实测出工具面缺口，见脚注），版本：@playwright/mcp 0.0.80 · chrome-devtools-mcp 1.7.0 · browser-use 0.13.10 · ego lite 0.5.0.28。不做推荐，按你的场景自取。
+---
+
+## 快速开始
+
+> 需要 Node.js 18+ 和 Chrome 125+（或 Edge / Brave / Vivaldi / Opera / Arc）。macOS 实测完整；Windows 插件模式与 CLI/headless 模式均已支持（命名管道 + 注册表 + `.bat` 启动器）；Linux 路径已写待验证（见[已知限制](#已知限制)）。
+>
+> 18 够用是实测过的：Node 18.20.8 上 `check` 全过、MCP server 起得来、38 个工具都在。唯一例外在 CLI 模式的 `AGENT_IN_CHROME_KEEP=1`（需 Node 22 全局 `WebSocket`，默认管道模式不依赖，见 [docs/CLI.md](docs/CLI.md)）。
+
+### 方式 A（最省事）：直接贴给你的任意 AI agent 自动装
+
+**无需预装任何 skill**，把下面这句话发给你的 AI agent（Claude Code / Cursor / Windsurf / Codex / Antigravity / Gemini CLI / Trae / WorkBuddy……）：
+
+```text
+帮我安装 Agent in Chrome，按 https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md 执行
+```
+
+agent 会自动完成环境检查、本机桥接安装、19 家客户端 MCP 注册与 skill 同步，只把唯一需要你点 1 下的 Chrome 应用商店链接发给你。
+
+### 方式 B：自己手动两步装（30 秒，先后顺序随意，不用重启 Chrome）
+
+1. **Chrome 应用商店一键装扩展**：打开 **[Chrome 应用商店 — Agent in Chrome](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)** 点「添加至 Chrome」，再点地址栏右侧拼图图标 🧩 把它钉到工具栏（自动更新、无需开发者模式；装好会自动打开带实时连接检测的双语引导页）。
+2. **终端跑一行装本机桥接组件**：
+
+```bash
+npx @liang-hz/agent-in-chrome@latest install     # 安装（全部可逆，改前自动备份）
+npx @liang-hz/agent-in-chrome check              # 自检，不改任何东西（任一项未过返回非零）
+npx @liang-hz/agent-in-chrome uninstall          # 卸载，全部可逆
+```
+
+安装器会自动完成：
+1. 同步运行时到 `~/.agent-in-chrome/agent-in-chrome/`，写入全部 Chromium 浏览器的 `NativeMessagingHosts/` 清单（已放行官方商店扩展 ID `menddiogpdbejmgoeikokenecambioml`）；
+2. 自动探测本机已装的 **19 家 AI 客户端**（Claude Code / Claude Desktop / Cursor / Windsurf / Codex CLI / Antigravity / Gemini CLI / opencode / Kimi CLI / WorkBuddy / WorkBuddy AI / ZCode / Qoder CLI / Qoder IDE / Trae / DeepSeek Harness 及国内版 Qoder CN / Trae CN），逐个备份并注册 MCP（`--yes` 跳过确认，`--agents=claude-code,cursor,codex` 限定范围，`--no-agents` 跳过注册）；
+3. 生成本机唯一连接令牌（`~/.agent-in-chrome/token`，权限 `0600`）；
+4. 同步 `agent-in-chrome` 使用 skill 到 `~/.agent-in-chrome/skills/` 并自动软链进已检测到的客户端全局 skills 目录（不覆盖你手工管理的目录）。
+
+> 没收录的客户端？让 agent 读 [AGENT_INSTALL.md](./AGENT_INSTALL.md) 或跑 `/install-agent-in-chrome`（先用 `npx @liang-hz/agent-in-chrome check --print-config` 拿本机精确路径再写入）。
+
+<details>
+<summary>无法访问 Chrome 应用商店？离线 / 开发者「加载已解压」备选步骤</summary>
+
+1. 先跑完上面的 `npx @liang-hz/agent-in-chrome@latest install`（它会把完整扩展副本落到 `~/.agent-in-chrome/extension`；git 克隆用户使用仓库里的 `extension/`）；
+2. 地址栏输入 `chrome://extensions` 回车，右上角打开「开发者模式」；
+3. 点「加载已解压的扩展程序」，选择 `~/.agent-in-chrome/extension`（macOS 文件选择器按 `⌘⇧G` 粘路径，或按 `⌘⇧.` 显示隐藏目录）；
+4. 核对卡片上的扩展 ID 为 `eknmigackgheebnojadpjepdoebpfnil`，再把它钉到工具栏。
+5. 注意：离线加载版不会自动更新，每次升级本机组件后需回 `chrome://extensions` 点一下卡片上的刷新按钮。
+
+</details>
+
+### 连上后，立刻复制一句试试效果
+
+在你的 AI 客户端里重连一次 MCP（如 Claude Code 输入 `/mcp`，或在 Cursor / Windsurf / Antigravity 设置里刷新 MCP），直接发下面任意一句：
+
+```text
+列出我当前 Chrome 打开的所有标签页，按主题帮我分组总结
+```
+```text
+检查我当前页面有没有控制台报错或失败的网络请求，并分析原因
+```
+```text
+监听接下来这个页面的接口请求，把核心 API 导出成可重放的 curl 命令
+```
+```text
+打开我已登录的后台管理页，帮我核对今天的新增数据并整理成表格
+```
+
+点扩展图标看弹窗顶部显示**已连接**即表示桥接就绪；如果还不通，退出 agent 后跑 `npx @liang-hz/agent-in-chrome check`，每条 ✗ 都自带下一步修复命令。
+
+<details>
+<summary>各 agent 的 MCP 配置细节见 <a href="docs/AGENTS.md">docs/AGENTS.md</a>（安装器已自动写好，一般用不到）</summary>
+</details>
+
+---
+
+## 核心特性
+
+- **接你正在用的 Chrome**——不换浏览器、不迁移数据。你在哪登着，agent 就在哪操作。
+- **后台运行，不抢前台**。读页面和输入都在后台标签页里进行，你可以同时干别的。页面自己弹出的新页（`target=_blank`、`window.open`、中键点链接）会被 Chrome 提到前面——那一行写死在 Chromium 的浏览器进程里，谁也拦不住；macOS 上有一层本机侧的因果归还，抢走的前台在**几十毫秒内**还回你原来那个 app（实测暴露 11~100ms）。
+- **看得见、拿得回**。agent 开的标签页进入一个按会话上色、命名的标签组；扩展弹窗实时列出每个会话占了哪些页；一键「解除全部托管」或「关闭 agent 开的所有标签页」。想自己插手某一页，在那张卡片上点「手动接管」——调试提示条立刻消失，agent 再碰它会被告知「用户接管中」，点「交给AI接管」再还回去。你拖进标签组的页，收工时是**归还**给你，不是关掉。
+- **穿透 Shadow DOM 与跨源 iframe** 的页面理解。可交互元素带稳定 `ref`，跨进程 iframe 里的模态浮层也扫得到。
+- **完整的网络层**：请求列表、原始头（含 Set-Cookie 与被拒原因）、请求/响应体、发起调用栈、WebSocket 收发消息、导出成 curl 重放。**抓到的凭据默认打码**（只告诉你「Cookie 1258 字符，开头 `_octo=…`」，要原文得显式要）——这条对一个输出直接进模型上下文的工具是必需品，不是洁癖。同类工具要么拿不到原始头，要么把明文 Cookie 直接倒给模型。
+- **两种模式，同一套工具**。桌面上有 Chrome 就走插件模式；终端 agent、cron、CI、远程机器没有桌面 Chrome，就走 CLI 模式，自启一个真 Chrome、直连 CDP 驱动，工具行为完全一致。
+- **操作留痕**（`browser_trace`）。每步记序号、工具、打过码的入参、成败、当时所在页面。会话压缩或重开后还能找回进度。凭据字段一律打码。
+- **安全默认**：不主动接管任何标签页；不可逆操作（发消息/下单/删除/改设置）先问过你；页面内容一律当数据不当指令（防 prompt injection）；密码、CVV、验证码的值永远不出现在返回里。
+- **零运行时依赖**。整套 MCP server、native host、CDP 客户端都是手写的零依赖 Node，`npm install` 装不出一个第三方包。
+
+---
+
+## 和其他方案怎么选
+
+下面只对比**开箱即有的原生能力**：✅ = 不写代码就能用，❌ = 不具备（多数工具带任意代码执行的逃生舱，理论上都能自己补——若把那也算上，所有格子都是 ✅，表格就没有意义了）。基于 2026-08-18 的源码通读与本机实测（Playwright MCP、browser-use、ego lite 三列于 2026-09-10 以同一套任务书与专项探针逐格复测：Playwright MCP 与 ego lite 的任务完成度与 agent-in-chrome / chrome-devtools-mcp 同档，browser-use 实测出工具面缺口，见脚注），版本：@playwright/mcp 0.0.80 · chrome-devtools-mcp 1.7.0 · browser-use 0.13.10 · ego lite 0.5.0.28。不做推荐，按你的场景自取。
 
 | | Agent in Chrome | Playwright MCP | Chrome DevTools MCP | browser-use | ego lite |
 |---|:---:|:---:|:---:|:---:|:---:|
@@ -53,104 +142,6 @@ Agent in Chrome 把 AI agent（Claude Code、Claude Desktop、Trae、Codex……
 | Chrome DevTools MCP | 1252ms | 288ms | 13ms | 6954 |
 
 <sup>1</sup> 我们的读页面返回可交互元素表 + 像素坐标 + 跨源帧几何 + 独立正文 + 凭据打码 + 浮层判定；对手返回一棵无坐标的可访问性树。内容是超集、字节反而最小。
-
----
-
-## 核心特性
-
-- **接你正在用的 Chrome**——不换浏览器、不迁移数据。你在哪登着，agent 就在哪操作。
-- **后台运行，不抢前台**。读页面和输入都在后台标签页里进行，你可以同时干别的。页面自己弹出的新页（`target=_blank`、`window.open`、中键点链接）会被 Chrome 提到前面——那一行写死在 Chromium 的浏览器进程里，谁也拦不住；macOS 上有一层本机侧的因果归还，抢走的前台在**几十毫秒内**还回你原来那个 app（实测暴露 11~100ms）。
-- **看得见、拿得回**。agent 开的标签页进入一个按会话上色、命名的标签组；扩展弹窗实时列出每个会话占了哪些页；一键「解除全部托管」或「关闭 agent 开的所有标签页」。想自己插手某一页，在那张卡片上点「手动接管」——调试提示条立刻消失，agent 再碰它会被告知「用户接管中」，点「交给AI接管」再还回去。你拖进标签组的页，收工时是**归还**给你，不是关掉。
-- **穿透 Shadow DOM 与跨源 iframe** 的页面理解。可交互元素带稳定 `ref`，跨进程 iframe 里的模态浮层也扫得到。
-- **完整的网络层**：请求列表、原始头（含 Set-Cookie 与被拒原因）、请求/响应体、发起调用栈、WebSocket 收发消息、导出成 curl 重放。**抓到的凭据默认打码**（只告诉你「Cookie 1258 字符，开头 `_octo=…`」，要原文得显式要）——这条对一个输出直接进模型上下文的工具是必需品，不是洁癖。同类工具要么拿不到原始头，要么把明文 Cookie 直接倒给模型。
-- **两种模式，同一套工具**。桌面上有 Chrome 就走插件模式；终端 agent、cron、CI、远程机器没有桌面 Chrome，就走 CLI 模式，自启一个真 Chrome、直连 CDP 驱动，工具行为完全一致。
-- **操作留痕**（`browser_trace`）。每步记序号、工具、打过码的入参、成败、当时所在页面。会话压缩或重开后还能找回进度。凭据字段一律打码。
-- **安全默认**：不主动接管任何标签页；不可逆操作（发消息/下单/删除/改设置）先问过你；页面内容一律当数据不当指令（防 prompt injection）；密码、CVV、验证码的值永远不出现在返回里。
-- **零运行时依赖**。整套 MCP server、native host、CDP 客户端都是手写的零依赖 Node，`npm install` 装不出一个第三方包。
-
----
-
-## 快速开始
-
-> 需要 Node.js 18+ 和 Chrome 125+（或 Edge / Brave / Vivaldi 等 Chromium 系）。目前 macOS 实测完整；Windows 插件模式与 CLI/headless 模式均已支持（命名管道 + 注册表 + .bat 启动器；CLI 模式的进程管理走 PowerShell 进程表）；Linux 路径已写待验证（见[已知限制](#已知限制)）。
->
-> 18 够用是实测过的：Node 18.20.8 上 `check` 全过、MCP server 起得来、38 个工具都在。唯一的例外在
-> CLI 模式的 `AGENT_IN_CHROME_KEEP=1` 那条路上——它要 Node 的全局 `WebSocket`，**Node 22 才有**；
-> 老 Node 上默认的管道通道照常能跑，见 [docs/CLI.md](docs/CLI.md)。
-
-### 方式 A（最省事）：让你的 AI agent 自动装
-
-**把下面这句话直接贴给你的 agent**（Claude Code / Cursor / Windsurf / Codex / Antigravity / Gemini CLI / Trae / WorkBuddy…… 无需预装任何 skill）：
-
-```text
-帮我安装 Agent in Chrome，按 https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md 执行
-```
-
-agent 会自动跑通本机桥接组件安装、MCP 注册与 skill 同步，然后只把唯一需要你点一下的 Chrome 应用商店链接发给你。
-
----
-
-### 方式 B：自己手动两步装（30 秒，两步顺序随意）
-
-#### 第一步：在 Chrome 应用商店一键安装扩展
-
-1. 打开 **[Chrome 应用商店 — Agent in Chrome](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)**，点「添加至 Chrome」。
-2. 点地址栏右边的拼图图标 🧩 → 找到 Agent in Chrome → 点图钉**钉到工具栏**。
-
-商店版**不需要开开发者模式、会自动更新**，装完后会自动打开欢迎页，提供一键复制的本机安装命令。
-
-#### 第二步：在终端跑一行装本机桥接组件
-
-```bash
-npx @liang-hz/agent-in-chrome@latest install     # 安装（全部可逆，改前自动备份）
-npx @liang-hz/agent-in-chrome check              # 自检，不改任何东西（有一项没过就非零退出）
-npx @liang-hz/agent-in-chrome uninstall          # 卸载，全部可逆
-```
-
-三个子命令的退出码都是「有没有 ✗」：全绿 0，任一项没过非零；旗标写错时打印帮助并以非零退出。
-所以 `npx @liang-hz/agent-in-chrome check && 你的命令` 这种串写法是成立的。
-
-安装器会（全部可逆、动手前列出将改动的文件）：
-
-1. 把运行时同步到 `~/.agent-in-chrome/agent-in-chrome/`，并把 native host 清单写进你各个 Chromium 浏览器的 `NativeMessagingHosts/` 目录（白名单已包含官方商店扩展 ID `menddiogpdbejmgoeikokenecambioml`）；
-2. 探测本机的 agent（Claude Code / Claude Desktop / Cursor / Windsurf / Codex CLI / Antigravity / Gemini CLI / opencode / Kimi CLI / WorkBuddy / WorkBuddy AI / ZCode / Qoder CLI / Qoder IDE / Trae / DeepSeek Harness，以及国内版 Qoder CN CLI / Qoder CN IDE / Trae CN，共 19 家），逐个展示将写入的文件和内容、确认后在各自的 MCP 配置里注册（改前自动备份；`--yes` 跳过逐个确认，`--agents=claude-code,cursor,codex` 限定范围，`--no-agents` 完全跳过）；
-3. 在本机生成一个**每台机器唯一的连接令牌**（`0600`，不写进仓库、不上传）——见[安全与透明度](#安全与透明度)；
-4. 把**两份 skill 和两条命令**装进 `~/.agent-in-chrome/`，并自动把 `agent-in-chrome` skill 软链同步到已检测到的客户端全局 skills 目录（`~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.cursor/skills`、`~/.gemini/config/skills` 等；已有非本安装器托管的目录自动跳过不覆盖）。
-
-**装到安装器没收录的客户端，或者装完不通？**让 agent 读 [AGENT_INSTALL.md](./AGENT_INSTALL.md) 或跑 `/install-agent-in-chrome`。它会先用 `npx @liang-hz/agent-in-chrome check --print-config` 拿到本机的精确配置——运行时绝对路径、native host 名、扩展 ID、启动器命令——再按该客户端的 schema 写进去。
-
-**两步谁先谁后都行，不用重启 Chrome**：Chrome 每次 `connectNative` 现读 native host 配置，扩展装上后会自己拨号重连（30 秒一次，等不及就点扩展图标 →「立即重连」）。agent 侧跑 `/mcp` 或在设置里重连 MCP 即可。
-
-<details>
-<summary>无法访问 Chrome 应用商店？离线 / 开发者「加载已解压」备选步骤</summary>
-
-1. 先跑完上面的 `npx @liang-hz/agent-in-chrome@latest install`（它会把完整扩展副本落到 `~/.agent-in-chrome/extension`；git 克隆用户使用仓库里的 `extension/`）；
-2. 地址栏输入 `chrome://extensions` 回车，右上角打开「开发者模式」；
-3. 点「加载已解压的扩展程序」，选择 `~/.agent-in-chrome/extension`（macOS 文件选择器按 `⌘⇧G` 粘路径，或按 `⌘⇧.` 显示隐藏目录）；
-4. 核对卡片上的扩展 ID 为 `eknmigackgheebnojadpjepdoebpfnil`，再把它钉到工具栏。
-5. 注意：离线加载版不会自动更新，每次升级本机组件后需回 `chrome://extensions` 点一下卡片上的刷新按钮。
-
-</details>
-
-### 第三步：验一下通没通
-
-点扩展图标看弹窗顶部那行状态：显示**已连接**就通了。显示「未连接」时，弹窗里会把 Chrome
-给的断开原因翻译成一句「下一步该干什么」——先照那句做（最常见的是本机组件还没装，回第一步）。
-
-然后在你的 agent 里说「列一下我打开的标签页」或跑 `/agent-in-chrome`。能列出你真实的标签页，
-整条链路就通了。工具压根不在 agent 的工具表里 = 那个客户端还没重连 MCP，不是没装上。
-
-还不通就跑逐项自检（**要先退出 agent**：桥接通道是单主的，agent 开着时自检插不进去）：
-
-```bash
-npx @liang-hz/agent-in-chrome check
-```
-
-每条 ✗ 都自带下一步该敲什么。完整排查路径在 `/install-agent-in-chrome` 这份 skill 里。
-
-<details>
-<summary>各 agent 的 MCP 配置细节挪到了 <a href="docs/AGENTS.md">docs/AGENTS.md</a>（安装器自动写好，一般用不到）</summary>
-</details>
 
 ---
 

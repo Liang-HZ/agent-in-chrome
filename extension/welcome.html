@@ -1,199 +1,668 @@
 <!doctype html>
 <meta charset="utf-8" />
-<title>Agent in Chrome — Setup</title>
-<!-- 扩展首次安装打开的双语引导页：实时检测本机组件连接状态，并提供「交给 AI Agent 自动安装」
-     与「终端一行手动安装」两段一键复制入口。脚本分离在 welcome.js（MV3 禁内联脚本）。 -->
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agent in Chrome</title>
+<!-- 首次安装自动弹出的极简 3 步交互向导：
+     Step 1 实时感应 chrome.action.getUserSettings().isOnToolbar，钉上工具栏自动推进；
+     Step 2 实时感应 nativeInstalled / connected，装完连上自动推进；
+     Step 3 给出 3 条一键试玩指令并感应首次工具调用自动点亮完成态。
+     MV3 严格合规：无内联脚本、无外链请求、全文只用 textContent。 -->
 <style>
   :root {
     color-scheme: light dark;
-    --bg: #f6f7f9;
-    --panel: #ffffff;
-    --fg: #1b1e23;
-    --muted: #6b7280;
-    --border: rgba(0, 0, 0, 0.09);
-    --code-bg: rgba(0, 0, 0, 0.055);
-    --accent: #2563eb;
-    --ok: #16a34a;
-    --ok-bg: rgba(22, 163, 74, 0.1);
+    --bg: #f8f9fc;
+    --bg-glow: rgba(37, 99, 235, 0.06);
+    --surface: #ffffff;
+    --subtle: #f2f4f8;
+    --fg: #0f172a;
+    --muted: #64748b;
+    --line: rgba(15, 23, 42, 0.08);
+    --line-strong: rgba(15, 23, 42, 0.14);
+    --brand: #2563eb;
+    --brand-hover: #1d4ed8;
+    --brand-soft: rgba(37, 99, 235, 0.09);
+    --ok: #15803d;
+    --ok-soft: rgba(22, 163, 74, 0.10);
     --warn: #b45309;
-    --warn-bg: rgba(217, 119, 6, 0.12);
-    --shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+    --warn-soft: rgba(217, 119, 6, 0.10);
+    --shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 18px 48px rgba(15, 23, 42, 0.06);
+    --radius: 20px;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #17181c;
-      --panel: #1f2126;
-      --fg: #e6e8eb;
-      --muted: #9aa0a8;
-      --border: rgba(255, 255, 255, 0.09);
-      --code-bg: rgba(255, 255, 255, 0.09);
-      --accent: #8ab4f8;
+      --bg: #0c0e13;
+      --bg-glow: rgba(96, 165, 250, 0.09);
+      --surface: #141821;
+      --subtle: #1c2230;
+      --fg: #f1f5f9;
+      --muted: #94a3b8;
+      --line: rgba(241, 245, 249, 0.09);
+      --line-strong: rgba(241, 245, 249, 0.16);
+      --brand: #5b9bff;
+      --brand-hover: #80b3ff;
+      --brand-soft: rgba(91, 155, 255, 0.14);
       --ok: #4ade80;
-      --ok-bg: rgba(74, 222, 128, 0.12);
+      --ok-soft: rgba(74, 222, 128, 0.13);
       --warn: #fbbf24;
-      --warn-bg: rgba(251, 191, 36, 0.12);
-      --shadow: none;
+      --warn-soft: rgba(251, 191, 36, 0.13);
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 24px 56px rgba(0, 0, 0, 0.42);
     }
   }
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
   [hidden] { display: none !important; }
+  html, body { height: 100%; }
   body {
-    margin: 0;
-    padding: 40px 24px 72px;
-    background: var(--bg);
+    background:
+      radial-gradient(900px 420px at 50% -80px, var(--bg-glow), transparent 70%),
+      var(--bg);
     color: var(--fg);
-    font: 15px/1.7 -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    font: 15px/1.65 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
   }
-  main { max-width: 680px; margin: 0 auto; }
-  .topbar {
+
+  .pin-beacon {
+    position: fixed;
+    top: 14px;
+    right: 22px;
+    z-index: 30;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-radius: 999px;
+    background: var(--fg);
+    color: var(--bg);
+    font-size: 13px;
+    font-weight: 550;
+    box-shadow: 0 10px 30px rgba(15, 23, 42, 0.22);
+    animation: beaconFloat 2s ease-in-out infinite;
+    pointer-events: none;
+  }
+  .pin-beacon svg { width: 15px; height: 15px; flex: none; }
+  @keyframes beaconFloat {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-4px); }
+  }
+
+  header {
+    width: 100%;
+    max-width: 660px;
+    margin: 0 auto;
+    padding: 22px 24px 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 18px;
+    gap: 16px;
   }
   .brand {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 10px;
-    font-weight: 650;
     font-size: 15px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+    color: var(--fg);
   }
-  .brand img { width: 24px; height: 24px; }
+  .brand img { width: 26px; height: 26px; border-radius: 7px; }
   .lang-btn {
-    border: 1px solid var(--border);
-    background: var(--panel);
+    border: 1px solid var(--line);
+    background: var(--surface);
     color: var(--muted);
     border-radius: 999px;
-    padding: 4px 12px;
+    padding: 6px 14px;
     font: inherit;
     font-size: 12.5px;
+    font-weight: 500;
     cursor: pointer;
+    transition: border-color .15s, color .15s;
   }
-  .lang-btn:hover { border-color: var(--accent); color: var(--accent); }
-  h1 { font-size: 24px; margin: 0 0 8px; line-height: 1.3; }
-  p.lead { color: var(--muted); margin: 0 0 20px; }
-  .banner {
+  .lang-btn:hover { border-color: var(--brand); color: var(--brand); }
+
+  main {
+    flex: 1;
+    width: 100%;
+    max-width: 660px;
+    margin: 0 auto;
+    padding: 20px 24px 32px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .stepper {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin-bottom: 20px;
+  }
+  .step-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    border-radius: 999px;
+    padding: 6px 12px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background .2s, color .2s, border-color .2s;
+  }
+  .step-pill:hover { background: var(--subtle); color: var(--fg); }
+  .step-pill.active {
+    background: var(--surface);
+    border-color: var(--line-strong);
+    color: var(--fg);
+    font-weight: 600;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+  }
+  .step-pill.done { color: var(--ok); }
+  .step-dot {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--subtle);
+    color: var(--muted);
+    transition: background .2s, color .2s;
+  }
+  .step-pill.active .step-dot { background: var(--brand); color: #fff; }
+  .step-pill.done .step-dot { background: var(--ok); color: #fff; }
+  .step-line { width: 22px; height: 1px; background: var(--line-strong); }
+  @media (max-width: 540px) { .step-line { width: 10px; } .step-pill { padding: 5px 8px; font-size: 12px; } }
+
+  .stage {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 30px 32px 24px;
+    box-shadow: var(--shadow);
+    animation: stageIn .26s cubic-bezier(.2, .8, .2, 1) both;
+  }
+  @media (max-width: 540px) { .stage { padding: 24px 18px 20px; } }
+  @keyframes stageIn {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .stage, .pin-beacon, .pulse { animation: none !important; }
+  }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--brand);
+    margin-bottom: 10px;
+  }
+  h1 {
+    font-size: 25px;
+    font-weight: 650;
+    line-height: 1.26;
+    letter-spacing: -0.025em;
+    margin-bottom: 8px;
+  }
+  .desc {
+    color: var(--muted);
+    font-size: 14.5px;
+    line-height: 1.66;
+    margin-bottom: 20px;
+  }
+
+  .chrome-demo {
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--subtle);
+    padding: 18px 20px 20px;
+    margin-bottom: 24px;
+  }
+  .chrome-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    border-radius: 10px;
-    padding: 12px 16px;
-    margin-bottom: 20px;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    font-size: 13.5px;
-  }
-  .banner.ok { background: var(--ok-bg); border-color: transparent; color: var(--ok); font-weight: 550; }
-  .banner.wait { background: var(--warn-bg); border-color: transparent; color: var(--warn); }
-  .banner-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: currentColor; }
-  .card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 20px 22px;
-    margin-bottom: 16px;
-    box-shadow: var(--shadow);
-  }
-  .card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
-  .card h2 { font-size: 15.5px; margin: 0; }
-  .tag {
-    font-size: 11px;
-    font-weight: 600;
-    padding: 1px 8px;
+    background: var(--surface);
+    border: 1px solid var(--line);
     border-radius: 999px;
-    background: var(--ok-bg);
-    color: var(--ok);
+    padding: 8px 14px;
+    margin-bottom: 14px;
   }
-  .cmdrow { display: flex; gap: 8px; align-items: stretch; }
-  code.cmd {
-    flex: 1;
-    display: block;
-    background: var(--code-bg);
+  .chrome-url {
+    font: 12.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--muted);
+    opacity: 0.85;
+  }
+  .chrome-icons { display: flex; align-items: center; gap: 8px; }
+  .icon-chip {
+    width: 28px;
+    height: 28px;
     border-radius: 8px;
-    padding: 10px 14px;
-    font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+    display: grid;
+    place-items: center;
+    background: var(--subtle);
+    color: var(--muted);
+  }
+  .icon-chip.active {
+    background: var(--brand-soft);
+    color: var(--brand);
+    box-shadow: 0 0 0 2px var(--brand);
+  }
+  .icon-chip img { width: 18px; height: 18px; }
+  .menu-card {
+    margin-left: auto;
+    max-width: 290px;
+    background: var(--surface);
+    border: 1px solid var(--line-strong);
+    border-radius: 12px;
+    padding: 10px 12px;
+    box-shadow: 0 10px 26px rgba(15, 23, 42, 0.08);
+  }
+  .menu-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 8px;
+    border-radius: 8px;
+    background: var(--brand-soft);
+  }
+  .menu-left { display: flex; align-items: center; gap: 9px; font-size: 13.5px; font-weight: 600; }
+  .menu-left img { width: 20px; height: 20px; border-radius: 5px; }
+  .pin-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--brand);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .pin-chip svg { width: 13px; height: 13px; }
+
+  .seg {
+    display: inline-flex;
+    padding: 4px;
+    border-radius: 12px;
+    background: var(--subtle);
+    border: 1px solid var(--line);
+    margin-bottom: 18px;
+    gap: 4px;
+  }
+  .seg-btn {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    border-radius: 9px;
+    padding: 7px 14px;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 550;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background .15s, color .15s, box-shadow .15s;
+  }
+  .seg-btn.active {
+    background: var(--surface);
+    color: var(--fg);
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+  }
+  .rec-pill {
+    font-size: 10.5px;
+    font-weight: 650;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--brand-soft);
+    color: var(--brand);
+  }
+
+  .cmd-card {
+    border: 1px solid var(--line-strong);
+    border-radius: 14px;
+    background: var(--subtle);
+    padding: 14px 14px 14px 16px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .cmd-code {
+    flex: 1;
+    font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--fg);
     word-break: break-all;
     user-select: all;
   }
-  button.act {
+  .btn-primary {
     flex: none;
-    border: 1px solid var(--border);
-    background: var(--panel);
+    border: 0;
+    background: var(--brand);
+    color: #fff;
+    border-radius: 10px;
+    padding: 9px 18px;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background .15s, transform .1s;
+  }
+  .btn-primary:hover { background: var(--brand-hover); }
+  .btn-primary.copied { background: var(--ok); }
+
+  .btn-ghost {
+    flex: none;
+    white-space: nowrap;
+    border: 1px solid var(--line-strong);
+    background: transparent;
     color: var(--fg);
-    border-radius: 8px;
-    padding: 8px 14px;
+    border-radius: 10px;
+    padding: 7px 14px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color .15s, color .15s;
+  }
+  .btn-ghost:hover { border-color: var(--brand); color: var(--brand); }
+
+  .btn-link {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
     font: inherit;
     font-size: 13px;
     cursor: pointer;
-    white-space: nowrap;
+    padding: 4px 2px;
+    transition: color .15s;
   }
-  button.act:hover { border-color: var(--accent); color: var(--accent); }
-  .muted { color: var(--muted); font-size: 13px; margin: 10px 0 0; }
-  .foot { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--muted); }
-  a { color: var(--accent); text-decoration: none; }
-  a:hover { text-decoration: underline; }
+  .btn-link:hover { color: var(--fg); }
+
+  .hint {
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.65;
+    margin-bottom: 22px;
+  }
+
+  .live-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    border-radius: 12px;
+    font-size: 13.5px;
+    font-weight: 500;
+    background: var(--subtle);
+    color: var(--muted);
+  }
+  .live-bar.wait { background: var(--warn-soft); color: var(--warn); }
+  .live-bar.info { background: var(--brand-soft); color: var(--brand); }
+  .live-bar.ok { background: var(--ok-soft); color: var(--ok); }
+  .live-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex: none;
+    background: currentColor;
+  }
+  .pulse { animation: dotPulse 1.6s ease-in-out infinite; }
+  @keyframes dotPulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.82); }
+  }
+
+  .prompts { display: flex; flex-direction: column; gap: 9px; margin: 16px 0 14px; }
+  .prompt-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 14px 11px 15px;
+    border-radius: 13px;
+    border: 1px solid var(--line);
+    background: var(--subtle);
+    transition: border-color .15s, background .15s;
+  }
+  .prompt-row:hover { border-color: var(--line-strong); background: var(--surface); }
+  .prompt-body { min-width: 0; }
+  .prompt-k {
+    display: block;
+    font-size: 11px;
+    font-weight: 650;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--brand);
+    margin-bottom: 3px;
+  }
+  .prompt-text {
+    display: block;
+    font-size: 14px;
+    color: var(--fg);
+    line-height: 1.5;
+    user-select: all;
+  }
+
+  .stage-foot {
+    margin-top: 22px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  footer {
+    width: 100%;
+    max-width: 660px;
+    margin: 0 auto;
+    padding: 0 24px 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  footer a { color: var(--muted); text-decoration: none; transition: color .15s; }
+  footer a:hover { color: var(--brand); }
 </style>
+
+<div class="pin-beacon" id="pinBeacon" hidden>
+  <span id="beaconText">点这里固定到工具栏</span>
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M4 12L12 4M6 4h6v6" />
+  </svg>
+</div>
+
+<header>
+  <div class="brand">
+    <img src="icons/icon-48.png" alt="" />
+    <span>Agent in Chrome</span>
+  </div>
+  <button class="lang-btn" id="langToggle" type="button">English</button>
+</header>
+
 <main>
-  <div class="topbar">
-    <div class="brand">
-      <img src="icons/icon-32.png" alt="" />
-      <span>Agent in Chrome</span>
-    </div>
-    <button class="lang-btn" id="langToggle" type="button">English</button>
-  </div>
+  <nav class="stepper" aria-label="Onboarding progress">
+    <button class="step-pill active" id="nav1" type="button">
+      <span class="step-dot" id="dot1">1</span>
+      <span id="nav1Label">固定图标</span>
+    </button>
+    <span class="step-line" aria-hidden="true"></span>
+    <button class="step-pill" id="nav2" type="button">
+      <span class="step-dot" id="dot2">2</span>
+      <span id="nav2Label">连接本机</span>
+    </button>
+    <span class="step-line" aria-hidden="true"></span>
+    <button class="step-pill" id="nav3" type="button">
+      <span class="step-dot" id="dot3">3</span>
+      <span id="nav3Label">开始使用</span>
+    </button>
+  </nav>
 
-  <h1 id="title">扩展装好了，还差本机那一半</h1>
-  <p class="lead" id="lead">
-    Agent in Chrome 分两半：你刚装好的 Chrome 扩展 + 本机桥接组件（把 AI Agent 和当前 Chrome 直接连通，数据全程不出本机）。选下面任意一种方式，30 秒内即可连上，不用重启 Chrome。
-  </p>
+  <section class="stage" id="step1">
+    <div class="eyebrow" id="s1Eyebrow">STEP 1 OF 3 · 10 秒完成</div>
+    <h1 id="s1Title">把 Agent in Chrome 固定到工具栏</h1>
+    <p class="desc" id="s1Desc">固定后随时可以查看哪个 AI 正在接管页面，或一键收回控制权。点击 Chrome 右上角的拼图图标，再点图钉即可自动进入下一步。</p>
 
-  <div class="banner wait" id="banner">
-    <div class="banner-left">
-      <span class="dot"></span>
-      <span id="statusText">等待本机组件连接… 装完后 30 秒内自动连上</span>
+    <div class="chrome-demo" aria-hidden="true">
+      <div class="chrome-bar">
+        <span class="chrome-url">chrome://extensions</span>
+        <div class="chrome-icons">
+          <span class="icon-chip active" title="Extensions">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M20.5 11H19V7a2 2 0 0 0-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4a2 2 0 0 0-2 2v3.8h1.5a2.7 2.7 0 0 1 0 5.4H2V20a2 2 0 0 0 2 2h3.8v-1.5a2.7 2.7 0 0 1 5.4 0V22H17a2 2 0 0 0 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/>
+            </svg>
+          </span>
+        </div>
+      </div>
+      <div class="menu-card">
+        <div class="menu-row">
+          <div class="menu-left">
+            <img src="icons/icon-48.png" alt="" />
+            <span>Agent in Chrome</span>
+          </div>
+          <span class="pin-chip">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>
+            <span id="pinLabel">固定</span>
+          </span>
+        </div>
+      </div>
     </div>
-    <button class="act" id="reconnectBtn" type="button">立即重连</button>
-  </div>
 
-  <div class="card">
-    <div class="card-head">
-      <h2 id="agentTitle">方式一：交给你的 AI Agent 自动完成</h2>
-      <span class="tag" id="agentTag">推荐</span>
+    <div class="live-bar info" id="pinStatus">
+      <div class="live-left">
+        <span class="dot pulse" id="pinDot"></span>
+        <span id="pinStatusText">等待你点击右上角拼图图标并固定… 固定后自动进入下一步</span>
+      </div>
     </div>
-    <div class="cmdrow">
-      <code class="cmd" id="agentline">帮我安装 Agent in Chrome，按 https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md 执行</code>
-      <button class="act" id="copy2" type="button">复制</button>
-    </div>
-    <p class="muted" id="agentHint">
-      直接粘贴给 Claude Code、Cursor、Windsurf、Codex、Antigravity、Gemini CLI、Trae、WorkBuddy 等任意客户端，它会替你跑完安装并自动配置 MCP 与 Skill。
-    </p>
-  </div>
 
-  <div class="card">
-    <div class="card-head">
-      <h2 id="cliTitle">方式二：自己在终端跑一行（需要 Node.js 18+）</h2>
+    <div class="stage-foot">
+      <span class="btn-link" style="cursor:default" id="s1FootNote">纯本地开源 · 零云端中转</span>
+      <button class="btn-link" id="skipPin" type="button">先跳过，去下一步 →</button>
     </div>
-    <div class="cmdrow">
-      <code class="cmd" id="cmd">npx @liang-hz/agent-in-chrome@latest install</code>
-      <button class="act" id="copy" type="button">复制</button>
+  </section>
+
+  <section class="stage" id="step2" hidden>
+    <div class="eyebrow" id="s2Eyebrow">STEP 2 OF 3 · 30 秒完成</div>
+    <h1 id="s2Title">连通你本机的 AI 客户端</h1>
+    <p class="desc" id="s2Desc">浏览器扩展无法直接读写本机文件系统，需要安装极轻量的本机桥接组件（全程不出本机，不用重启 Chrome）。装好后本页将自动跳到最后一步。</p>
+
+    <div class="seg" role="tablist">
+      <button class="seg-btn active" id="tabAgent" type="button" role="tab" aria-selected="true">
+        <span id="tabAgentLabel">交给 AI Agent 自动装</span>
+        <span class="rec-pill" id="tabAgentRec">推荐</span>
+      </button>
+      <button class="seg-btn" id="tabCli" type="button" role="tab" aria-selected="false">
+        <span id="tabCliLabel">终端一行命令</span>
+      </button>
     </div>
-    <p class="muted" id="cliHint">
-      写入本机 native host 清单并自动注册本机已安装的 AI 客户端（改前自动备份、全部可逆）。装完顺手点地址栏右侧拼图图标 🧩 把 Agent in Chrome 钉到工具栏。
-    </p>
-  </div>
 
-  <p class="muted" id="verifyHint">
-    验证：在你的 Agent 里重连 MCP（如 /mcp），说「列一下我打开的标签页」，能列出真实标签页就说明整条链路通了。
-  </p>
+    <div id="paneAgent">
+      <div class="cmd-card">
+        <code class="cmd-code" id="agentCmd">帮我安装 Agent in Chrome，按 https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md 执行</code>
+        <button class="btn-primary" id="copyAgent" type="button">复制</button>
+      </div>
+      <p class="hint" id="agentHint">直接发给 Claude Code、Cursor、Windsurf、Codex、Antigravity、Gemini CLI 等任意 AI 客户端，它会替你完成安装、注册 MCP 并配置 Skill。</p>
+    </div>
 
-  <div class="foot">
-    <a href="https://agent-in-chrome.liangai.org" target="_blank" id="linkHome">官网文档</a>
-    <a href="https://github.com/Liang-HZ/agent-in-chrome" target="_blank" id="linkGitHub">GitHub</a>
-    <a href="about.html" target="_blank" id="linkAbout">属性与本机位置</a>
-    <span>by Liang · <a href="https://liangai.org" target="_blank">liangai.org</a></span>
-  </div>
+    <div id="paneCli" hidden>
+      <div class="cmd-card">
+        <code class="cmd-code" id="cliCmd">npx @liang-hz/agent-in-chrome@latest install</code>
+        <button class="btn-primary" id="copyCli" type="button">复制</button>
+      </div>
+      <p class="hint" id="cliHint">需要 Node.js 18+。自动写入 native host、注册本机已装的 19 家客户端并同步 Skill（改前自动备份、全部可逆）。</p>
+    </div>
+
+    <div class="live-bar wait" id="bridgeStatus">
+      <div class="live-left">
+        <span class="dot pulse" id="bridgeDot"></span>
+        <span id="bridgeStatusText">正在监听本机桥接… 安装完成并重连 MCP 后自动进入下一步</span>
+      </div>
+      <button class="btn-ghost" id="reconnectBtn" type="button">立即重连</button>
+    </div>
+
+    <div class="stage-foot">
+      <button class="btn-link" id="backTo1" type="button">← 上一步</button>
+      <button class="btn-link" id="skipConnect" type="button">先看使用示例 →</button>
+    </div>
+  </section>
+
+  <section class="stage" id="step3" hidden>
+    <div class="eyebrow" id="s3Eyebrow">STEP 3 OF 3 · 开箱即用</div>
+    <h1 id="s3Title">已就绪，试试发出第一条指令</h1>
+    <p class="desc" id="s3Desc">你的 Chrome 已和本机 AI 客户端双向打通。复制下面任意一句发给你的 AI Agent，体验直接操作已登录浏览器的威力。</p>
+
+    <div class="live-bar ok" id="readyStatus">
+      <div class="live-left">
+        <span class="dot" id="readyDot"></span>
+        <span id="readyStatusText">已连上本机桥接 · 等待你的第一条指令</span>
+      </div>
+    </div>
+
+    <div class="prompts">
+      <div class="prompt-row">
+        <div class="prompt-body">
+          <span class="prompt-k" id="p1k">标签页整理</span>
+          <span class="prompt-text" id="p1">列出我当前 Chrome 打开的所有标签页，按主题帮我分组总结</span>
+        </div>
+        <button class="btn-ghost" id="copyP1" type="button">复制</button>
+      </div>
+      <div class="prompt-row">
+        <div class="prompt-body">
+          <span class="prompt-k" id="p2k">报错与请求排查</span>
+          <span class="prompt-text" id="p2">检查我当前页面有没有控制台报错或失败的网络请求，并分析原因</span>
+        </div>
+        <button class="btn-ghost" id="copyP2" type="button">复制</button>
+      </div>
+      <div class="prompt-row">
+        <div class="prompt-body">
+          <span class="prompt-k" id="p3k">抓包导出 cURL</span>
+          <span class="prompt-text" id="p3">监听接下来这个页面的接口请求，把核心 API 导出成可重放的 curl 命令</span>
+        </div>
+        <button class="btn-ghost" id="copyP3" type="button">复制</button>
+      </div>
+    </div>
+
+    <p class="hint" id="s3Hint" style="margin-bottom:0">若客户端里还没出现 browser_* 工具，在客户端里重连一次 MCP（如 Claude Code 输入 /mcp）即可，无需重启 Chrome。</p>
+
+    <div class="stage-foot">
+      <button class="btn-link" id="backTo2" type="button">← 查看安装命令</button>
+      <a class="btn-link" id="openAbout" href="about.html" target="_blank">查看本机位置与隐私透明页 ↗</a>
+    </div>
+  </section>
 </main>
+
+<footer>
+  <a href="https://agent-in-chrome.liangai.org" target="_blank" id="linkHome">官网文档</a>
+  <span>·</span>
+  <a href="https://github.com/Liang-HZ/agent-in-chrome" target="_blank">GitHub</a>
+  <span>·</span>
+  <a href="about.html" target="_blank" id="linkAbout">隐私与本机位置</a>
+  <span>·</span>
+  <span>by Liang · <a href="https://liangai.org" target="_blank">liangai.org</a></span>
+</footer>
+
 <script src="welcome.js"></script>
