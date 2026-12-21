@@ -1,19 +1,19 @@
 <div align="center">
 
-# Agent in Chrome
+# Stagefinch
 
 **让 AI agent 操作你已经登录的那个 Chrome，而不是另起一个空白浏览器。**
 
-by Liang · [liangai.org](https://liangai.org)
+by Liang · [liangai.org](https://liangai.org) · *(formerly Agent in Chrome)*
 
 直接继承你现有的登录态——内网系统、OA、Gmail、后台管理页，不用再解决一遍身份问题。
 
-[English](./README.en.md) · [官网](https://agent-in-chrome.liangai.org) · [Chrome 应用商店](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml) · [让 Agent 替你装](./AGENT_INSTALL.md) · [快速开始](#快速开始) · [对比其他方案](#和其他方案怎么选) · [两种模式](#两种模式) · [工具清单](#工具清单) · [安全与透明度](#安全与透明度)
+[English](./README.en.md) · [官网](https://stagefinch.dev) · [Chrome 应用商店](https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml) · [让 Agent 替你装](./AGENT_INSTALL.md) · [快速开始](#快速开始) · [对比其他方案](#和其他方案怎么选) · [深度架构对比](./docs/COMPARISON.md) · [两种模式](#两种模式) · [工具清单](#工具清单) · [安全与透明度](#安全与透明度)
 
-[![Chrome Web Store](https://img.shields.io/badge/Chrome%20Web%20Store-安装扩展-4285F4?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)
-[![npm](https://img.shields.io/npm/v/@liang-hz/agent-in-chrome?color=cb3837&label=npm)](https://www.npmjs.com/package/@liang-hz/agent-in-chrome)
+[![Chrome Web Store](https://img.shields.io/badge/Chrome%20Web%20Store-安装扩展-4285F4?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml)
+[![npm](https://img.shields.io/npm/v/stagefinch?color=cb3837&label=npm)](https://www.npmjs.com/package/stagefinch)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
-[![测试](https://img.shields.io/github/actions/workflow/status/Liang-HZ/agent-in-chrome/test.yml?branch=main&label=%E6%B5%8B%E8%AF%95)](https://github.com/Liang-HZ/agent-in-chrome/actions/workflows/test.yml)
+[![测试](https://img.shields.io/github/actions/workflow/status/Liang-HZ/stagefinch/test.yml?branch=main&label=%E6%B5%8B%E8%AF%95)](https://github.com/Liang-HZ/stagefinch/actions/workflows/test.yml)
 
 </div>
 
@@ -21,7 +21,7 @@ by Liang · [liangai.org](https://liangai.org)
 
 ## 这是什么
 
-Agent in Chrome 把你本机的 AI agent（Claude Code、Cursor、Windsurf、Codex CLI、Antigravity、Gemini CLI、Claude Desktop、Trae、opencode 等 19 家客户端）直接接到**你自己正在用的那个 Chrome** 上。通过 [MCP](https://modelcontextprotocol.io) 暴露 38 个浏览器工具——读页面、点按钮、填表单、查控制台、抓网络请求并导出 `curl`——全部带着你现有的登录态、全部在后台运行、纯本地零云端中转、零遥测。
+Stagefinch（原名 Agent in Chrome）把你本机的 AI agent（Claude Code、Cursor、Windsurf、Codex CLI、Antigravity、Gemini CLI、Claude Desktop、Trae、opencode 等 19 家客户端）直接接到**你自己正在用的那个 Chrome** 上。通过 [MCP](https://modelcontextprotocol.io) 暴露 38 个浏览器工具——读页面、点按钮、填表单、查控制台、抓网络请求并导出 `curl`——全部带着你现有的登录态、全部在后台运行、纯本地零云端中转、零遥测。
 
 ---
 
@@ -36,20 +36,20 @@ Agent in Chrome 把你本机的 AI agent（Claude Code、Cursor、Windsurf、Cod
 **无需预装任何 skill**，把下面这句话发给你的 AI agent（Claude Code / Cursor / Windsurf / Codex / Antigravity / Gemini CLI / Trae / WorkBuddy……）：
 
 ```text
-帮我安装 Agent in Chrome，按 https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md 执行
+帮我安装 Stagefinch，按 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md 执行
 ```
 
 agent 会自动完成环境检查、本机桥接安装、19 家客户端 MCP 注册与 skill 同步，只把唯一需要你点 1 下的 Chrome 应用商店链接发给你。
 
 ### 方式 B：自己手动两步装（30 秒，先后顺序随意，不用重启 Chrome）
 
-1. **Chrome 应用商店一键装扩展**：打开 **[Chrome 应用商店 — Agent in Chrome](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)** 点「添加至 Chrome」，再点地址栏右侧拼图图标 🧩 把它钉到工具栏（自动更新、无需开发者模式；装好会自动打开带实时连接检测的双语引导页）。
+1. **Chrome 应用商店一键装扩展**：打开 **[Chrome 应用商店 — Stagefinch](https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml)** 点「添加至 Chrome」，再点地址栏右侧拼图图标 🧩 把它钉到工具栏（自动更新、无需开发者模式；装好会自动打开带实时连接检测的双语引导页）。
 2. **终端跑一行装本机桥接组件**：
 
 ```bash
-npx @liang-hz/agent-in-chrome@latest install     # 安装（全部可逆，改前自动备份）
-npx @liang-hz/agent-in-chrome check              # 自检，不改任何东西（任一项未过返回非零）
-npx @liang-hz/agent-in-chrome uninstall          # 卸载，全部可逆
+npx stagefinch@latest install     # 安装（全部可逆，改前自动备份）
+npx stagefinch check              # 自检，不改任何东西（任一项未过返回非零）
+npx stagefinch uninstall          # 卸载，全部可逆
 ```
 
 安装器会自动完成：
@@ -58,12 +58,12 @@ npx @liang-hz/agent-in-chrome uninstall          # 卸载，全部可逆
 3. 生成本机唯一连接令牌（`~/.agent-in-chrome/token`，权限 `0600`）；
 4. 同步 `agent-in-chrome` 使用 skill 到 `~/.agent-in-chrome/skills/` 并自动软链进已检测到的客户端全局 skills 目录（不覆盖你手工管理的目录）。
 
-> 没收录的客户端？让 agent 读 [AGENT_INSTALL.md](./AGENT_INSTALL.md) 或跑 `/install-agent-in-chrome`（先用 `npx @liang-hz/agent-in-chrome check --print-config` 拿本机精确路径再写入）。
+> 没收录的客户端？让 agent 读 [AGENT_INSTALL.md](./AGENT_INSTALL.md) 或跑 `/install-agent-in-chrome`（先用 `npx stagefinch check --print-config` 拿本机精确路径再写入）。
 
 <details>
 <summary>无法访问 Chrome 应用商店？离线 / 开发者「加载已解压」备选步骤</summary>
 
-1. 先跑完上面的 `npx @liang-hz/agent-in-chrome@latest install`（它会把完整扩展副本落到 `~/.agent-in-chrome/extension`；git 克隆用户使用仓库里的 `extension/`）；
+1. 先跑完上面的 `npx stagefinch@latest install`（它会把完整扩展副本落到 `~/.agent-in-chrome/extension`；git 克隆用户使用仓库里的 `extension/`）；
 2. 地址栏输入 `chrome://extensions` 回车，右上角打开「开发者模式」；
 3. 点「加载已解压的扩展程序」，选择 `~/.agent-in-chrome/extension`（macOS 文件选择器按 `⌘⇧G` 粘路径，或按 `⌘⇧.` 显示隐藏目录）；
 4. 核对卡片上的扩展 ID 为 `eknmigackgheebnojadpjepdoebpfnil`，再把它钉到工具栏。
@@ -88,7 +88,7 @@ npx @liang-hz/agent-in-chrome uninstall          # 卸载，全部可逆
 打开我已登录的后台管理页，帮我核对今天的新增数据并整理成表格
 ```
 
-点扩展图标看弹窗顶部显示**已连接**即表示桥接就绪；如果还不通，退出 agent 后跑 `npx @liang-hz/agent-in-chrome check`，每条 ✗ 都自带下一步修复命令。
+点扩展图标看弹窗顶部显示**已连接**即表示桥接就绪；如果还不通，退出 agent 后跑 `npx stagefinch check`，每条 ✗ 都自带下一步修复命令。
 
 <details>
 <summary>各 agent 的 MCP 配置细节见 <a href="docs/AGENTS.md">docs/AGENTS.md</a>（安装器已自动写好，一般用不到）</summary>
@@ -114,7 +114,7 @@ npx @liang-hz/agent-in-chrome uninstall          # 卸载，全部可逆
 
 下面只对比**开箱即有的原生能力**：✅ = 不写代码就能用，❌ = 不具备（多数工具带任意代码执行的逃生舱，理论上都能自己补——若把那也算上，所有格子都是 ✅，表格就没有意义了）。基于 2026-08-18 的源码通读与本机实测（Playwright MCP、browser-use、ego lite 三列于 2026-09-10 以同一套任务书与专项探针逐格复测：Playwright MCP 与 ego lite 的任务完成度与 agent-in-chrome / chrome-devtools-mcp 同档，browser-use 实测出工具面缺口，见脚注），版本：@playwright/mcp 0.0.80 · chrome-devtools-mcp 1.7.0 · browser-use 0.13.10 · ego lite 0.5.0.28。不做推荐，按你的场景自取。
 
-| | Agent in Chrome | Playwright MCP | Chrome DevTools MCP | browser-use | ego lite |
+| | Stagefinch | Playwright MCP | Chrome DevTools MCP | browser-use | ego lite |
 |---|:---:|:---:|:---:|:---:|:---:|
 | 驱动你正在用的浏览器（继承登录态） | ✅ | ✅¹ | ✅² | ✅³ | ❌⁴ |
 | 无需以调试端口重启浏览器 | ✅ | ✅ | ❌ | ❌ | ✅ |
@@ -137,11 +137,11 @@ npx @liang-hz/agent-in-chrome uninstall          # 卸载，全部可逆
 
 | | 冷启动→首个结果 | 热态导航 | 热态读页面 | 读页面返回字节 |
 |---|---|---|---|---|
-| Agent in Chrome | **1247ms** | 250ms | 27ms¹ | **4146** |
+| Stagefinch | **1247ms** | 250ms | 27ms¹ | **4146** |
 | Playwright MCP | 1819ms | 225ms | 10ms | 8235 |
 | Chrome DevTools MCP | 1252ms | 288ms | 13ms | 6954 |
 
-<sup>1</sup> 我们的读页面返回可交互元素表 + 像素坐标 + 跨源帧几何 + 独立正文 + 凭据打码 + 浮层判定；对手返回一棵无坐标的可访问性树。内容是超集、字节反而最小。
+<sup>1</sup> 我们的读页面返回可交互元素表 + 像素坐标 + 跨源帧几何 + 独立正文 + 凭据打码 + 浮层判定；对手返回一棵无坐标的可访问性树。内容是超集、字节反而最小。更完整的架构与安全选型分析（含云端中转类 Browser MCP 对比）见 [docs/COMPARISON.md](docs/COMPARISON.md)。
 
 ---
 
@@ -162,7 +162,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 - 用你机器上那个**正式版 Chrome**（不是 Chrome for Testing），指纹就是它本来的样子。
 - profile 是专用的、第一次全新（需要登录的站点在这个 profile 里登一次，之后一直留着）。
   也可以**按域把登录态从你自己那个 Chrome 借过来**，用完精确还回去：
-  `npx @liang-hz/agent-in-chrome borrow-login --domains github.com`
+  `npx stagefinch borrow-login --domains github.com`
   （git 检出跑 `node scripts/borrow-login.mjs --domains github.com`，旗标一模一样；
   边界见 [docs/CLI.md](docs/CLI.md)：会话 cookie 活不过重启，localStorage 类站点搬不动）。
 - 常用开关：`AGENT_IN_CHROME_HEADLESS=0` 有头看得见；`AGENT_IN_CHROME_KEEP=1` 会话结束不收浏览器、下次省冷启动（**这一个要 Node 22+**：它把 CDP 从管道切到端口，而端口通道用 Node 的全局 `WebSocket`，18 / 20 都没有）。完整环境变量见 [docs/CLI.md](docs/CLI.md)。
@@ -296,7 +296,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 **本机组件（MCP server + native host）**：
 
 ```bash
-npx @liang-hz/agent-in-chrome@latest update
+npx stagefinch@latest update
 ```
 
 它会拿 `~/.agent-in-chrome/agent-in-chrome/server.mjs` 里实际已装的运行时版本去和 npm 最新版对比；已经是最新就什么都不做，有新版才用**精确版本号**拉取并运行新版的安装器，装完再核对一次真正落地的版本。透传 `--yes`、`--agents=claude-code,codex`、`--no-agents`，和 `install` 一样。断网时它只说一句「未能联网查询」，不会报错退出。
@@ -313,7 +313,7 @@ npx @liang-hz/agent-in-chrome@latest update
 「版本不匹配」的提示——这不是故障，npm 和商店本来就是各发各的。
 
 发版走 git tag（`vX.Y.Z`）+ GitHub Releases（即 changelog）。要第一时间收到更新，
-[Watch 这个仓库](https://github.com/Liang-HZ/agent-in-chrome)的 Releases，或关注 npm 包。
+[Watch 这个仓库](https://github.com/Liang-HZ/stagefinch)的 Releases，或关注 npm 包 `stagefinch`。
 
 ---
 

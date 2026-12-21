@@ -1,6 +1,6 @@
 // 属性页：把「它现在是什么状态、有没有新版」填进静态说明里。
 // 路径类信息不在这里现算——扩展进程看不到文件系统，真实绝对路径让用户跑
-// `npx @liang-hz/agent-in-chrome check` 去拿，页面上只写约定位置（~/.agent-in-chrome/…）。
+// `npx stagefinch check` 去拿，页面上只写约定位置（~/.agent-in-chrome/…）。
 
 const $ = (id) => document.getElementById(id);
 
@@ -29,7 +29,7 @@ $("hostname").textContent = "org.liangai.agent_in_chrome.json";
         ? `有新版本 ${latest}（当前 ${current}，落后较多）。商店更新可能卡住了：去 chrome://extensions 确认开启了自动更新，或从商店页重装。`
         : `有新版本 ${latest}（当前 ${current}）。`;
     const a = document.createElement("a");
-    a.href = "https://github.com/Liang-HZ/agent-in-chrome/releases";
+    a.href = "https://github.com/Liang-HZ/stagefinch/releases";
     a.target = "_blank";
     a.textContent = "查看更新说明 →";
     el.append(b, " ", a);

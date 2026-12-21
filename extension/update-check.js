@@ -3,7 +3,7 @@
 // 经典 script（popup.html / about.html 都不是 module），挂在 window 上。
 
 (() => {
-  const PKG = "@liang-hz/agent-in-chrome";
+  const PKG = "stagefinch";
   const REGISTRY = `https://registry.npmjs.org/${PKG}/latest`;
   const CACHE_KEY = "aic-update-check";
   const TTL_MS = 6 * 60 * 60 * 1000;

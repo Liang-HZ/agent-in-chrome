@@ -1,19 +1,19 @@
 // 欢迎页交互向导：3 步渐进引导 + 真实状态自动推进（固定工具栏 → 连通本机桥接 → 执行首个指令）。
 // MV3 严格合规：无内联脚本，全部文案经 textContent 写入，不触碰 innerHTML。
 
-const AGENT_INSTALL_URL = "https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md";
-const INSTALL_CMD = "npx @liang-hz/agent-in-chrome@latest install";
+const AGENT_INSTALL_URL = "https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md";
+const INSTALL_CMD = "npx stagefinch@latest install";
 
 const I18N = {
   zh: {
-    pageTitle: "Agent in Chrome — 快速引导",
+    pageTitle: "Stagefinch — 快速引导",
     toggle: "English",
     beacon: "点这里 🧩 固定到工具栏",
     nav1: "固定图标",
     nav2: "连接本机",
     nav3: "开始使用",
     s1Eyebrow: "STEP 1 OF 3 · 10 秒完成",
-    s1Title: "把 Agent in Chrome 固定到工具栏",
+    s1Title: "把 Stagefinch 固定到工具栏",
     s1Desc:
       "固定后随时能一眼看清哪个 AI 在操作浏览器，或一键收回控制权。点击 Chrome 右上角的拼图图标，再点图钉即可自动进入下一步。",
     pinLabel: "固定",
@@ -29,7 +29,7 @@ const I18N = {
     tabAgent: "交给 AI Agent 自动装",
     tabRec: "推荐",
     tabCli: "终端一行命令",
-    agentCmd: `帮我安装 Agent in Chrome，按 ${AGENT_INSTALL_URL} 执行`,
+    agentCmd: `帮我安装 Stagefinch，按 ${AGENT_INSTALL_URL} 执行`,
     agentHint:
       "直接发给 Claude Code、Cursor、Windsurf、Codex、Antigravity、Gemini CLI、Trae、WorkBuddy 等任意客户端，它会自动跑完安装、注册 MCP 并配置 Skill。",
     cliHint:
@@ -48,7 +48,7 @@ const I18N = {
       "你的真实 Chrome 已和本机 AI 客户端双向打通。复制下面任意一句发给你的 AI Agent，马上体验驱动已登录浏览器的威力。",
     readyConnected: "已连上本机桥接 · 等待你的第一条指令",
     readyWait: "本机桥接暂未连入 · 装完并重连 MCP 后即可直接发下面指令",
-    readyFirstCall: "已感应到你的 AI Agent 成功执行了首次浏览器调用！你已经完全掌握 Agent in Chrome。",
+    readyFirstCall: "已感应到你的 AI Agent 成功执行了首次浏览器调用！你已经完全掌握 Stagefinch。",
     p1k: "标签页整理",
     p1: "列出我当前 Chrome 打开的所有标签页，按主题帮我分组总结",
     p2k: "报错与请求排查",
@@ -63,22 +63,22 @@ const I18N = {
     copied: "已复制",
     manualCopy: "手动复制",
     linkHome: "官网文档",
-    linkHomeHref: "https://agent-in-chrome.liangai.org",
+    linkHomeHref: "https://stagefinch.dev",
     linkAbout: "隐私与本机位置",
   },
   en: {
-    pageTitle: "Agent in Chrome — Quick Setup",
+    pageTitle: "Stagefinch — Quick Setup",
     toggle: "中文",
     beacon: "Click 🧩 here to pin",
     nav1: "Pin",
     nav2: "Connect",
     nav3: "Try it",
     s1Eyebrow: "STEP 1 OF 3 · 10 SECONDS",
-    s1Title: "Pin Agent in Chrome to your toolbar",
+    s1Title: "Pin Stagefinch to your toolbar",
     s1Desc:
       "Pinning lets you see active AI sessions at a glance and reclaim any tab in one click. Open Chrome's Extensions icon in the top-right corner and click Pin — we'll advance automatically.",
     pinLabel: "Pin",
-    pinWaiting: "Waiting for you to pin Agent in Chrome… advances automatically once pinned",
+    pinWaiting: "Waiting for you to pin Stagefinch… advances automatically once pinned",
     pinDone: "Pinned to toolbar! Moving to the next step…",
     s1FootNote: "100% local · Open source · Zero telemetry",
     skipPin: "Skip for now →",
@@ -90,7 +90,7 @@ const I18N = {
     tabAgent: "Let your AI agent install it",
     tabRec: "Recommended",
     tabCli: "1-line terminal command",
-    agentCmd: `Install Agent in Chrome for me by following ${AGENT_INSTALL_URL}`,
+    agentCmd: `Install Stagefinch for me by following ${AGENT_INSTALL_URL}`,
     agentHint:
       "Paste into Claude Code, Cursor, Windsurf, Codex, Antigravity, Gemini CLI, Trae, or any MCP agent. It installs the bridge, registers MCP, and links the skill automatically.",
     cliHint:
@@ -124,7 +124,7 @@ const I18N = {
     copied: "Copied",
     manualCopy: "Copy manually",
     linkHome: "Docs",
-    linkHomeHref: "https://agent-in-chrome.liangai.org/en/",
+    linkHomeHref: "https://stagefinch.dev/en/",
     linkAbout: "Privacy & local paths",
   },
 };

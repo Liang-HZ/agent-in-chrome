@@ -1,5 +1,5 @@
 /*
- * `agent-in-chrome check` 的版本行 与 `agent-in-chrome update` 子命令。
+ * `stagefinch check` 的版本行 与 `stagefinch update` 子命令。
  *
  * 取版本（fetcher）和起子进程（exec）两件事都做成可注入的参数，整条路因此能零浏览器、
  * 零网络地跑测试；bin/agent-in-chrome.mjs 只负责解析 argv 和把真实实现塞进来。
@@ -14,17 +14,19 @@ import os from "node:os";
 import path from "node:path";
 import { BIN, PKG, cleanVersion, fetchLatest, isNewer } from "./update-notice.mjs";
 
-/* 本机数据目录（~/.agent-in-chrome），支持通过 AGENT_IN_CHROME_DATA_DIR 覆盖 */
+/* 本机数据目录（~/.agent-in-chrome），支持通过 AGENT_IN_CHROME_DATA_DIR 覆盖；与 BIN 解耦以保持存量兼容 */
+export const DATA_DIR_SUBDIR = "agent-in-chrome";
+
 export function defaultDataDir(env = process.env) {
   if (env.AGENT_IN_CHROME_DATA_DIR) return env.AGENT_IN_CHROME_DATA_DIR;
   const home = env.HOME || env.USERPROFILE || os.homedir();
-  return path.join(home, `.${BIN}`);
+  return path.join(home, `.${DATA_DIR_SUBDIR}`);
 }
 
 /* 读取本机运行时目录（~/.agent-in-chrome/agent-in-chrome/server.mjs）实际安装的版本号 */
 export function readInstalledRuntimeVersion({ dataDir = defaultDataDir() } = {}) {
   try {
-    const src = fs.readFileSync(path.join(dataDir, BIN, "server.mjs"), "utf8");
+    const src = fs.readFileSync(path.join(dataDir, DATA_DIR_SUBDIR, "server.mjs"), "utf8");
     const m = /^const VERSION = "([^"]+)";/m.exec(src);
     return m ? cleanVersion(m[1]) : null;
   } catch {

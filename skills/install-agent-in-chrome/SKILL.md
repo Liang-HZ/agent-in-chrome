@@ -1,19 +1,19 @@
 ---
 name: install-agent-in-chrome
-description: 把 agent-in-chrome 装到用户机器上、接到某个 agent 客户端、或者装完不通时排障。触发词：安装 agent-in-chrome / 帮我装一下 / 装到 Cursor（或任意客户端）/ 配置 agent-in-chrome / 接到某某客户端 / 加到我的 MCP / 装不上 / 连不上 / 自检 / 卸载 / 换台机器重装。English triggers：install agent-in-chrome, set it up, add it to my MCP client, configure the MCP server, hook it into <client>, it won't connect, browser tools missing, run the self check, uninstall. 安装器没收录的客户端也走这份 skill：先拿 `check --print-config` 要到精确配置，再去探索那家客户端把 MCP 配置放在哪。
+description: 把 Stagefinch（agent-in-chrome）装到用户机器上、接到某个 agent 客户端、或者装完不通时排障。触发词：安装 stagefinch / 安装 agent-in-chrome / 帮我装一下 / 装到 Cursor（或任意客户端）/ 配置 stagefinch / 配置 agent-in-chrome / 接到某某客户端 / 加到我的 MCP / 装不上 / 连不上 / 自检 / 卸载 / 换台机器重装。English triggers：install stagefinch, install agent-in-chrome, set it up, add it to my MCP client, configure the MCP server, hook it into <client>, it won't connect, browser tools missing, run the self check, uninstall. 安装器没收录的客户端也走这份 skill：先拿 `check --print-config` 要到精确配置，再去探索那家客户端把 MCP 配置放在哪。
 ---
 
-# 安装 Agent in Chrome
+# 安装 Stagefinch
 
 这份 skill 是**给你（agent）照着执行的流程**，不是给人读的教程。每一步都有判据；判据不满足就停下来问用户，不要往下猜。
 
-安装器（`npx @liang-hz/agent-in-chrome`）负责所有确定性的活：native host 清单该写进哪个目录 / 哪个注册表键、扩展 ID 白名单（含 Chrome 应用商店 ID）、固化 node 绝对路径的启动器、19 家已收录客户端（含 Cursor / Windsurf）各自的配置文件位置与条目形状，以及将 skill 自动链接到各客户端目录。**你的活是编排、判断和补空缺**，不是重新推导这些路径——推导出来的路径写进去，客户端只会报一句 `Connection closed`，用户完全无从下手。
+安装器（`npx stagefinch`）负责所有确定性的活：native host 清单该写进哪个目录 / 哪个注册表键、扩展 ID 白名单（含 Chrome 应用商店 ID）、固化 node 绝对路径的启动器、19 家已收录客户端（含 Cursor / Windsurf）各自的配置文件位置与条目形状，以及将 skill 自动链接到各客户端目录。**你的活是编排、判断和补空缺**，不是重新推导这些路径——推导出来的路径写进去，客户端只会报一句 `Connection closed`，用户完全无从下手。
 
 ## 第 0 步：先探环境，别急着装
 
 ```bash
 node --version                      # 需要 18+
-npx @liang-hz/agent-in-chrome check           # 已经装过没有（不改任何东西；有一项没过就非零退出）
+npx stagefinch check           # 已经装过没有（不改任何东西；有一项没过就非零退出）
 ```
 
 `check` 的第 6 节「桥接通道」在**你自己就跑在一个已连上的客户端里**时必然报「未建立」或读不到——
@@ -33,14 +33,14 @@ npx @liang-hz/agent-in-chrome check           # 已经装过没有（不改任�
 ## 第 1 步：装（已收录的客户端）
 
 ```bash
-npx @liang-hz/agent-in-chrome@latest install --yes                       # 全装（默认）
-npx @liang-hz/agent-in-chrome@latest install --yes --agents=claude-code  # 只接指定的几家，逗号分隔
-npx @liang-hz/agent-in-chrome@latest install --yes --no-agents           # 只装运行时，不碰任何客户端配置
+npx stagefinch@latest install --yes                       # 全装（默认）
+npx stagefinch@latest install --yes --agents=claude-code  # 只接指定的几家，逗号分隔
+npx stagefinch@latest install --yes --no-agents           # 只装运行时，不碰任何客户端配置
 ```
 
 - **可用的 agent id 以 `check` 的输出为准**，不要凭记忆写。`--agents` 里写错的 id 会被安装器点名，但那一家就漏装了。
 - 安装器改的每个文件都会先备份，且只动 `agent-in-chrome` 这一个键。
-- 你替用户跑（非 TTY）时它**默认全装**，不会弹选择清单。所以装完必须把"注册进了哪几家"原样转告用户，并告诉他 `npx @liang-hz/agent-in-chrome uninstall --agents=<id>` 能单独摘掉一家。这句话是那个默认的正当性来源，不许省。
+- 你替用户跑（非 TTY）时它**默认全装**，不会弹选择清单。所以装完必须把"注册进了哪几家"原样转告用户，并告诉他 `npx stagefinch uninstall --agents=<id>` 能单独摘掉一家。这句话是那个默认的正当性来源，不许省。
 - 它会打印**扩展目录**和各个被改动的文件路径。把扩展目录记下来，第 2 步要用。
 
 ## 第 2 步：装 Chrome 扩展（唯一必须用户手动点一下的步骤）
@@ -48,15 +48,15 @@ npx @liang-hz/agent-in-chrome@latest install --yes --no-agents           # 只�
 浏览器不允许命令行静默装扩展，这一步省不掉。先拿准确信息，别背路径：
 
 ```bash
-npx @liang-hz/agent-in-chrome check --print-config    # stdout 只有 JSON，可以直接喂 jq
+npx stagefinch check --print-config    # stdout 只有 JSON，可以直接喂 jq
 ```
 
 看 `extension` 这段：
 
 - **`extension.storeUrl` 非 null（当前默认推荐路径）**：
   1. 让用户在 Chrome 中打开应用商店页，点「添加至 Chrome / Add to Chrome」：
-     `https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml`（以 `extension.storeUrl` 为准）。
-  2. 让他点地址栏右边的拼图图标 🧩 → 把 Agent in Chrome **钉到工具栏**。
+     `https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml`（以 `extension.storeUrl` 为准）。
+  2. 让他点地址栏右边的拼图图标 🧩 → 把 Stagefinch **钉到工具栏**。
   3. 商店版**不需要开开发者模式、会自动更新**。若之前装过本地「加载已解压」旧版，顺手提醒他去 `chrome://extensions` 移除旧卡避免重复。
 - **离线 / 无法访问 Chrome 应用商店兜底**（仅当用户明确表示打不开商店页，或 `storeUrl` 为 `null` 时）：
   把下面这几步**逐条**给他，一步都不要省：
@@ -68,7 +68,7 @@ npx @liang-hz/agent-in-chrome check --print-config    # stdout 只有 JSON，可
      `.` 开头的目录，所以还要告诉他：按 `⌘⇧G` 粘路径，或按 `⌘⇧.` 显示隐藏文件。
   4. 让他核对新出现那张卡片上的扩展 ID，必须等于 `extension.id`。**对不上就是选错目录了**
      （native host 的 `allowed_origins` 逐个枚举 ID，不支持通配符，ID 不对必然连不上）。
-  5. 让他点地址栏右边的拼图图标 🧩 → 把 Agent in Chrome **钉到工具栏**。
+  5. 让他点地址栏右边的拼图图标 🧩 → 把 Stagefinch **钉到工具栏**。
   再补一句预期：解压加载的扩展**不会自动更新**，以后升级本机组件后要回 `chrome://extensions`
   点一下那张卡片上的刷新按钮。
 
@@ -104,7 +104,7 @@ npx @liang-hz/agent-in-chrome check --print-config    # stdout 只有 JSON，可
 - 扩展装在哪、是商店版还是解压加载版。
 - 验证结果：`browser_status` 回了什么。
 - 还需要他手动做的（通常只剩「客户端重连」这一项）。
-- 卸载入口：`npx @liang-hz/agent-in-chrome uninstall`（全部可逆，只摘我们自己的键）。
+- 卸载入口：`npx stagefinch uninstall`（全部可逆，只摘我们自己的键）。
 
 ---
 
@@ -117,9 +117,9 @@ npx @liang-hz/agent-in-chrome check --print-config    # stdout 只有 JSON，可
 ### A1. 先拿到精确配置，不要凭记忆写
 
 ```bash
-npx @liang-hz/agent-in-chrome check --print-config=json         # 全部事实（默认格式，可省略 =json）
-npx @liang-hz/agent-in-chrome check --print-config=toml         # Codex 风格的 [mcp_servers.*] 段
-npx @liang-hz/agent-in-chrome check --print-config=claude-cli   # 一条 claude mcp add 命令
+npx stagefinch check --print-config=json         # 全部事实（默认格式，可省略 =json）
+npx stagefinch check --print-config=toml         # Codex 风格的 [mcp_servers.*] 段
+npx stagefinch check --print-config=claude-cli   # 一条 claude mcp add 命令
 ```
 
 JSON 里你要用到的字段：
@@ -127,7 +127,7 @@ JSON 里你要用到的字段：
 | 字段 | 是什么 |
 |---|---|
 | `mcp.launcher` | `{command, args, env}`：本机启动器版。**GUI 客户端一律用这个**——它固化了 node 的绝对路径，而 GUI 应用拿不到你终端里的 PATH（`node` 在它手里常常直接找不到）。Windows 上这一项是 `cmd /c <启动器.bat>`。 |
-| `mcp.npx` | `npx -y @liang-hz/agent-in-chrome serve`：不依赖安装路径的版本。适合还没装过、或不想把路径写死的场合。 |
+| `mcp.npx` | `npx -y stagefinch serve`：不依赖安装路径的版本。适合还没装过、或不想把路径写死的场合。 |
 | `serverPath` | 装好的 `server.mjs` 绝对路径。客户端要 `node <脚本>` 这种形状时用它。 |
 | `mcp.name` | server 在配置里的键名，固定是 `agent-in-chrome`。用别的名字会让排障和卸载都对不上。 |
 | `extension.dir` / `storeUrl` | 第 2 步要用 |
@@ -160,7 +160,7 @@ JSON 里你要用到的字段：
 
 **通了之后，请用户去提一个 issue**，好把这家收进安装器，下一个人就不用再摸一遍：
 
-> https://github.com/Liang-HZ/agent-in-chrome/issues
+> https://github.com/Liang-HZ/stagefinch/issues
 > 附上：客户端名称与版本、配置文件的完整路径、你实际写进去的那段配置、以及它是 CLI 还是 GUI 应用（决定用 launcher 还是 `node`）。
 
 没通也值得报，把你试过的路径一并写上。
@@ -174,7 +174,7 @@ JSON 里你要用到的字段：
 ### B1. 客户端里根本没有 `browser_*` 工具
 
 ```bash
-npx @liang-hz/agent-in-chrome check
+npx stagefinch check
 ```
 
 - 那家客户端报「未注册」→ 重跑 `install --agents=<id>`。
@@ -186,7 +186,7 @@ npx @liang-hz/agent-in-chrome check
 按这个顺序排，一次说一条，别一口气全倒给用户：
 
 1. Chrome 在跑吗？
-2. `chrome://extensions` 里「Agent in Chrome」启用了吗？
+2. `chrome://extensions` 里「Stagefinch」启用了吗？
 3. 点扩展图标 →「立即重连」，弹窗里会把 Chrome 给的断开原因翻译成下一步动作。**先看那句话**。
 4. host 日志：`~/.agent-in-chrome/agent-in-chrome-host.log`（Windows：`%USERPROFILE%\.agent-in-chrome\`）。
 
@@ -194,10 +194,10 @@ npx @liang-hz/agent-in-chrome check
 
 - **扩展 ID 不匹配**：native host 清单里的 `allowed_origins` 是逐个枚举的扩展 ID，不支持通配符。商店版和解压加载版的 ID **必然不同**。判据：
   ```bash
-  npx @liang-hz/agent-in-chrome check --print-config > /tmp/aic-config.json
+  npx stagefinch check --print-config > /tmp/aic-config.json
   node -p 'JSON.parse(require("fs").readFileSync("/tmp/aic-config.json","utf8")).extension.ids.join("\n")'
   ```
-  把它和 `chrome://extensions` 上那个扩展显示的 ID 对一下。对不上 → `npx @liang-hz/agent-in-chrome@latest install`（升级到带新 ID 的版本）。
+  把它和 `chrome://extensions` 上那个扩展显示的 ID 对一下。对不上 → `npx stagefinch@latest install`（升级到带新 ID 的版本）。
 - **清单文件不在位**：`print-config` 的 `nativeHost.manifestPaths` 给的是每个浏览器该有那份清单的绝对路径，逐个 `ls` 一下。缺了就重跑 install。
 - **macOS 上仓库放在 `~/Documents` / `~/Desktop` / `~/Downloads`**：TCC 会挡住 GUI 应用执行那里的文件，表现就是「扩展一切正常但 host 从没被拉起」。运行时本来就装在 `~/.agent-in-chrome`（不受 TCC 管），所以走 `npx` 安装的用户不会撞上；从 git 检出直接跑的把仓库挪出这三个目录。
 
@@ -218,12 +218,12 @@ reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\org.liangai.agent_in
 这一类最贵：它和「新功能完全失效」长得一模一样。
 
 - **扩展**：解压加载的扩展改了文件不会自动生效。看 `browser_status` 的 `versions.extensionLoadedAt` —— 它**晚于**你改文件/升级的时刻，才是新代码。重载：`chrome://extensions` 点刷新，或扩展弹窗底部的重载按钮。
-- **MCP server**：`npx @liang-hz/agent-in-chrome@latest install` 只换磁盘上的文件，**不重启已经在跑的会话**。让持有连接的那个客户端重连一次 MCP。已经装过、只想升级本机组件时用 `npx @liang-hz/agent-in-chrome update`（已是最新就什么都不做）。
+- **MCP server**：`npx stagefinch@latest install` 只换磁盘上的文件，**不重启已经在跑的会话**。让持有连接的那个客户端重连一次 MCP。已经装过、只想升级本机组件时用 `npx stagefinch update`（已是最新就什么都不做）。
 - **版本对不齐**：`browser_status` 的 `versions` 会如实显示两边版本；`check` 里也有「装的是 vX，仓库里是 vY」这条。
 
 ### B6. 装完 `check` 有红项
 
-`check` 的每一条 ✗ 都自带下一步该敲什么，**照它说的做**，不要另发明一套。退出码就是「有没有 ✗」，所以 `npx @liang-hz/agent-in-chrome check && <下一步>` 这种串写法是成立的。
+`check` 的每一条 ✗ 都自带下一步该敲什么，**照它说的做**，不要另发明一套。退出码就是「有没有 ✗」，所以 `npx stagefinch check && <下一步>` 这种串写法是成立的。
 
 ---
 

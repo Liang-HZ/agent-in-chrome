@@ -3,7 +3,7 @@
 //
 // 两种装法各有各的敲法：git 检出跑 `node scripts/cli-browser.mjs …`；npm / npx 装出来的
 // 运行时是扁平布局、没有 `scripts/` 目录，走 bin 的子命令
-// `npx @liang-hz/agent-in-chrome cli-browser …`（旗标一模一样）。
+// `npx stagefinch cli-browser …`（旗标一模一样）。
 //
 //   （无旗标）  起（已在跑就复用）并自检一遍
 //   --headed   有头，想亲眼看它在干什么时用

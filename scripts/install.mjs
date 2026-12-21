@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 安装 / 卸载 / 自检
 //
-//   node scripts/install.mjs            装（npx @liang-hz/agent-in-chrome install 等价）
+//   node scripts/install.mjs            装（npx stagefinch install 等价）
 //   node scripts/install.mjs --check    只检查，不改任何东西
 //   node scripts/install.mjs --uninstall 卸
 //
@@ -47,7 +47,7 @@ const EXT_IDS = fs
 const EXT_ID = EXT_IDS[0];
 // 商店版 ID（.ext-id.txt 第二行）；有商店 ID 时安装引导默认指向 Chrome 应用商店
 const STORE_ID = EXT_IDS[1] || null;
-const STORE_URL = STORE_ID ? `https://chromewebstore.google.com/detail/agent-in-chrome/${STORE_ID}` : null;
+const STORE_URL = STORE_ID ? `https://chromewebstore.google.com/detail/stagefinch/${STORE_ID}` : null;
 const DATA_DIR = path.join(HOME, ".agent-in-chrome");
 
 const RUNTIME_DIR = path.join(DATA_DIR, "agent-in-chrome");
@@ -88,7 +88,10 @@ const WIN = process.platform === "win32";
 const LAUNCHER = path.join(RUNTIME_DIR, WIN ? "native-host-launcher.bat" : "native-host-launcher.sh");
 const MCP_LAUNCHER = path.join(RUNTIME_DIR, WIN ? "mcp-launcher.bat" : "mcp-launcher.sh");
 const LOCAL_BIN_DIR = path.join(HOME, ".local", "bin");
-const MANAGED_CLI_PATH = path.join(LOCAL_BIN_DIR, "agent-in-chrome");
+const MANAGED_CLI_PATHS = [
+  path.join(LOCAL_BIN_DIR, "agent-in-chrome"),
+  path.join(LOCAL_BIN_DIR, "stagefinch"),
+];
 const MANAGED_CLI_MARKER = "# agent-in-chrome-managed-cli";
 const WIN_HOST_MANIFEST = path.join(RUNTIME_DIR, `${HOST_NAME}.json`);
 
@@ -906,45 +909,30 @@ function doCrx() {
 function doManagedCli() {
   if (WIN) return;
   if (MODE === "uninstall") {
-    try {
-      const st = fs.lstatSync(MANAGED_CLI_PATH);
-      if (st.isFile() && fs.readFileSync(MANAGED_CLI_PATH, "utf8").includes(MANAGED_CLI_MARKER)) {
-        fs.unlinkSync(MANAGED_CLI_PATH);
-        ok(`已移除 CLI 入口 ${MANAGED_CLI_PATH}`);
-      }
-    } catch {}
+    for (const cliPath of MANAGED_CLI_PATHS) {
+      try {
+        const st = fs.lstatSync(cliPath);
+        if (st.isFile() && fs.readFileSync(cliPath, "utf8").includes(MANAGED_CLI_MARKER)) {
+          fs.unlinkSync(cliPath);
+          ok(`已移除 CLI 入口 ${cliPath}`);
+        }
+      } catch {}
+    }
     return;
   }
   if (MODE === "check") {
-    try {
-      const st = fs.lstatSync(MANAGED_CLI_PATH);
-      if (st.isFile() && fs.readFileSync(MANAGED_CLI_PATH, "utf8").includes(MANAGED_CLI_MARKER)) {
-        if (!(st.mode & 0o111)) bad(`CLI 入口没有可执行位: ${MANAGED_CLI_PATH}`);
-        else ok(`CLI 入口: ${MANAGED_CLI_PATH}`);
-      }
-    } catch {}
+    for (const cliPath of MANAGED_CLI_PATHS) {
+      try {
+        const st = fs.lstatSync(cliPath);
+        if (st.isFile() && fs.readFileSync(cliPath, "utf8").includes(MANAGED_CLI_MARKER)) {
+          if (!(st.mode & 0o111)) bad(`CLI 入口没有可执行位: ${cliPath}`);
+          else ok(`CLI 入口: ${cliPath}`);
+        }
+      } catch {}
+    }
     return;
   }
   if (!fs.existsSync(LOCAL_BIN_DIR)) return;
-  let existing = null;
-  try {
-    existing = fs.lstatSync(MANAGED_CLI_PATH);
-  } catch {}
-  if (existing) {
-    if (!existing.isFile()) {
-      skip(`CLI 入口 ${MANAGED_CLI_PATH} 已存在（非本安装器托管，跳过）`);
-      return;
-    }
-    try {
-      if (!fs.readFileSync(MANAGED_CLI_PATH, "utf8").includes(MANAGED_CLI_MARKER)) {
-        skip(`CLI 入口 ${MANAGED_CLI_PATH} 已存在（非本安装器托管，跳过）`);
-        return;
-      }
-    } catch {
-      skip(`CLI 入口 ${MANAGED_CLI_PATH} 不可读，跳过`);
-      return;
-    }
-  }
   let execLine;
   if (IS_GIT_CHECKOUT) {
     const binEntry = path.join(ROOT, "bin", "agent-in-chrome.mjs");
@@ -958,9 +946,30 @@ function doManagedCli() {
 ${MANAGED_CLI_MARKER}
 ${execLine}
 `;
-  fs.writeFileSync(MANAGED_CLI_PATH, body);
-  fs.chmodSync(MANAGED_CLI_PATH, 0o755);
-  ok(`CLI 入口: ${MANAGED_CLI_PATH}`);
+  for (const cliPath of MANAGED_CLI_PATHS) {
+    let existing = null;
+    try {
+      existing = fs.lstatSync(cliPath);
+    } catch {}
+    if (existing) {
+      if (!existing.isFile()) {
+        skip(`CLI 入口 ${cliPath} 已存在（非本安装器托管，跳过）`);
+        continue;
+      }
+      try {
+        if (!fs.readFileSync(cliPath, "utf8").includes(MANAGED_CLI_MARKER)) {
+          skip(`CLI 入口 ${cliPath} 已存在（非本安装器托管，跳过）`);
+          continue;
+        }
+      } catch {
+        skip(`CLI 入口 ${cliPath} 不可读，跳过`);
+        continue;
+      }
+    }
+    fs.writeFileSync(cliPath, body);
+    fs.chmodSync(cliPath, 0o755);
+    ok(`CLI 入口: ${cliPath}`);
+  }
 }
 
 function doMcp() {
@@ -1423,7 +1432,7 @@ export async function run(mode, opts = {}) {
   }
 
   const TITLE = { install: "安装", uninstall: "卸载", check: "自检" }[MODE];
-  console.log(`\n\x1b[1mAgent in Chrome — ${TITLE}\x1b[0m`);
+  console.log(`\n\x1b[1mStagefinch — ${TITLE}\x1b[0m`);
   console.log(`  插件目录  ${ROOT}`);
   console.log(`  扩展 ID   ${EXT_IDS.join("、")}\n`);
 
@@ -1544,7 +1553,7 @@ function printOutro(agentResult) {
     } else if (STORE_URL) {
       steps = `  \x1b[1m1. 从 Chrome 应用商店一键安装扩展\x1b[0m（不用开开发者模式、自动更新）：
      \x1b[36m${STORE_URL}\x1b[0m
-  \x1b[1m2. 把扩展钉到工具栏\x1b[0m：地址栏右边的拼图图标 🧩 → Agent in Chrome → 点图钉。
+  \x1b[1m2. 把扩展钉到工具栏\x1b[0m：地址栏右边的拼图图标 🧩 → Stagefinch → 点图钉。
   \x1b[1m不用重启 Chrome。\x1b[0m扩展装好后 30 秒内自动连上；等不及就点扩展图标 →「立即重连」。
   （无法访问 Chrome 应用商店？离线兜底：chrome://extensions 开开发者模式 →「加载已解压」选 ${extDir}）`;
     } else {
@@ -1559,7 +1568,7 @@ function printOutro(agentResult) {
        macOS 的文件选择器默认不显示 . 开头的目录：按 ⌘⇧G 粘上面这条路径，或 ⌘⇧. 显示隐藏文件。
        装上后核对卡片上的扩展 ID = ${EXT_ID}，对不上就是选错目录了。
 
-  \x1b[1m把扩展钉到工具栏\x1b[0m：地址栏右边的拼图图标 🧩 → Agent in Chrome → 点图钉。
+  \x1b[1m把扩展钉到工具栏\x1b[0m：地址栏右边的拼图图标 🧩 → Stagefinch → 点图钉。
   下面每一句「点扩展图标」都是指它，不钉住就得每次翻拼图菜单。
 
   \x1b[1m不用重启 Chrome。\x1b[0m扩展每 30 秒会自己重连一次，装完等一下就通了；
@@ -1596,7 +1605,7 @@ ${steps}
     }
     console.log(`
 卸载${LEFTOVERS.length ? "（部分）" : ""}完成。还剩两件事需要你手动做：
-  1. 到 chrome://extensions 里移除「Agent in Chrome」扩展
+  1. 到 chrome://extensions 里移除「Stagefinch」扩展
   2. 在 agent 里刷新 MCP 列表（Claude Code / WorkBuddy 跑 /mcp），不用重启
 `);
   }

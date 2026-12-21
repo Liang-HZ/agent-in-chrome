@@ -1,12 +1,11 @@
 #!/usr/bin/env node
-// npx @liang-hz/agent-in-chrome <子命令> —— npm 安装路径的统一入口。
+// npx stagefinch <子命令> —— npm 安装路径的统一入口。
 // 子命令：install / check / update / uninstall / serve / help / --version。
 // 裸跑（不带参数）打印帮助，不启动 MCP server；要 server 用 serve 子命令。
 // git 克隆的用户可以直接 node scripts/install.mjs（--check/--uninstall），
 // 两个入口走同一个 run()，行为一致。
-// 包名（带 scope）和 bin 名（不带）是两回事：这个文件叫 agent-in-chrome.mjs、
-// package.json 的 bin 键是 agent-in-chrome，而 npm 上的包名带 scope。
-// 帮助文本里出现的是**包名**，所以从 package.json 的 name 现读，不写死第二份。
+// 包名和 bin 名统一为 stagefinch（入口脚本保留 bin/agent-in-chrome.mjs 路径）；
+// 帮助文本里出现的是**包名**，从 package.json 的 name 现读，不写死第二份。
 
 import fs from "node:fs";
 import path from "node:path";
@@ -20,7 +19,7 @@ const PKG_JSON = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "ut
 const PKG = PKG_JSON.name;
 const IS_GIT_CHECKOUT = fs.existsSync(path.join(ROOT, ".git"));
 
-const USAGE = `agent-in-chrome — 让 AI agent 操作你已经登录的那个 Chrome
+const USAGE = `Stagefinch — 让 AI agent 操作你已经登录的那个 Chrome
 
 用法：npx ${PKG} <子命令>
 
@@ -52,8 +51,8 @@ const USAGE = `agent-in-chrome — 让 AI agent 操作你已经登录的那个 C
   --version   显示版本
 
 Chrome 扩展直接从应用商店一键安装（自动更新，不用开开发者模式、不用重启 Chrome）：
-  https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml
-让你的 AI agent 自动完成安装：把 https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md 发给它即可。
+  https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml
+让你的 AI agent 自动完成安装：把 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md 发给它即可。
 `;
 
 if (cmd === "--version" || cmd === "-v" || cmd === "version") {

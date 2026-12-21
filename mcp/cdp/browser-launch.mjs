@@ -1,4 +1,4 @@
-// Agent in Chrome — CLI / headless 模式：自己起一个浏览器，用直连 CDP 驱动。
+// Stagefinch — CLI / headless 模式：自己起一个浏览器，用直连 CDP 驱动。
 //
 // 桌面模式（用户自己开的 Chrome + 装好的扩展）完全不经过这个文件。
 // CLI / headless 模式面向的是没有桌面前提的场合：终端里的 agent、cron、CI、远程机器。

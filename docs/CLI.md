@@ -19,10 +19,10 @@ bot.sannysoft.com 红项 0、CreepJS 的 headless/stealth 判定 0%、nowsecure.
 
 ```bash
 # 平时不用手动跑，MCP server 会自己保证浏览器在。这条命令用来烘热 / 排查 / 看指纹
-npx @liang-hz/agent-in-chrome cli-browser            # 起（已在跑就复用）并自检
-npx @liang-hz/agent-in-chrome cli-browser --headed   # 有头，想亲眼看它在干什么
-npx @liang-hz/agent-in-chrome cli-browser --status
-npx @liang-hz/agent-in-chrome cli-browser --stop
+npx stagefinch cli-browser            # 起（已在跑就复用）并自检
+npx stagefinch cli-browser --headed   # 有头，想亲眼看它在干什么
+npx stagefinch cli-browser --status
+npx stagefinch cli-browser --stop
 ```
 
 > **两种装法，两种敲法。** 上面这条是 npm / npx 装的用户敲的（装出来的运行时是扁平布局，
@@ -60,7 +60,7 @@ npx @liang-hz/agent-in-chrome cli-browser --stop
   不允许默认 profile 开调试端口，所以这个 profile 不会自动带上你日常浏览器的登录态；
   需要登录的站点在这个 profile 里登一次，之后一直留着。
   也可以**按域把登录态借过来**，不用重登：
-  `npx @liang-hz/agent-in-chrome borrow-login --domains github.com`
+  `npx stagefinch borrow-login --domains github.com`
   （git 检出是 `node scripts/borrow-login.mjs --domains github.com`；见下面「把登录态借过来」一节）。
   **一份 profile 同时只能被一个浏览器实例用**（Chrome 的 ProcessSingleton，macOS/Linux 都一样，
   换 `--profile-directory` 也绕不过去）。并发靠的是「多个会话共用一个浏览器」——
@@ -75,7 +75,7 @@ npx @liang-hz/agent-in-chrome cli-browser --stop
 - **标签组只是账面的**：CDP 没有标签组这个能力（那是只对扩展开放的 Chrome UI 概念）。
   headless 也没人看标签条，会话隔离本身不受影响。
 - **`browser_reload_extension` 在这个模式下会直接报错**：工具层是 MCP server 进程 import
-  的模块，没有扩展可重载。改了 `extension/` 要重跑安装器（`npx @liang-hz/agent-in-chrome@latest install`，
+  的模块，没有扩展可重载。改了 `extension/` 要重跑安装器（`npx stagefinch@latest install`，
   从 git 克隆是 `node scripts/install.mjs`）再重启 server。
 - **默认没有调试端口可以被别人连**。CLI 模式默认用 `--remote-debugging-pipe` 起浏览器，
   CDP 走子进程的 fd 3/4，**天然只有父进程用得上**。实测（2026-08-05，Chrome 151）：
@@ -132,18 +132,18 @@ CLI 模式下工具调用报「没就绪」时，先分清是哪一句——它�
 隔离 profile 是空的，但不必每个站点都重登一次——可以按域把 cookie 从你自己那个 Chrome 借过来：
 
 ```bash
-npx @liang-hz/agent-in-chrome borrow-login --domains github.com,news.ycombinator.com
-npx @liang-hz/agent-in-chrome borrow-login --status                  # 现在借着哪些
-npx @liang-hz/agent-in-chrome borrow-login --release                 # 还掉最近那一批
-npx @liang-hz/agent-in-chrome borrow-login --release --all
-npx @liang-hz/agent-in-chrome borrow-login --release --domains github.com   # 只还点名的这几个域
-npx @liang-hz/agent-in-chrome borrow-login --domains github.com --profile <目录>   # 借给指定的隔离 profile
+npx stagefinch borrow-login --domains github.com,news.ycombinator.com
+npx stagefinch borrow-login --status                  # 现在借着哪些
+npx stagefinch borrow-login --release                 # 还掉最近那一批
+npx stagefinch borrow-login --release --all
+npx stagefinch borrow-login --release --domains github.com   # 只还点名的这几个域
+npx stagefinch borrow-login --domains github.com --profile <目录>   # 借给指定的隔离 profile
 ```
 
-git 检出把 `npx @liang-hz/agent-in-chrome borrow-login` 换成 `node scripts/borrow-login.mjs`，
+git 检出把 `npx stagefinch borrow-login` 换成 `node scripts/borrow-login.mjs`，
 旗标一模一样。`--help` 打出来的示例会跟着你的装法给出你真能敲的那条。
 
-前提是你的 Chrome 开着、扩展已启用（`npx @liang-hz/agent-in-chrome check`；从 git 克隆跑的是 `node scripts/install.mjs --check`）。
+前提是你的 Chrome 开着、扩展已启用（`npx stagefinch check`；从 git 克隆跑的是 `node scripts/install.mjs --check`）。
 `--profile <目录>` 指定收货的隔离 profile（默认 `$AGENT_IN_CHROME_PROFILE`，借和还都认它）；
 `--from-profile <目录>` 可以改成从**另一个隔离 profile** 借（长期登录的那个 → 一次性任务的那个），
 这条路不需要真 Chrome。另有 `--headed`（隔离实例开有头窗口）和 `--keep-file`
@@ -241,13 +241,13 @@ for n in $(seq 1 12); do AGENT_IN_CHROME_PROFILE=~/.agent-in-chrome/agent-in-chr
 升级本机组件（MCP server + native host）：
 
 ```bash
-npx @liang-hz/agent-in-chrome@latest update            # 已是最新就什么都不做
-npx @liang-hz/agent-in-chrome@latest update --yes      # 不逐个确认
-npx @liang-hz/agent-in-chrome@latest update --agents=claude-code,codex
-npx @liang-hz/agent-in-chrome@latest update --no-agents
+npx stagefinch@latest update            # 已是最新就什么都不做
+npx stagefinch@latest update --yes      # 不逐个确认
+npx stagefinch@latest update --agents=claude-code,codex
+npx stagefinch@latest update --no-agents
 ```
 
-`update` 查到最新版之后是用**精确版本号**（`--package=@liang-hz/agent-in-chrome@x.y.z`）去拉安装器的，
+`update` 查到最新版之后是用**精确版本号**（`--package=stagefinch@x.y.z`）去拉安装器的，
 装完再核对一次真正落地的版本——「查到的版本」和「装下去的版本」必须是同一个。断网时它只说
 一句「未能联网查询」，退出码仍是 0：那不是升级失败，是这次判断不了。
 
@@ -290,7 +290,7 @@ npm test
 桌面模式（扩展 + native messaging）那条链路与本模式无关，装完之后自检用：
 
 ```bash
-npx @liang-hz/agent-in-chrome@latest install --check
+npx stagefinch@latest install --check
 ```
 
 跑它之前要先完全退出你的 agent 客户端——桥接 socket 是单主的，agent 客户端开着时

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Agent in Chrome — native messaging host
+// Stagefinch — native messaging host
 //
 // 这个进程由 Chrome 拉起，生命周期跟着扩展的 service worker 走（SW 一死就收到 EOF）。
 // 所以它不持有任何业务状态，只做两件事：

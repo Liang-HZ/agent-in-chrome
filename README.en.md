@@ -1,19 +1,19 @@
 <div align="center">
 
-# Agent in Chrome
+# Stagefinch
 
 **Let your AI agent drive the Chrome you're already using — not a blank browser it spawns for itself.**
 
-by Liang · [liangai.org](https://liangai.org)
+by Liang · [liangai.org](https://liangai.org) · *(formerly Agent in Chrome)*
 
 It inherits the sessions you're already logged into: intranet tools, Gmail, admin dashboards, staging environments. No re-authentication, no profile migration.
 
-[中文](./README.md) · [Website](https://agent-in-chrome.liangai.org/en/) · [Chrome Web Store](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml) · [Let your agent install it](./AGENT_INSTALL.md) · [Quick start](#quick-start) · [Comparison](#how-it-compares) · [Two modes](#two-modes) · [Tools](#tool-reference) · [Security](#security-and-transparency)
+[中文](./README.md) · [Website](https://stagefinch.dev/en/) · [Chrome Web Store](https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml) · [Let your agent install it](./AGENT_INSTALL.md) · [Quick start](#quick-start) · [Comparison](#how-it-compares) · [Architecture Comparison](./docs/COMPARISON.md) · [Two modes](#two-modes) · [Tools](#tool-reference) · [Security](#security-and-transparency)
 
-[![Chrome Web Store](https://img.shields.io/badge/Chrome%20Web%20Store-Install-4285F4?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)
-[![npm](https://img.shields.io/npm/v/@liang-hz/agent-in-chrome?color=cb3837&label=npm)](https://www.npmjs.com/package/@liang-hz/agent-in-chrome)
+[![Chrome Web Store](https://img.shields.io/badge/Chrome%20Web%20Store-Install-4285F4?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml)
+[![npm](https://img.shields.io/npm/v/stagefinch?color=cb3837&label=npm)](https://www.npmjs.com/package/stagefinch)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
-[![tests](https://img.shields.io/github/actions/workflow/status/Liang-HZ/agent-in-chrome/test.yml?branch=main&label=tests)](https://github.com/Liang-HZ/agent-in-chrome/actions/workflows/test.yml)
+[![tests](https://img.shields.io/github/actions/workflow/status/Liang-HZ/stagefinch/test.yml?branch=main&label=tests)](https://github.com/Liang-HZ/stagefinch/actions/workflows/test.yml)
 
 </div>
 
@@ -21,7 +21,7 @@ It inherits the sessions you're already logged into: intranet tools, Gmail, admi
 
 ## What this is
 
-Agent in Chrome connects your local AI coding agents (Claude Code, Cursor, Windsurf, OpenAI Codex CLI, Antigravity, Gemini CLI, Claude Desktop, Trae, opencode, and more — 19 clients auto-configured) directly to **the real, signed-in Chrome sitting in front of you**. It exposes 38 browser tools over [MCP](https://modelcontextprotocol.io) so your agent can read pages, click, fill forms, inspect console logs, and capture network requests as runnable `curl` commands — all with your existing login sessions, in background tabs, 100% locally with zero cloud relay and zero telemetry.
+Stagefinch (formerly Agent in Chrome) connects your local AI coding agents (Claude Code, Cursor, Windsurf, OpenAI Codex CLI, Antigravity, Gemini CLI, Claude Desktop, Trae, opencode, and more — 19 clients auto-configured) directly to **the real, signed-in Chrome sitting in front of you**. It exposes 38 browser tools over [MCP](https://modelcontextprotocol.io) so your agent can read pages, click, fill forms, inspect console logs, and capture network requests as runnable `curl` commands — all with your existing login sessions, in background tabs, 100% locally with zero cloud relay and zero telemetry.
 
 ---
 
@@ -36,20 +36,20 @@ Agent in Chrome connects your local AI coding agents (Claude Code, Cursor, Winds
 **No pre-installed skill required.** Paste this single line into Claude Code, Cursor, Windsurf, Codex, Antigravity, Gemini CLI, Trae, WorkBuddy, or any MCP agent:
 
 ```text
-Install Agent in Chrome for me by following https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md
+Install Stagefinch for me by following https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md
 ```
 
 Your agent checks Node.js, installs the local bridge from npm, registers MCP across detected clients, links the `agent-in-chrome` skill, and hands you the single Chrome Web Store link to click.
 
 ### Option B: 30-second manual setup (in either order, no Chrome restart)
 
-1. **Install the extension from Chrome Web Store**: open **[Agent in Chrome on the Chrome Web Store](https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml)** → click **Add to Chrome** → pin it from the puzzle icon 🧩 (auto-updates, no Developer Mode; opens a bilingual setup page with a live connection indicator).
+1. **Install the extension from Chrome Web Store**: open **[Stagefinch on the Chrome Web Store](https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml)** → click **Add to Chrome** → pin it from the puzzle icon 🧩 (auto-updates, no Developer Mode; opens a bilingual setup page with a live connection indicator).
 2. **Install the local MCP bridge**:
 
 ```bash
-npx @liang-hz/agent-in-chrome@latest install     # install (reversible, backs up configs)
-npx @liang-hz/agent-in-chrome check              # self-check, changes nothing (non-zero exit if anything failed)
-npx @liang-hz/agent-in-chrome uninstall          # uninstall, fully reversible
+npx stagefinch@latest install     # install (reversible, backs up configs)
+npx stagefinch check              # self-check, changes nothing (non-zero exit if anything failed)
+npx stagefinch uninstall          # uninstall, fully reversible
 ```
 
 The installer will (all reversible, every touched file backed up automatically):
@@ -58,12 +58,12 @@ The installer will (all reversible, every touched file backed up automatically):
 3. Generate a per-machine connection token (`~/.agent-in-chrome/token`, mode `0600`);
 4. Install the `agent-in-chrome` skill into `~/.agent-in-chrome/skills/` and symlink it into detected clients' global skill directories (never overwriting user-managed directories).
 
-> Installing into a client outside the 19 auto-detected list? Point your agent at [AGENT_INSTALL.md](./AGENT_INSTALL.md) or run `/install-agent-in-chrome` (uses `npx @liang-hz/agent-in-chrome check --print-config` for exact machine paths).
+> Installing into a client outside the 19 auto-detected list? Point your agent at [AGENT_INSTALL.md](./AGENT_INSTALL.md) or run `/install-agent-in-chrome` (uses `npx stagefinch check --print-config` for exact machine paths).
 
 <details>
 <summary>Can't reach the Chrome Web Store? Offline / developer "Load unpacked" fallback</summary>
 
-1. Run `npx @liang-hz/agent-in-chrome@latest install` first (copies the full extension to `~/.agent-in-chrome/extension`; git clones use `extension/`).
+1. Run `npx stagefinch@latest install` first (copies the full extension to `~/.agent-in-chrome/extension`; git clones use `extension/`).
 2. Open `chrome://extensions`, turn on **Developer mode** (top right), and click **Load unpacked** → choose `~/.agent-in-chrome/extension` (on macOS press `⇧⌘G` to paste hidden paths).
 3. Confirm the card ID is `eknmigackgheebnojadpjepdoebpfnil` and pin it to the toolbar.
 4. Unpacked builds do not auto-update — hit the reload button on the card after upgrading the local package.
@@ -87,7 +87,7 @@ Capture the next API request on this page and export it as a runnable cURL comma
 Open my signed-in admin dashboard and summarize today's alerts in a table
 ```
 
-Click the toolbar icon to confirm the top status reads **Connected**. Still stuck? Quit your agent and run `npx @liang-hz/agent-in-chrome check` — every ✗ line tells you the exact command to fix it.
+Click the toolbar icon to confirm the top status reads **Connected**. Still stuck? Quit your agent and run `npx stagefinch check` — every ✗ line tells you the exact command to fix it.
 
 <details>
 <summary>Per-agent MCP configuration details live in <a href="docs/AGENTS.md">docs/AGENTS.md</a> (the installer writes these for you; you rarely need them)</summary>
@@ -113,7 +113,7 @@ Click the toolbar icon to confirm the top status reads **Connected**. Still stuc
 
 The table below scores only **native, out-of-the-box capability**: ✅ = works without writing code, ❌ = not available. (Most of these tools ship an arbitrary-code-execution escape hatch, so in principle anything can be rebuilt by hand — count that and every cell turns ✅ and the table stops meaning anything.) Based on a source-code read and hands-on measurement on 2026-08-18 (the Playwright MCP, browser-use, and ego lite columns re-verified on 2026-09-10 with the same task books plus targeted probes; Playwright MCP and ego lite matched agent-in-chrome / chrome-devtools-mcp on task completion, while browser-use showed real tool-surface gaps — see footnotes), against @playwright/mcp 0.0.80 · chrome-devtools-mcp 1.7.0 · browser-use 0.13.10 · ego lite 0.5.0.28. No recommendation implied — pick by your situation.
 
-| | Agent in Chrome | Playwright MCP | Chrome DevTools MCP | browser-use | ego lite |
+| | Stagefinch | Playwright MCP | Chrome DevTools MCP | browser-use | ego lite |
 |---|:---:|:---:|:---:|:---:|:---:|
 | Drives the browser you're using (inherits login state) | ✅ | ✅¹ | ✅² | ✅³ | ❌⁴ |
 | No browser restart with a debug port | ✅ | ✅ | ❌ | ❌ | ✅ |
@@ -136,11 +136,11 @@ The table below scores only **native, out-of-the-box capability**: ✅ = works w
 
 | | Cold start → first result | Warm navigation | Warm page read | Page-read response bytes |
 |---|---|---|---|---|
-| Agent in Chrome | **1247ms** | 250ms | 27ms¹ | **4146** |
+| Stagefinch | **1247ms** | 250ms | 27ms¹ | **4146** |
 | Playwright MCP | 1819ms | 225ms | 10ms | 8235 |
 | Chrome DevTools MCP | 1252ms | 288ms | 13ms | 6954 |
 
-<sup>1</sup> Our page read returns an interactive-element table + pixel coordinates + cross-origin frame geometry + isolated body text + credential redaction + overlay adjudication; the others return an accessibility tree with no coordinates. Strictly more content, in fewer bytes.
+<sup>1</sup> Our page read returns an interactive-element table + pixel coordinates + cross-origin frame geometry + isolated body text + credential redaction + overlay adjudication; the others return an accessibility tree with no coordinates. Strictly more content, in fewer bytes. For an architectural deep-dive including cloud-relayed Browser MCP tools, see [docs/COMPARISON.md](docs/COMPARISON.md).
 
 ---
 
@@ -159,7 +159,7 @@ This is the Chrome on your screen. It's the day-to-day mode: you're logged into 
 Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome with an extension installed" available. Set `AGENT_IN_CHROME_LAUNCH=1` on the MCP server and it **launches a real Chrome itself** and drives it over a direct CDP connection — no extension, no native host, running the same tool code.
 
 - Uses the **stable Chrome** already on the machine (not Chrome for Testing), so the fingerprint is what it always was.
-- The profile is dedicated and starts fresh (log into whatever sites you need once; it persists from then on). You can also **borrow login state from your own Chrome, per domain**, and hand it back precisely when you're done: `npx @liang-hz/agent-in-chrome borrow-login --domains github.com` (from a git checkout: `node scripts/borrow-login.mjs --domains github.com` — same flags; boundaries are documented in [docs/CLI.md](docs/CLI.md): session cookies don't survive a restart, and localStorage-based sites can't be moved).
+- The profile is dedicated and starts fresh (log into whatever sites you need once; it persists from then on). You can also **borrow login state from your own Chrome, per domain**, and hand it back precisely when you're done: `npx stagefinch borrow-login --domains github.com` (from a git checkout: `node scripts/borrow-login.mjs --domains github.com` — same flags; boundaries are documented in [docs/CLI.md](docs/CLI.md): session cookies don't survive a restart, and localStorage-based sites can't be moved).
 - Common switches: `AGENT_IN_CHROME_HEADLESS=0` to watch it work; `AGENT_IN_CHROME_KEEP=1` to leave the browser running between sessions and skip the cold start. Full environment variable reference in [docs/CLI.md](docs/CLI.md).
 
 | Situation | Mode |
@@ -261,7 +261,7 @@ Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome 
 **Automatic, non-disruptive updates across both halves** (fully opt-out):
 
 - **Chrome extension (Chrome Web Store)**: Chrome updates it automatically in the background.
-- **Local bridge (MCP server + native host + skills)**: on startup (throttled to once every 24h) or immediately when the Chrome Web Store extension updates ahead of the local MCP server, Agent in Chrome fetches the pinned same-major version in the background and atomically syncs `~/.agent-in-chrome` (`install --yes --no-agents` — never modifies client MCP configs and never kills your active session). The new version takes effect on your next MCP reconnect or new session. Major version jumps and local git checkouts are never auto-installed; set `AGENT_IN_CHROME_NO_AUTO_UPDATE=1` to disable automatic updates while keeping update notices.
+- **Local bridge (MCP server + native host + skills)**: on startup (throttled to once every 24h) or immediately when the Chrome Web Store extension updates ahead of the local MCP server, Stagefinch fetches the pinned same-major version in the background and atomically syncs `~/.agent-in-chrome` (`install --yes --no-agents` — never modifies client MCP configs and never kills your active session). The new version takes effect on your next MCP reconnect or new session. Major version jumps and local git checkouts are never auto-installed; set `AGENT_IN_CHROME_NO_AUTO_UPDATE=1` to disable automatic updates while keeping update notices.
 
 You also have four channels to inspect version status and a manual upgrade command:
 
@@ -289,7 +289,7 @@ The check and updater are **lightweight, disableable, and non-blocking**: the ve
 **Local components (MCP server + native host):**
 
 ```bash
-npx @liang-hz/agent-in-chrome@latest update
+npx stagefinch@latest update
 ```
 
 It compares your actually installed runtime (`~/.agent-in-chrome/agent-in-chrome/server.mjs`) against npm's latest version; if you're already current it does nothing. Otherwise it fetches and runs that version's installer **pinned to the exact version number**, then verifies what actually landed. It passes through `--yes`, `--agents=claude-code,codex`, and `--no-agents`, same as `install`. Offline, it just says it couldn't check — it does not fail.
@@ -309,8 +309,8 @@ gets a one-time version-mismatch notice — that's not a fault; npm and the stor
 independently.
 
 Releases are cut as git tags (`vX.Y.Z`) plus GitHub Releases, which serve as the changelog. To hear
-about updates first, [watch this repo](https://github.com/Liang-HZ/agent-in-chrome)'s releases, or
-follow the npm package.
+about updates first, [watch this repo](https://github.com/Liang-HZ/stagefinch)'s releases, or
+follow the npm package `stagefinch`.
 
 ---
 

@@ -176,9 +176,9 @@ npm test                              # 不需要浏览器，随时能跑
 才注册）。判断标准：这个工具对**正常浏览任务**有没有价值。没有就别常驻——
 每份 description 都要占每个 agent 的系统提示预算，还多一个选错的机会。
 
-### 版本号：五处必须一致
+### 版本号：六处必须一致
 
-改了 `extension/` 就把这五处的版本号一起升：
+改了 `extension/` 或准备发版时，把这六处的版本号一起升：
 
 ```
 extension/manifest.json
@@ -186,6 +186,7 @@ extension/sw.js
 mcp/server.mjs
 package.json
 .claude-plugin/plugin.json
+server.json（含 packages[0].version）
 ```
 
 漏一处，`npm test` 会红。

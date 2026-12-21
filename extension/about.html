@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8" />
-<title>Agent in Chrome — 属性与本机位置</title>
+<title>Stagefinch — 属性与本机位置</title>
 <!-- 扩展的属性页（chrome-extension://<id>/about.html）：说明这个扩展是什么、
      要哪些权限各做什么用、在本机写下哪些文件、以及此刻的版本与连接状态。
      纯静态说明页，动态那几处（版本、扩展 ID、连接状态、更新提示）由 about.js 填，
@@ -138,7 +138,7 @@
   <div class="inner">
     <img src="icons/icon-32.png" alt="" />
     <div class="brand">
-      <div class="name">Agent in Chrome</div>
+      <div class="name">Stagefinch</div>
       <div class="where">属性与本机位置</div>
     </div>
     <span class="pill state"><span class="dot"></span><span id="state">检查中…</span></span>
@@ -162,7 +162,7 @@
     <p class="lede">全部摊开讲：写到哪些文件、要哪些权限、什么时候联网、哪些内容它读不到。</p>
 
     <div class="note">
-      <b>想看你机器上的真实绝对路径？</b>终端跑 <code>npx @liang-hz/agent-in-chrome check</code>，
+      <b>想看你机器上的真实绝对路径？</b>终端跑 <code>npx stagefinch check</code>，
       它会打印本机实际解析出的每个路径、权限位、以及连接令牌是否就位（不会打印令牌本身）。
     </div>
 
@@ -220,16 +220,16 @@
         <div class="k">怎么更新</div>
         <div class="v">
           商店装的扩展：Chrome 自动更新。<br />
-          本机组件：同主版本更新会在后台自动预装（下次重连 MCP 生效），也可随时手动跑 <code>npx @liang-hz/agent-in-chrome@latest update</code>。
+          本机组件：同主版本更新会在后台自动预装（下次重连 MCP 生效），也可随时手动跑 <code>npx stagefinch@latest update</code>。
           <div style="margin-top: 8px; font-weight: 600">跨主版本不自动覆盖；设 <code>AGENT_IN_CHROME_NO_AUTO_UPDATE=1</code> 可随时关闭自动更新。</div>
         </div>
       </div>
     </div>
     <div class="links">
-      <a href="https://github.com/Liang-HZ/agent-in-chrome" target="_blank">源码仓库 ↗</a>
-      <a href="https://agent-in-chrome.liangai.org/privacy" target="_blank">完整隐私政策 ↗</a>
-      <a href="https://github.com/Liang-HZ/agent-in-chrome/releases" target="_blank">更新说明 / Releases ↗</a>
-      <a href="https://github.com/Liang-HZ/agent-in-chrome/issues" target="_blank">报告问题 ↗</a>
+      <a href="https://github.com/Liang-HZ/stagefinch" target="_blank">源码仓库 ↗</a>
+      <a href="https://stagefinch.dev/privacy" target="_blank">完整隐私政策 ↗</a>
+      <a href="https://github.com/Liang-HZ/stagefinch/releases" target="_blank">更新说明 / Releases ↗</a>
+      <a href="https://github.com/Liang-HZ/stagefinch/issues" target="_blank">报告问题 ↗</a>
     </div>
     <p class="muted" style="margin-top: 14px; font-size: 12px">Apache-2.0，全部开源可审计。 · by Liang ·
       <a href="https://liangai.org" target="_blank">liangai.org</a></p>

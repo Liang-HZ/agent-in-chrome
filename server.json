@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.Liang-HZ/agent-in-chrome",
-  "title": "Agent in Chrome",
-  "description": "Local MCP bridge connecting AI coding agents to your real signed-in Chrome browser.",
-  "websiteUrl": "https://agent-in-chrome.liangai.org",
+  "name": "io.github.Liang-HZ/stagefinch",
+  "title": "Stagefinch",
+  "description": "Stagefinch: Local MCP bridge connecting AI coding agents to your real signed-in Chrome browser.",
+  "websiteUrl": "https://stagefinch.dev",
   "repository": {
-    "url": "https://github.com/Liang-HZ/agent-in-chrome",
+    "url": "https://github.com/Liang-HZ/stagefinch",
     "source": "github"
   },
-  "version": "0.60.0",
+  "version": "0.61.0",
   "icons": [
     {
-      "src": "https://agent-in-chrome.liangai.org/icon-512.png",
+      "src": "https://stagefinch.dev/icon-512.png",
       "mimeType": "image/png",
       "sizes": ["512x512"]
     }
@@ -19,8 +19,8 @@
   "packages": [
     {
       "registryType": "npm",
-      "identifier": "@liang-hz/agent-in-chrome",
-      "version": "0.60.0",
+      "identifier": "stagefinch",
+      "version": "0.61.0",
       "transport": {
         "type": "stdio"
       }

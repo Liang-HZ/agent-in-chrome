@@ -8,6 +8,7 @@ import fs from "node:fs";
 
 import { isNewer, cleanVersion, UPDATE_CMD, BIN, PKG, REGISTRY, createUpdateNotice } from "../mcp/update-notice.mjs";
 import {
+  DATA_DIR_SUBDIR,
   runUpdate,
   execArgs,
   passthroughFlags,
@@ -66,11 +67,11 @@ check("洗出来的东西不含空白和引号", ["9.9.9 x", "1.2.3;rm -rf /", "
 console.log("\n\x1b[1m下发给 npm 的参数\x1b[0m");
 {
   const a = execArgs("0.56.0", []);
-  check("用 --package 指定精确版本，不是 @latest", a.includes("--package=@liang-hz/agent-in-chrome@0.56.0") && !a.some((x) => /@latest/.test(x)), a.join(" "));
+  check("用 --package 指定精确版本，不是 @latest", a.includes("--package=stagefinch@0.56.0") && !a.some((x) => /@latest/.test(x)), a.join(" "));
   check("带 --yes：不会停在 npx 的「要装吗」上等一个没人回的答案", a[1] === "--yes");
-  check("-- 之后是 bin 名（不带 scope），不是包名", a[a.indexOf("--") + 1] === BIN && a[a.indexOf("--") + 2] === "install");
-  check("--package= 给的是带 scope 的包名", a.some((x) => x === `--package=${PKG}@0.56.0`) && PKG !== BIN, a.join(" "));
-  check("提示语指向 update 子命令，且用的是包名", UPDATE_CMD === "npx @liang-hz/agent-in-chrome@latest update", UPDATE_CMD);
+  check("-- 之后是 bin 名（不带 scope）", a[a.indexOf("--") + 1] === BIN && a[a.indexOf("--") + 2] === "install");
+  check("--package= 给的是包名 stagefinch", a.some((x) => x === `--package=${PKG}@0.56.0`), a.join(" "));
+  check("提示语指向 update 子命令，且用的是包名", UPDATE_CMD === "npx stagefinch@latest update", UPDATE_CMD);
 }
 {
   check("--agents= 透传", execArgs("1.0.0", passthroughFlags(["--agents=claude-code,codex"])).includes("--agents=claude-code,codex"));
@@ -84,12 +85,12 @@ console.log("\n\x1b[1m包名 / bin 名 / registry 端点\x1b[0m");
 {
   const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
   check("update-notice 的 PKG 与 package.json 的 name 一致", PKG === pkgJson.name, `PKG=${PKG} package.json=${pkgJson.name}`);
-  check("PKG 是 scoped 包名", PKG.startsWith("@") && PKG.includes("/"), PKG);
+  check("PKG 是无 scope 的顶级包名 stagefinch", PKG === "stagefinch" && !PKG.includes("/"), PKG);
 
   const bins = Object.keys(pkgJson.bin || {});
-  check("package.json 只有一个 bin（npx 靠这条才能用包名调起不同名的 bin）", bins.length === 1, JSON.stringify(bins));
-  check("那个 bin 就是 BIN，且不带 scope", bins[0] === BIN && !BIN.includes("/"), `${bins[0]} vs ${BIN}`);
-  check("包名和 bin 名确实不同名（同名的话上面两条就是恒真的）", PKG !== BIN);
+  check("package.json 只有一个 bin（npx 单入口硬约束）", bins.length === 1, JSON.stringify(bins));
+  check("那个 bin 就是 BIN，且与包名一致不带 scope", bins[0] === BIN && BIN === PKG && !BIN.includes("/"), `${bins[0]} vs ${BIN}`);
+  check("数据目录子路径保持存量兼容（agent-in-chrome）", DATA_DIR_SUBDIR === "agent-in-chrome", DATA_DIR_SUBDIR);
 
   check("REGISTRY 指向 /<PKG>/latest", REGISTRY === `https://registry.npmjs.org/${PKG}/latest`, REGISTRY);
   const noticeSrc = fs.readFileSync(path.join(ROOT, "mcp", "update-notice.mjs"), "utf8");
@@ -175,11 +176,11 @@ console.log("\n\x1b[1mupdate：有新版\x1b[0m");
   check("起了两次子进程：装 + 核对", exec.calls.length === 2, `起了 ${exec.calls.length} 次`);
   const install = exec.calls[0];
   check("跑的是 npm", /^npm(\.cmd)?$/.test(install.cmd), install.cmd);
-  check("装的是精确版本号，不是 @latest", install.args.includes("--package=@liang-hz/agent-in-chrome@0.56.0"), install.args.join(" "));
+  check("装的是精确版本号，不是 @latest", install.args.includes("--package=stagefinch@0.56.0"), install.args.join(" "));
   check("--agents= 真的到了子进程的 argv 里", install.args.includes("--agents=codex"), install.args.join(" "));
   check("--yes 也到了", install.args.includes("--yes"));
   check("核对那一次问的是 --version 且捕获 stdout", exec.calls[1].args.includes("--version") && exec.calls[1].capture === true);
-  check("核对也钉在同一个精确版本上", exec.calls[1].args.includes("--package=@liang-hz/agent-in-chrome@0.56.0"));
+  check("核对也钉在同一个精确版本上", exec.calls[1].args.includes("--package=stagefinch@0.56.0"));
   check("提示了扩展侧要做什么", /chrome:\/\/extensions/.test(log.text()) && /商店/.test(log.text()), log.text());
   check("扩展路径不重复打印（安装器已经打过）", !/\.agent-in-chrome\/extension/.test(log.text()));
 }
@@ -189,7 +190,7 @@ console.log("\n\x1b[1mupdate：有新版\x1b[0m");
   await runUpdate({ current: "0.55.0", fetcher: async () => "0.56.0", exec, log, errLog: sink() });
   const afterInstall = exec.calls[0].args.slice(exec.calls[0].args.indexOf("install") + 1);
   check("没给旗标时 install 后面是空的（不会凭空替用户按 --yes）", afterInstall.length === 0, JSON.stringify(afterInstall));
-  check("要跑的命令逐字打给用户看了", /--package=@liang-hz\/agent-in-chrome@0\.56\.0/.test(log.text()), log.text());
+  check("要跑的命令逐字打给用户看了", /--package=stagefinch@0\.56\.0/.test(log.text()), log.text());
 }
 
 console.log("\n\x1b[1mupdate：子进程失败\x1b[0m");
@@ -201,7 +202,7 @@ console.log("\n\x1b[1mupdate：子进程失败\x1b[0m");
   check("退出码非 0，且就是子进程那个码", code === 7, `code=${code}`);
   check("只起了一次（装失败就不去核对了）", exec.calls.length === 1);
   check("原因原样透出来", /EACCES/.test(err.text()), err.text());
-  check("给了可以手抄重试的命令", /--package=@liang-hz\/agent-in-chrome@0\.56\.0/.test(err.text()), err.text());
+  check("给了可以手抄重试的命令", /--package=stagefinch@0\.56\.0/.test(err.text()), err.text());
 }
 {
   const exec = spyExec({ code: 127, stdout: "", stderr: "spawn npm ENOENT" });
@@ -305,8 +306,8 @@ console.log("\n\x1b[1m已装运行时版本读取（防 npx @latest update 误�
       "未安装时回退到 pkgVersion",
       resolveCurrentVersion({ pkgVersion: "0.58.0", dataDir: tmp, isGitCheckout: false }) === "0.58.0"
     );
-    fs.mkdirSync(path.join(tmp, BIN), { recursive: true });
-    fs.writeFileSync(path.join(tmp, BIN, "server.mjs"), 'const NAME = "agent-in-chrome";\nconst VERSION = "0.57.1";\n');
+    fs.mkdirSync(path.join(tmp, DATA_DIR_SUBDIR), { recursive: true });
+    fs.writeFileSync(path.join(tmp, DATA_DIR_SUBDIR, "server.mjs"), 'const NAME = "agent-in-chrome";\nconst VERSION = "0.57.1";\n');
     check("读出已装运行时的真实版本 0.57.1", readInstalledRuntimeVersion({ dataDir: tmp }) === "0.57.1");
     check(
       "npx @latest 拉到 0.58.0 时，resolveCurrentVersion 仍返回磁盘已装的 0.57.1",
@@ -353,7 +354,7 @@ console.log("\n\x1b[1m后台自动更新引擎（mcp/auto-update.mjs）\x1b[0m")
       check(
         "后台命令钉死精确版本且只传 --yes --no-agents（不动客户端配置）",
         spawned &&
-          spawned.args.includes("--package=@liang-hz/agent-in-chrome@0.58.0") &&
+          spawned.args.includes("--package=stagefinch@0.58.0") &&
           spawned.args.includes("--yes") &&
           spawned.args.includes("--no-agents"),
         JSON.stringify(spawned?.args)

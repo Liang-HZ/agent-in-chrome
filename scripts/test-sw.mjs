@@ -10127,7 +10127,7 @@ const focusEmuCalls = (st) => st.cdp.filter((c) => c.method === "Emulation.setFo
   const notFound = explain("Specified native messaging host not found.");
   check(
     "「host 未找到」指向 npx 重装，且**不**叫人重启 Chrome（实测配置是每次连接现读的）",
-    notFound.code === "not-found" && /npx @liang-hz\/agent-in-chrome@latest install/.test(notFound.fix) && /install\.mjs/.test(notFound.fix) && /重连/.test(notFound.fix) && /不用重启/.test(notFound.fix),
+    notFound.code === "not-found" && /npx stagefinch@latest install/.test(notFound.fix) && /install\.mjs/.test(notFound.fix) && /重连/.test(notFound.fix) && /不用重启/.test(notFound.fix),
     JSON.stringify(notFound)
   );
 
@@ -10140,7 +10140,7 @@ const focusEmuCalls = (st) => st.cdp.filter((c) => c.method === "Emulation.setFo
   );
   check(
     "「禁止访问」指向 npx 重装而不是仓库脚本（商店用户没有克隆仓库）",
-    /npx @liang-hz\/agent-in-chrome/.test(forbidden.fix) && !/scripts\/install\.mjs/.test(forbidden.fix),
+    /npx stagefinch/.test(forbidden.fix) && !/scripts\/install\.mjs/.test(forbidden.fix),
     JSON.stringify(forbidden)
   );
 
@@ -12101,11 +12101,13 @@ const askKeys = (st) => Object.keys(st.localStorage).filter((k) => k.startsWith(
   const srv = grab(read("../mcp/server.mjs"));
   const pkg = JSON.parse(read("../package.json")).version;
   const plug = JSON.parse(read("../.claude-plugin/plugin.json")).version;
+  const srvJson = JSON.parse(read("../server.json"));
   check("manifest.json 里有版本号", !!mf, String(mf));
   check("sw.js 的 VERSION 与 manifest 一致", sw === mf, `sw=${sw} manifest=${mf}`);
   check("server.mjs 的 VERSION 与 manifest 一致", srv === mf, `server=${srv} manifest=${mf}`);
   check("package.json 的版本与 manifest 一致", pkg === mf, `package=${pkg} manifest=${mf}`);
   check("plugin.json 的版本与 manifest 一致", plug === mf, `plugin=${plug} manifest=${mf}`);
+  check("server.json（含 packages[0]）的版本与 manifest 一致", srvJson.version === mf && srvJson.packages?.[0]?.version === mf, `server.json=${srvJson.version}/${srvJson.packages?.[0]?.version} manifest=${mf}`);
 }
 
 {

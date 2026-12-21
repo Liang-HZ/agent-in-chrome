@@ -2,7 +2,7 @@
 //
 // 同一个工具有两种敲法，取决于用户是怎么装的：
 //   · 仓库检出：`node scripts/borrow-login.mjs …`，直接跑树里那个文件
-//   · npm / npx 装的：走 bin 的子命令 `npx @liang-hz/agent-in-chrome borrow-login …`
+//   · npm / npx 装的：走 bin 的子命令 `npx stagefinch borrow-login …`
 //
 // 装出来的运行时是**扁平布局**（`~/.agent-in-chrome/agent-in-chrome/server.mjs`、
 // `<runtime>/cdp/…`），里面没有 `scripts/` 这个目录；npm 包里虽然有 `scripts/`，但它
@@ -13,8 +13,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// npm 上的包名。bin 名不带 scope，包名带——提示里出现的是包名（`npx <包名> <子命令>`）。
-export const PKG = "@liang-hz/agent-in-chrome";
+// npm 上的包名——提示里出现的是包名（`npx <包名> <子命令>`）。
+export const PKG = "stagefinch";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // 这棵树的根：仓库根 / npm 包根 / 扁平运行时目录，三种形态都是本模块的上一层。

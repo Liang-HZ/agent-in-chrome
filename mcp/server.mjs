@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Agent in Chrome — MCP server
+// Stagefinch — MCP server
 //
 // agent 用 stdio 起这个进程。它同时是 unix socket 的服主，native host 作为客户端连进来。
 //   agent  <--MCP/stdio-->  本进程  <--unix socket-->  native host  <--stdio-->  扩展  <--CDP-->  浏览器
@@ -51,7 +51,7 @@ import {
 import crypto from "node:crypto";
 
 const NAME = "agent-in-chrome";
-const VERSION = "0.60.0";
+const VERSION = "0.61.0";
 /** 本进程起来的时刻。CDP 模式下工具层就在本进程里，它也是「工具层代码的加载时刻」 */
 const PROCESS_STARTED_AT = Date.now();
 const SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -372,7 +372,7 @@ function notReadyMessage() {
     return "自启的浏览器还没就绪（冷启动约 1~2s），稍等重试。";
   }
   return (
-    "浏览器没连上。检查：① Chrome 是否在运行 ② chrome://extensions 里 Agent in Chrome 是否已启用 " +
+    "浏览器没连上。检查：① Chrome 是否在运行 ② chrome://extensions 里 Stagefinch 是否已启用 " +
     "③ 点扩展图标看弹窗里的断开原因。" +
     "如果是刚装完/刚改完配置：扩展每 30 秒自动重连一次，等一下重试即可；" +
     "想立刻生效就点扩展图标 →「重连」。**不需要重启 Chrome，也不需要重启 agent。**" +
@@ -1194,7 +1194,7 @@ function versionMismatchNotice() {
   return (
     `（提示：Chrome 扩展是 v${ext}，本机组件是 v${VERSION}，版本不一致——个别工具的行为或参数可能对不上。` +
     `转告用户：手动加载的扩展去 chrome://extensions 点刷新；商店版等商店自动更新；` +
-    `本机组件跑 npx @liang-hz/agent-in-chrome@latest install。）`
+    `本机组件跑 npx stagefinch@latest install。）`
   );
 }
 
@@ -1261,7 +1261,7 @@ const SENSITIVE_PATTERNS = [
   [/(^|\/)\.aws\//i, "AWS 凭据目录"],
   [/(^|\/)\.kube\//i, "Kubernetes 凭据目录"],
   [/(^|\/)\.docker\/config\.json$/i, "Docker 登录凭据"],
-  [/(^|\/)\.agent-in-chrome\//i, "Agent in Chrome 数据目录（含导出的 cookies）"],
+  [/(^|\/)\.agent-in-chrome\//i, "Stagefinch 数据目录（含导出的 cookies）"],
   [/(^|\/)\.claude(\/|\.json$)/i, "Claude 配置（含凭据）"],
   [/(^|\/)Library\/Keychains\//i, "macOS 钥匙串"],
   [/(^|\/)\.env(\.[\w-]+)?$/i, "环境变量文件（通常含密钥）"],
@@ -2728,7 +2728,7 @@ function initConfig() {
 /* 被关掉的工具被调用时说什么：报「这个工具已被用户关掉」而不是「未知工具」，并把现在还能用的工具名单一次给全。 */
 function disabledHint(name) {
   const on = TOOLS.filter((t) => VISIBLE.has(t.name)).map((t) => t.name);
-  return `${name} 已被用户在 Agent in Chrome 的设置里关掉了（不是不存在，重试不会回来）。当前可用的工具：${on.join("、")}。`;
+  return `${name} 已被用户在 Stagefinch 的设置里关掉了（不是不存在，重试不会回来）。当前可用的工具：${on.join("、")}。`;
 }
 
 function guardSecretResult(name, data, rawArgs) {
@@ -2899,7 +2899,7 @@ const SERVER_INFO = {
   name: NAME,
   version: VERSION,
   description: "让 AI agent 操作你已经登录的那个 Chrome，而不是另起一个空白浏览器",
-  websiteUrl: "https://agent-in-chrome.liangai.org",
+  websiteUrl: "https://stagefinch.dev",
 };
 
 /*
@@ -3190,8 +3190,8 @@ const WRITE_DENY = [
   [/(^|\/)\.(zshrc|zshenv|zprofile|bashrc|bash_profile|profile|bash_login|inputrc)$/i, "shell 启动文件（下次开终端即执行）"],
   [/(^|\/)\.(zsh|bash)?_?(aliases|functions)$/i, "shell 别名/函数定义"],
   [/(^|\/)\.claude(\/|\.json$)/i, "Claude 配置（hooks 会被直接执行）"],
-  [/(^|\/)\.agent-in-chrome\/agent-in-chrome\//i, "Agent in Chrome 运行时代码（下次启动即执行）"],
-  [/(^|\/)\.agent-in-chrome\/(token|config\.json)$/i, "Agent in Chrome 的令牌/工具配置"],
+  [/(^|\/)\.agent-in-chrome\/agent-in-chrome\//i, "Stagefinch 运行时代码（下次启动即执行）"],
+  [/(^|\/)\.agent-in-chrome\/(token|config\.json)$/i, "Stagefinch 的令牌/工具配置"],
   [/(^|\/)Library\/(LaunchAgents|LaunchDaemons)\//i, "登录项（开机即执行）"],
   [/(^|\/)\.config\/(systemd|autostart)\//i, "开机自启配置"],
   [/\/Start Menu\/Programs\/Startup\//i, "Windows 启动目录（登录即执行）"],

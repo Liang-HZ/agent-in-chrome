@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   publish:
-    if: github.repository == 'Liang-HZ/agent-in-chrome'
+    if: github.repository == 'Liang-HZ/stagefinch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

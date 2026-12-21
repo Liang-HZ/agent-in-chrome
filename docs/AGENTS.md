@@ -1,6 +1,6 @@
 # 各 agent 的 MCP 配置（安装器写入的内容）
 
-> 安装器（`npx @liang-hz/agent-in-chrome install`）会自动写好这一切，**正常情况下你不需要读这个文件**。
+> 安装器（`npx stagefinch install`）会自动写好这一切，**正常情况下你不需要读这个文件**。
 > 它存在的用途：核对安装器到底写了什么、或在不能跑安装器的环境里手动登记。
 > 从 [README](../README.md) 挪出来，免得 19 家客户端的配置路径挡在快速开始的正路上。
 
@@ -114,6 +114,6 @@ command = "node"
 args = ["<RUNTIME>/server.mjs"]
 ```
 
-**其他 MCP 客户端**：任意 stdio 配置指向 `node <RUNTIME>/server.mjs` 即可；不想依赖固定安装路径的话，命令也可以用 `npx -y @liang-hz/agent-in-chrome serve`。
+**其他 MCP 客户端**：任意 stdio 配置指向 `node <RUNTIME>/server.mjs` 即可；不想依赖固定安装路径的话，命令也可以用 `npx -y stagefinch serve`。
 
-不想手抄的话，让安装器把本机的精确配置吐出来：`npx @liang-hz/agent-in-chrome check --print-config=json|toml|claude-cli`（`json` 是默认值，可省略 `=json`；`toml` 给 Codex 那种 `[mcp_servers.*]` 形状；`claude-cli` 直接给一条 `claude mcp add` 命令）。stdout 只有配置本身，可以直接喂 `jq`，也可以让 agent 照着改写成那家客户端自己的 schema——这条路径一个字节都不写盘。
+不想手抄的话，让安装器把本机的精确配置吐出来：`npx stagefinch check --print-config=json|toml|claude-cli`（`json` 是默认值，可省略 `=json`；`toml` 给 Codex 那种 `[mcp_servers.*]` 形状；`claude-cli` 直接给一条 `claude mcp add` 命令）。stdout 只有配置本身，可以直接喂 `jq`，也可以让 agent 照着改写成那家客户端自己的 schema——这条路径一个字节都不写盘。

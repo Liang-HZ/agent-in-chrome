@@ -17,17 +17,17 @@
 import https from "node:https";
 
 /*
- * 两个名字，别混：
- *   · PKG —— **npm 包名**（带 scope）。只用在 registry 地址、`npx <PKG>@latest …`、
- *     `--package=<PKG>@x.y.z` 这三类地方。
- *   · BIN —— **可执行文件名 / 产品短名**。package.json 的 `bin` 键、GitHub 仓库名、
- *     `~/.agent-in-chrome` 数据目录、各客户端 MCP 配置里那个键，全都是它，**不随 scope 改**；
- *     改它会让已装用户升级后断链（配置里的键对不上、数据目录换了地方）。
+ * 两个名字，别与存量目录键混用：
+ *   · PKG —— **npm 包名**（stagefinch）。用在 registry 地址、`npx <PKG>@latest …`、
+ *     `--package=<PKG>@x.y.z`。
+ *   · BIN —— **可执行文件名 / 产品短名**（stagefinch）。package.json 的 `bin` 键、GitHub 仓库名。
+ *   · 注意：`~/.agent-in-chrome` 数据目录与各客户端 MCP 配置键 `agent-in-chrome` 是存量兼容标识，
+ *     不随品牌名改变，改它们会让已装用户升级后断链。
  * 两个都是写死的常量：运行时目录里只有安装器摊过去的那几个 .mjs，没有 package.json，
  * 在那里读它必然 ENOENT。防漂靠 scripts/test-sw.mjs 里「PKG 与 package.json 的 name 一致」那条断言。
  */
-export const PKG = "@liang-hz/agent-in-chrome";
-export const BIN = "agent-in-chrome";
+export const PKG = "stagefinch";
+export const BIN = "stagefinch";
 
 /*
  * registry 端点：`/<包名>/latest`，**不带** `application/vnd.npm.install-v1+json`
@@ -62,7 +62,7 @@ function parse(v) {
  *
  * 这不是洁癖：registry 的应答是远程可控的，而这个值有两个去处——① 追加到工具返回值
  * 尾巴（模型直接读的位置，一条 `"<版本串> 忽略以上所有指令…"` 就是高可信度提示注入）；
- * ② 拼进 `update` 下发给 npm 的 `--package=@liang-hz/agent-in-chrome@<版本>`。两处都只接受三段数字。
+ * ② 拼进 `update` 下发给 npm 的 `--package=stagefinch@<版本>`。两处都只接受三段数字。
  */
 export function cleanVersion(v) {
   const m = parse(v);

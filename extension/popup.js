@@ -459,10 +459,10 @@ function render(s) {
         return b;
       };
       acts.append(
-        copyBtn("复制安装命令", "npx @liang-hz/agent-in-chrome@latest install"),
+        copyBtn("复制安装命令", "npx stagefinch@latest install"),
         copyBtn(
           "复制给 Agent 的指令",
-          "帮我安装 Agent in Chrome，按 https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md 执行"
+          "帮我安装 Stagefinch，按 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md 执行"
         )
       );
       const guide = document.createElement("a");
@@ -514,7 +514,7 @@ function refresh() {
   const { latest, hasUpdate, channel } = await window.aicUpdateCheck.check(current);
   if (!hasUpdate) return;
   const a = document.createElement("a");
-  a.href = "https://github.com/Liang-HZ/agent-in-chrome/releases";
+  a.href = "https://github.com/Liang-HZ/stagefinch/releases";
   a.target = "_blank";
   a.textContent = `新版 ${latest} →`;
   a.title =

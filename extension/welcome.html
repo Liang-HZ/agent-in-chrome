@@ -1,7 +1,7 @@
 <!doctype html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Agent in Chrome</title>
+<title>Stagefinch</title>
 <!-- 首次安装自动弹出的极简 3 步交互向导：
      Step 1 实时感应 chrome.action.getUserSettings().isOnToolbar，钉上工具栏自动推进；
      Step 2 实时感应 nativeInstalled / connected，装完连上自动推进；
@@ -499,7 +499,7 @@
 <header>
   <div class="brand">
     <img src="icons/icon-48.png" alt="" />
-    <span>Agent in Chrome</span>
+    <span>Stagefinch</span>
   </div>
   <button class="lang-btn" id="langToggle" type="button">English</button>
 </header>
@@ -524,7 +524,7 @@
 
   <section class="stage" id="step1">
     <div class="eyebrow" id="s1Eyebrow">STEP 1 OF 3 · 10 秒完成</div>
-    <h1 id="s1Title">把 Agent in Chrome 固定到工具栏</h1>
+    <h1 id="s1Title">把 Stagefinch 固定到工具栏</h1>
     <p class="desc" id="s1Desc">固定后随时可以查看哪个 AI 正在接管页面，或一键收回控制权。点击 Chrome 右上角的拼图图标，再点图钉即可自动进入下一步。</p>
 
     <div class="chrome-demo" aria-hidden="true">
@@ -542,7 +542,7 @@
         <div class="menu-row">
           <div class="menu-left">
             <img src="icons/icon-48.png" alt="" />
-            <span>Agent in Chrome</span>
+            <span>Stagefinch</span>
           </div>
           <span class="pin-chip">
             <svg viewBox="0 0 24 24" fill="currentColor"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>
@@ -582,7 +582,7 @@
 
     <div id="paneAgent">
       <div class="cmd-card">
-        <code class="cmd-code" id="agentCmd">帮我安装 Agent in Chrome，按 https://raw.githubusercontent.com/Liang-HZ/agent-in-chrome/main/AGENT_INSTALL.md 执行</code>
+        <code class="cmd-code" id="agentCmd">帮我安装 Stagefinch，按 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md 执行</code>
         <button class="btn-primary" id="copyAgent" type="button">复制</button>
       </div>
       <p class="hint" id="agentHint">直接发给 Claude Code、Cursor、Windsurf、Codex、Antigravity、Gemini CLI 等任意 AI 客户端，它会替你完成安装、注册 MCP 并配置 Skill。</p>
@@ -590,7 +590,7 @@
 
     <div id="paneCli" hidden>
       <div class="cmd-card">
-        <code class="cmd-code" id="cliCmd">npx @liang-hz/agent-in-chrome@latest install</code>
+        <code class="cmd-code" id="cliCmd">npx stagefinch@latest install</code>
         <button class="btn-primary" id="copyCli" type="button">复制</button>
       </div>
       <p class="hint" id="cliHint">需要 Node.js 18+。自动写入 native host、注册本机已装的 19 家客户端并同步 Skill（改前自动备份、全部可逆）。</p>
@@ -656,9 +656,9 @@
 </main>
 
 <footer>
-  <a href="https://agent-in-chrome.liangai.org" target="_blank" id="linkHome">官网文档</a>
+  <a href="https://stagefinch.dev" target="_blank" id="linkHome">官网文档</a>
   <span>·</span>
-  <a href="https://github.com/Liang-HZ/agent-in-chrome" target="_blank">GitHub</a>
+  <a href="https://github.com/Liang-HZ/stagefinch" target="_blank">GitHub</a>
   <span>·</span>
   <a href="about.html" target="_blank" id="linkAbout">隐私与本机位置</a>
   <span>·</span>

@@ -1,4 +1,4 @@
-// Agent in Chrome — 配置真源：~/.agent-in-chrome/config.json。三个读者（扩展 sw.js、
+// Stagefinch — 配置真源：~/.agent-in-chrome/config.json。三个读者（扩展 sw.js、
 // MCP server 本进程、安装器 / CLI）互相读不到对方的内存，权威因此放在一个三方都能直接读、
 // 且不依赖谁在线的文件里；内存里的都是缓存，文件说了算。两条铁律：
 //   1. **坏配置一律失败关闭**——保住上一份好的，绝不回落成默认值：默认值比用户的设置

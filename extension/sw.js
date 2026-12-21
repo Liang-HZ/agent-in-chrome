@@ -1,4 +1,4 @@
-// Agent in Chrome — service worker
+// Stagefinch — service worker
 //
 // 三件事：
 //   1. 维持一条到 native host 的 stdio 通道（MV3 SW 会被杀，所以要能自愈）
@@ -9,7 +9,7 @@
 // 所有 browser_* 工具的实现都在这个文件里（工具表见 TOOLS）。
 
 const HOST_NAME = "org.liangai.agent_in_chrome";
-const VERSION = "0.60.0";
+const VERSION = "0.61.0";
 /* 这个 service worker 实例是什么时候起来的（= 磁盘上的代码是什么时候读进来的），见 hello */
 const SW_BOOTED_AT = Date.now();
 /* agent 开的标签页统一收进这一组，跟用户自己的标签页视觉隔离 */
@@ -847,7 +847,7 @@ function explainDisconnect(raw) {
       code: "forbidden",
       raw: s,
       why: `host 配置里的扩展 ID 与本扩展不匹配（本扩展的实际 ID：${myId}）`,
-      fix: "跑 npx @liang-hz/agent-in-chrome@latest install 重装（会把已知扩展 ID 都写进 host 配置）；装完不用重启 Chrome，扩展 30 秒内自动重连。若重装后仍不匹配，把上面的实际 ID 报给 https://github.com/Liang-HZ/agent-in-chrome/issues",
+      fix: "跑 npx stagefinch@latest install 重装（会把已知扩展 ID 都写进 host 配置）；装完不用重启 Chrome，扩展 30 秒内自动重连。若重装后仍不匹配，把上面的实际 ID 报给 https://github.com/Liang-HZ/stagefinch/issues",
     };
   }
   if (/not found|no such native/i.test(s)) {
@@ -855,7 +855,7 @@ function explainDisconnect(raw) {
       code: "not-found",
       raw: s,
       why: "找不到 native host 配置",
-      fix: "在终端里跑 npx @liang-hz/agent-in-chrome@latest install 装上本机组件，或把下面的指令发给你的 AI agent 代劳（git 克隆用户跑 node scripts/install.mjs）。不用重启 Chrome——装完 30 秒内自动重连，点「立即重连」即时生效",
+      fix: "在终端里跑 npx stagefinch@latest install 装上本机组件，或把下面的指令发给你的 AI agent 代劳（git 克隆用户跑 node scripts/install.mjs）。不用重启 Chrome——装完 30 秒内自动重连，点「立即重连」即时生效",
     };
   }
   if (/exited|crashed|Native host has exited/i.test(s)) {
@@ -950,7 +950,7 @@ function hostConfig(msg) {
     if (!send({ ...msg, id })) return resolve({ ok: false, error: "未连接到本机组件，先点「重新连接」" });
     const t = setTimeout(() => {
       cfgPending.delete(id);
-      resolve({ ok: false, error: "本机组件没有响应（可能是旧版本，跑一次 npx @liang-hz/agent-in-chrome update 更新）" });
+      resolve({ ok: false, error: "本机组件没有响应（可能是旧版本，跑一次 npx stagefinch update 更新）" });
     }, 3000);
     cfgPending.set(id, (r) => {
       clearTimeout(t);

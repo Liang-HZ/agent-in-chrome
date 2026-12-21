@@ -3,7 +3,7 @@
 //
 // 两种装法各有各的敲法，两条都是一等入口：
 //   git 检出：  node scripts/borrow-login.mjs --domains github.com
-//   npm / npx： npx @liang-hz/agent-in-chrome borrow-login --domains github.com
+//   npm / npx： npx stagefinch borrow-login --domains github.com
 // （npm 装出来的运行时是扁平布局，没有 `scripts/` 这个目录可敲；bin 的子命令在包内
 //  解析路径，`scripts/` 与 `mcp/` 的相对位置在包里和在仓库里是一样的。）
 //
@@ -426,7 +426,7 @@ const HELP = `把指定域的登录态从你自己那个 Chrome 借给隔离实�
   --headed                隔离实例开有头窗口（默认 headless）
   -h, --help              这份说明
 
-前提：你的 Chrome 开着、Agent in Chrome 扩展已启用（${checkCmd()}）。
+前提：你的 Chrome 开着、Stagefinch 扩展已启用（${checkCmd()}）。
 `;
 
 const ok = (s) => console.log(`  \x1b[32m✓\x1b[0m ${s}`);
@@ -685,7 +685,7 @@ function bridgeDownError(lastErr, stderr) {
   const tail = (stderr || "").trim().split("\n").slice(-6).join("\n");
   let hint =
     "排查顺序：\n" +
-    "  1. Chrome 在跑吗，chrome://extensions 里 Agent in Chrome 是否已启用\n" +
+    "  1. Chrome 在跑吗，chrome://extensions 里 Stagefinch 是否已启用\n" +
     "  2. 点扩展图标看弹窗里的断开原因，点一下「重新连接」\n" +
     `  3. ${checkCmd()}`;
   if (/桥接认证|认证失败|handshake/i.test(stderr || ""))

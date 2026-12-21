@@ -1,4 +1,4 @@
-// Agent in Chrome — 把 MCP server 注册进本机装着的各个 agent
+// Stagefinch — 把 MCP server 注册进本机装着的各个 agent
 //
 // 规矩，一条都不省：
 //   - 探测 = 配置目录/文件真实存在（Claude Code 另认 PATH 上的 claude 二进制）。

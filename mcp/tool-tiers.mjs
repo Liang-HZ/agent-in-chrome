@@ -1,4 +1,4 @@
-// Agent in Chrome — 工具档位表
+// Stagefinch — 工具档位表
 // 两档：observe ⊂ full。TOOL_TIER 按工具名把每个工具归档；另有两张参数级提档登记表
 // （REVEAL_REQUIRES_FULL / PARAM_REQUIRES_FULL）。server 据此过滤 tools/list 与每次调用。
 // 归档判据只有一句话：**这个工具能不能替用户做出他没同意的事，或者交出他的凭据？**

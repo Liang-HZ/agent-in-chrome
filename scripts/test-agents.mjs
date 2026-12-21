@@ -424,7 +424,7 @@ const deskCfg = (home) => JSON.parse(fs.readFileSync(path.join(home, DESK_REL), 
 
 console.log("\n\x1b[1mDeepSeek Harness：cordis.patch.yml 的整块手术\x1b[0m");
 {
-  const MARKER = "# 由 agent-in-chrome 安装器管理（卸载：npx @liang-hz/agent-in-chrome uninstall）";
+  const MARKER = "# 由 agent-in-chrome 安装器管理（卸载：npx stagefinch uninstall）";
   const REL = ".dsh/profiles/web/cordis.patch.yml";
   const PROFILE_PKG = [".dsh/profiles/web/package.json", JSON.stringify({ name: "dsh-profile-web", private: true, dsh: { profile: { bundles: ["@deepseek-ai/dsh-base"] } } })];
   const LAUNCHER = path.join(ROOT, "bin", "agent-in-chrome.mjs");
@@ -1034,9 +1034,10 @@ if (process.platform !== "win32") {
   const localBin = path.join(home, ".local", "bin");
   fs.mkdirSync(localBin, { recursive: true });
   const wrapPath = path.join(localBin, "agent-in-chrome");
+  const sfWrapPath = path.join(localBin, "stagefinch");
 
   const r1 = runInstaller(["--yes", "--no-agents"], home);
-  check("P1-5: ~/.local/bin 存在时自动写入受管包装器", r1.status === 0 && fs.existsSync(wrapPath), r1.out.slice(-240));
+  check("P1-5: ~/.local/bin 存在时自动写入受管包装器（agent-in-chrome + stagefinch）", r1.status === 0 && fs.existsSync(wrapPath) && fs.existsSync(sfWrapPath), r1.out.slice(-240));
   const content = fs.existsSync(wrapPath) ? fs.readFileSync(wrapPath, "utf8") : "";
   check("P1-5: 包装器含受管标记与可执行权限", content.includes("# agent-in-chrome-managed-cli") && ((fs.statSync(wrapPath).mode & 0o111) !== 0), content);
 
@@ -1049,7 +1050,7 @@ if (process.platform !== "win32") {
   fs.chmodSync(wrapPath, 0o755);
 
   const un = runInstaller(["--uninstall"], home);
-  check("P1-5: --uninstall 只清带受管标记的包装器", un.status === 0 && !fs.existsSync(wrapPath), un.out.slice(-240));
+  check("P1-5: --uninstall 只清带受管标记的包装器", un.status === 0 && !fs.existsSync(wrapPath) && !fs.existsSync(sfWrapPath), un.out.slice(-240));
 
   fs.writeFileSync(wrapPath, "#!/bin/sh\necho custom\n");
   runInstaller(["--yes", "--no-agents"], home);
@@ -1103,7 +1104,7 @@ if (process.platform !== "win32") {
   const claudeLink = path.join(home, ".claude", "skills", "agent-in-chrome");
   const cursorLink = path.join(home, ".cursor", "skills", "agent-in-chrome");
   check("检测到 ~/.claude 与 ~/.cursor 时自动链接 skill", r1.status === 0 && fs.lstatSync(claudeLink).isSymbolicLink() && fs.lstatSync(cursorLink).isSymbolicLink(), r1.out.slice(-400));
-  check("未装 Chrome 扩展时安装引导指向 Chrome 应用商店", r1.out.includes("https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml"), r1.out.slice(-500));
+  check("未装 Chrome 扩展时安装引导指向 Chrome 应用商店", r1.out.includes("https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml"), r1.out.slice(-500));
   check("非本安装器托管的自定义 skill 绝不覆盖", fs.readFileSync(path.join(customSkill, "SKILL.md"), "utf8") === "custom-user-skill");
 
   const chromeBase =

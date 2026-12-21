@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "Agent in Chrome",
+    "message": "Stagefinch：ローカル AI ブラウザ MCP",
     "description": "Extension title shown in Chrome Web Store (Japanese)."
   },
   "extDescription": {
-    "message": "ローカル AI ブラウザ MCP ブリッジ：Claude Code、Cursor、Codex などの AI をログイン済みの Chrome に接続。自動化・通信解析対応、テレメトリなし。",
+    "message": "Claude Code、Cursor、Codex などの AI エージェントをログイン済みの Chrome に直接接続する完全ローカル MCP ブリッジ。オープンソース・テレメトリゼロ。",
     "description": "Extension summary shown in Chrome and Chrome Web Store (Japanese)."
   }
 }

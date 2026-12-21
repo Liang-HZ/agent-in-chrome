@@ -1,5 +1,5 @@
 ---
-description: 安装 / 配置 / 排障 Agent in Chrome：装到本机、接到某个 agent 客户端、装不上时定位
+description: 安装 / 配置 / 排障 Stagefinch：装到本机、接到某个 agent 客户端、装不上时定位
 ---
 
 按 `install-agent-in-chrome` 这个 skill 执行。
@@ -12,7 +12,7 @@ description: 安装 / 配置 / 排障 Agent in Chrome：装到本机、接到某
 
 - 没说清要装到哪 → 先跑 skill 的第 0 步探环境，再问他要接哪个客户端。
 - 点名了一个安装器已收录的客户端 → 走主流程（install → 扩展 → 重连 → `browser_status` 验证 → 收口报告）。
-- 点名的客户端不在 `npx @liang-hz/agent-in-chrome check` 的清单里 → 走 skill 的「分支 A：安装器没收录这个客户端」。
+- 点名的客户端不在 `npx stagefinch check` 的清单里 → 走 skill 的「分支 A：安装器没收录这个客户端」。
 - 已经装过、说不通/连不上 → 走「分支 B：排障」，先拿数据再下结论。
 
 硬规则（skill 里写全了，这里只重复最容易被跳过的三条）：

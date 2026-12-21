@@ -1,24 +1,24 @@
 # 隐私说明 / Privacy
 
-> 最后更新：2026-08-19。本文描述 Agent in Chrome 实际读写的每一样东西和精确位置。
+> 最后更新：2026-12-21。本文描述 Stagefinch（原名 Agent in Chrome）实际读写的每一样东西和精确位置。
 > 代码全部开源，每一条都可以在源码里验证。English summary at the bottom.
 
 ## 一句话
 
-**你的数据不离开你的电脑。** Agent in Chrome 自身零网络出站——没有遥测、没有统计、没有崩溃上报、不连任何我们的服务器。它访问哪些网页，完全由你对你的 agent 下的指令决定。
+**你的数据不离开你的电脑。** Stagefinch 自身零网络出站——没有遥测、没有统计、没有崩溃上报、不连任何我们的服务器。它访问哪些网页，完全由你对你的 agent 下的指令决定。
 
 ## 数据流
 
 ```
 你的 agent（Claude Code / Cursor / …）
   ↕ 本机进程间通信（stdio + unix socket，不出网卡）
-Agent in Chrome（MCP server + native host + 扩展）
+Stagefinch（MCP server + native host + 扩展）
   ↕ Chrome 调试协议（本机）
 你的 Chrome
 ```
 
 产品自身唯一的「网络」活动是访问 `127.0.0.1`（本机 Chrome 的调试端口）。
-版本更新检查与后台同主版本自动更新（向 npm registry 问一次 `@liang-hz/agent-in-chrome` 的最新版本号并在有同主版本更新时后台同步本机运行时）是唯一的例外，且不携带任何本机信息。
+版本更新检查与后台同主版本自动更新（向 npm registry 问一次 `stagefinch` 的最新版本号并在有同主版本更新时后台同步本机运行时）是唯一的例外，且不携带任何本机信息。
 设 `AGENT_IN_CHROME_NO_AUTO_UPDATE=1` 可关闭自动更新（仅保留提示）；设 `AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1` 或在任何 CI 环境下完全不发版本检查请求、也不自动更新。
 
 ## 它在你本机写什么、写在哪
@@ -36,7 +36,7 @@ Agent in Chrome（MCP server + native host + 扩展）
 | 你的 agent 的 MCP 配置文件 | 一条 server 注册（写前自动备份原文件） | 卸载时移除 |
 | CLI 模式：`~/.agent-in-chrome/agent-in-chrome/cli-profile/` | 一个专用 Chrome profile（该模式下浏览的历史、cookie、缓存） | 你可随时整目录删除 |
 
-安装器在动手前会列出将要写入的每个路径；`npx @liang-hz/agent-in-chrome check` 随时可以看当前装了什么、在哪。
+安装器在动手前会列出将要写入的每个路径；`npx stagefinch check` 随时可以看当前装了什么、在哪。
 
 ## 它读什么
 
@@ -84,4 +84,4 @@ Agent in Chrome（MCP server + native host + 扩展）
 
 ## English summary
 
-Agent in Chrome makes **zero network calls of its own** — no telemetry, no analytics, no crash reporting. All traffic is local IPC (stdio, unix sockets, localhost CDP). The only optional exception is querying the npm registry for the latest version (and background same-major runtime updates when enabled), which carries no local data and can be disabled (`AGENT_IN_CHROME_NO_AUTO_UPDATE=1` disables auto-install; `AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1` or CI disables all update checks). Everything it writes lives under `~/.agent-in-chrome/` with restrictive permissions (cookie exports `0600`, traces auto-pruned). Credential values are redacted at every exit, by two complementary tests — *what the field is called* and *what the value looks like*: passwords, card numbers, CVV, SMS codes, `type=hidden` fields (CSRF tokens, OAuth `state`/`code`) and credential-marked contenteditable regions never appear in page-reading results; credential request/response **headers and bodies** (JWTs, `access_token`, `refresh_token`, `client_secret`, OAuth `code`) are masked in network results and in generated `curl` commands; typed text is logged as length only; cookie exports return a file path, not plaintext. Pass `revealSecrets:true` when you genuinely need the original. Deliberate limit: opaque-looking blobs (hashes, ids, base64 images) are *not* masked — over-redacting normal data is worse than not redacting it. The uninstaller removes everything it installed. Which websites the tool touches is decided entirely by the instructions you give your agent.
+Stagefinch makes **zero network calls of its own** — no telemetry, no analytics, no crash reporting. All traffic is local IPC (stdio, unix sockets, localhost CDP). The only optional exception is querying the npm registry for the latest version (and background same-major runtime updates when enabled), which carries no local data and can be disabled (`AGENT_IN_CHROME_NO_AUTO_UPDATE=1` disables auto-install; `AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1` or CI disables all update checks). Everything it writes lives under `~/.agent-in-chrome/` with restrictive permissions (cookie exports `0600`, traces auto-pruned). Credential values are redacted at every exit, by two complementary tests — *what the field is called* and *what the value looks like*: passwords, card numbers, CVV, SMS codes, `type=hidden` fields (CSRF tokens, OAuth `state`/`code`) and credential-marked contenteditable regions never appear in page-reading results; credential request/response **headers and bodies** (JWTs, `access_token`, `refresh_token`, `client_secret`, OAuth `code`) are masked in network results and in generated `curl` commands; typed text is logged as length only; cookie exports return a file path, not plaintext. Pass `revealSecrets:true` when you genuinely need the original. Deliberate limit: opaque-looking blobs (hashes, ids, base64 images) are *not* masked — over-redacting normal data is worse than not redacting it. The uninstaller removes everything it installed. Which websites the tool touches is decided entirely by the instructions you give your agent.

@@ -87,7 +87,7 @@ if (facts) {
   check("storeUrl 要么是 null 要么是商店链接（不许是空串这种半吊子）", facts.extension?.storeUrl === null || /^https:\/\/chromewebstore\.google\.com\/detail\//.test(facts.extension?.storeUrl || ""), String(facts.extension?.storeUrl));
   check("AGENT_INSTALL.md 存在且指向商店链接与 npx 安装器", (() => {
     const doc = fs.readFileSync(path.join(ROOT, "AGENT_INSTALL.md"), "utf8");
-    return doc.includes("https://chromewebstore.google.com/detail/agent-in-chrome/menddiogpdbejmgoeikokenecambioml") && doc.includes("npx @liang-hz/agent-in-chrome@latest install --yes");
+    return doc.includes("https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml") && doc.includes("npx stagefinch@latest install --yes");
   })());
 
   check("nativeHost.name 是 host 清单里那个名字", facts.nativeHost?.name === "org.liangai.agent_in_chrome", facts.nativeHost?.name);

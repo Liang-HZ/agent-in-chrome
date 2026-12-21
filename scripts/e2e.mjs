@@ -3005,7 +3005,7 @@ if (process.platform === "win32") {
   const kToken = fs.readFileSync(path.join(K_HOME, ".agent-in-chrome", "token"), "utf8").trim();
   check("安装输出不含令牌内容", !out1.includes(kToken));
   check("动手前打出了每个被修改文件的绝对路径", out1.includes(KIMI) && out1.includes(CODEX) && out1.includes(DESK) && out1.includes(CLAUDE_JSON));
-  check("结尾给出通用的复制粘贴 JSON 片段", out1.includes(`"mcpServers"`) && out1.includes("npx -y @liang-hz/agent-in-chrome serve"));
+  check("结尾给出通用的复制粘贴 JSON 片段", out1.includes(`"mcpServers"`) && out1.includes("npx -y stagefinch serve"));
 
   const out2 = runInstaller([]);
   const codexText2 = fs.readFileSync(CODEX, "utf8");
@@ -3255,7 +3255,7 @@ console.log("\n\x1b[1mL3. 两种布局下 borrow-login / cli-browser 都跑得�
   const np = runIn(path.join(TMP, "npm"), [PKG_BIN, "borrow-login", "--status"], envFor("npm"));
   check("npm 布局：agent-in-chrome borrow-login --status 跑到底（不是 Cannot find module）", np.code === 0 && /借用账本/.test(np.stdout), `code=${np.code} ${(np.stderr || np.stdout).slice(-200)}`);
   const npHelp = runIn(path.join(TMP, "npm"), [PKG_BIN, "borrow-login", "--help"], envFor("npm"));
-  check("npm 布局：--help 给的是 npx 子命令，绝不叫人去敲 node scripts/…", /npx @liang-hz\/agent-in-chrome borrow-login --domains/.test(npHelp.stdout) && !/node scripts\//.test(npHelp.stdout), npHelp.stdout.slice(0, 200));
+  check("npm 布局：--help 给的是 npx 子命令，绝不叫人去敲 node scripts/…", /npx stagefinch borrow-login --domains/.test(npHelp.stdout) && !/node scripts\//.test(npHelp.stdout), npHelp.stdout.slice(0, 200));
   const npCli = runIn(path.join(TMP, "npm"), [PKG_BIN, "cli-browser", "--status"], envFor("npm"));
   check("npm 布局：cli-browser --status 也跑得起来（没在跑 → 退出码 1 + JSON）", npCli.code === 1 && /"running"/.test(npCli.stdout), `code=${npCli.code} ${(npCli.stderr || npCli.stdout).slice(-200)}`);
 

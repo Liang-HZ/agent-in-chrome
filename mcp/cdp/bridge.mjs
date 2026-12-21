@@ -32,7 +32,7 @@ export function extensionDir() {
     "找不到 extension/sw.js —— CLI 模式要把工具层 import 进来才能跑。\n" +
       `找过：${cands.filter(Boolean).join("、")}\n` +
       "从源码目录跑就没这个问题；装过的话补跑一次安装器把 extension/ 同步过去：\n" +
-      "  npx @liang-hz/agent-in-chrome@latest install（从 git 克隆跑的是 node scripts/install.mjs）"
+      "  npx stagefinch@latest install（从 git 克隆跑的是 node scripts/install.mjs）"
   );
 }
 

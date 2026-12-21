@@ -1,14 +1,14 @@
 {
-  "name": "@liang-hz/agent-in-chrome",
-  "mcpName": "io.github.Liang-HZ/agent-in-chrome",
-  "version": "0.60.0",
+  "name": "stagefinch",
+  "mcpName": "io.github.Liang-HZ/stagefinch",
+  "version": "0.61.0",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
     "node": ">=18"
   },
   "bin": {
-    "agent-in-chrome": "bin/agent-in-chrome.mjs"
+    "stagefinch": "bin/agent-in-chrome.mjs"
   },
   "files": [
     "bin/",
@@ -29,10 +29,12 @@
     "glama.json",
     "docs/CLI.md",
     "docs/AGENTS.md",
+    "docs/COMPARISON.md",
     "docs/client-compat.json"
   ],
-  "description": "Local MCP bridge connecting Claude Code, Cursor, Windsurf, Codex & AI agents to your real signed-in Chrome — open source, zero telemetry | 让 AI agent 操作你已登录的 Chrome",
+  "description": "Stagefinch: Local MCP bridge connecting Claude Code, Cursor, Windsurf, Codex & AI agents to your real signed-in Chrome — open source, zero telemetry | 让 AI agent 操作你已登录的 Chrome",
   "keywords": [
+    "stagefinch",
     "mcp",
     "model-context-protocol",
     "mcp-server",
@@ -54,10 +56,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Liang-HZ/agent-in-chrome.git"
+    "url": "git+https://github.com/Liang-HZ/stagefinch.git"
   },
-  "homepage": "https://agent-in-chrome.liangai.org",
-  "bugs": "https://github.com/Liang-HZ/agent-in-chrome/issues",
+  "homepage": "https://stagefinch.dev",
+  "bugs": "https://github.com/Liang-HZ/stagefinch/issues",
   "author": "Liang <liang@liangai.org> (https://liangai.org)",
   "scripts": {
     "install-plugin": "node scripts/install.mjs",
