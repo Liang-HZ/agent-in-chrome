@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "Agent in Chrome – 本機 AI 瀏覽器 MCP",
+    "message": "Agent in Chrome",
     "description": "Extension title shown in Chrome Web Store (Traditional Chinese)."
   },
   "extDescription": {
-    "message": "本機 MCP 橋接：讓 Claude Code、Cursor、Codex 等 AI agent 操作你已登入的 Chrome。支援自動化、抓包與除錯，開源零遙測。",
+    "message": "本機 AI 瀏覽器 MCP 橋接：讓 Claude Code、Cursor、Codex 等 AI agent 操作你已登入的 Chrome。支援自動化、抓包與除錯，開源零遙測。",
     "description": "Extension summary shown in Chrome and Chrome Web Store (Traditional Chinese)."
   }
 }

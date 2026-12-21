@@ -1,6 +1,7 @@
 {
   "name": "@liang-hz/agent-in-chrome",
-  "version": "0.59.0",
+  "mcpName": "io.github.Liang-HZ/agent-in-chrome",
+  "version": "0.60.0",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
@@ -24,6 +25,8 @@
     "NOTICE",
     "PRIVACY.md",
     ".ext-id.txt",
+    "server.json",
+    "glama.json",
     "docs/CLI.md",
     "docs/AGENTS.md",
     "docs/client-compat.json"

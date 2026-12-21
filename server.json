@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Liang-HZ/agent-in-chrome",
+  "title": "Agent in Chrome",
+  "description": "Local MCP bridge connecting AI coding agents to your real signed-in Chrome browser.",
+  "websiteUrl": "https://agent-in-chrome.liangai.org",
+  "repository": {
+    "url": "https://github.com/Liang-HZ/agent-in-chrome",
+    "source": "github"
+  },
+  "version": "0.60.0",
+  "icons": [
+    {
+      "src": "https://agent-in-chrome.liangai.org/icon-512.png",
+      "mimeType": "image/png",
+      "sizes": ["512x512"]
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@liang-hz/agent-in-chrome",
+      "version": "0.60.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
