@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Liang-HZ/stagefinch",
   "title": "Stagefinch",
-  "description": "Stagefinch: Local AI browser automation & Chrome MCP server connecting coding agents to your real signed-in Chrome.",
+  "description": "Stagefinch: Local AI browser automation & Chrome MCP server for your real signed-in Chrome.",
   "websiteUrl": "https://stagefinch.dev",
   "repository": {
     "url": "https://github.com/Liang-HZ/stagefinch",
