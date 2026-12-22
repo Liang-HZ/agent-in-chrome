@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "Stagefinch：本地 AI 浏览器 MCP 桥接",
+    "message": "Stagefinch：本地 AI 浏览器自动化与 MCP",
     "description": "Extension title shown in Chrome Web Store (Simplified Chinese)."
   },
   "extDescription": {
-    "message": "纯本地 Chrome MCP 桥接：让 Claude Code、Cursor、Codex 等 AI Agent 直接操作你已登录的真实 Chrome。支持自动化、抓包导出 cURL 与敏感字段脱敏，开源零遥测。",
+    "message": "纯本地 AI 浏览器自动化与 Chrome MCP 桥接：让 Claude Code、Cursor 等 AI 助手直接操作已登录的真实 Chrome，实现网页自动化点击填表、数据提取与抓包调试，开源零遥测。",
     "description": "Extension summary shown in Chrome and Chrome Web Store (Simplified Chinese)."
   }
 }

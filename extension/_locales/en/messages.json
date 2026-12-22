@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "Stagefinch: Browser MCP for Chrome",
+    "message": "Stagefinch: AI Browser Automation & MCP",
     "description": "Extension title shown in Chrome Web Store (English)."
   },
   "extDescription": {
-    "message": "Local MCP bridge connecting Claude Code, Cursor, Codex & AI agents to your real signed-in Chrome. Open source, zero telemetry.",
+    "message": "Local Chrome MCP & AI browser automation for Claude Code, Cursor & AI agents. Automate web tasks in your real signed-in Chrome.",
     "description": "Extension summary shown in Chrome and Chrome Web Store (English, <= 132 chars)."
   }
 }

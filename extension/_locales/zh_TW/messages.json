@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "Stagefinch：本機 AI 瀏覽器 MCP 橋接",
+    "message": "Stagefinch：本機 AI 瀏覽器自動化與 MCP",
     "description": "Extension title shown in Chrome Web Store (Traditional Chinese)."
   },
   "extDescription": {
-    "message": "純本機 Chrome MCP 橋接：讓 Claude Code、Cursor、Codex 等 AI Agent 直接操作你已登入的真實 Chrome。支援自動化、封包擷取與敏感欄位遮罩，開源零遙測。",
+    "message": "純本機 AI 瀏覽器自動化與 Chrome MCP 橋接：讓 Claude Code、Cursor 等 AI 助手直接操作已登入的真實 Chrome，支援網頁自動化點擊填表、資料擷取與封包除錯，開源零遙測。",
     "description": "Extension summary shown in Chrome and Chrome Web Store (Traditional Chinese)."
   }
 }

@@ -1,7 +1,7 @@
 {
   "name": "agent-in-chrome",
-  "version": "0.62.0",
-  "description": "让 AI agent 操作你已经登录的那个 Chrome 标签页，复用现有登录态，无需另起一个空白浏览器。",
+  "version": "0.62.1",
+  "description": "Stagefinch：纯本地 AI 浏览器自动化与 Chrome MCP 插件，让 AI Agent 直接操作已登录的真实 Chrome 标签页，复用现有登录态。",
   "author": {
     "name": "Liang",
     "email": "liang@liangai.org",

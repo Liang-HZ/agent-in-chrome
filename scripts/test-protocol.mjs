@@ -1049,7 +1049,7 @@ console.log("\n\x1b[1m14. OPT-4 & P0-1: 桥接回包捎带 page 零探针往返�
             proof: handshakeProof(token, "client", m.nonce, cnonce),
           }) + "\n"
         );
-        hConn.write(JSON.stringify({ type: "hello", role: "extension", version: "0.62.0" }) + "\n");
+        hConn.write(JSON.stringify({ type: "hello", role: "extension", version: "0.62.1" }) + "\n");
       } else if (m.type === "call") {
         if (m.tool === "status") {
           statusProbes++;

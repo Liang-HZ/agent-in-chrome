@@ -20,7 +20,7 @@ import { actTools } from "./sw/tools-act.js";
 import { debugTools } from "./sw/tools-debug.js";
 import { handleDebuggerEvent } from "./sw/network-and-redact.js";
 
-const VERSION = "0.62.0";
+const VERSION = "0.62.1";
 S.version = VERSION;
 
 const TOOLS = {
