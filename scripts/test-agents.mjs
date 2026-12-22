@@ -1125,6 +1125,82 @@ if (process.platform !== "win32") {
   fs.rmSync(home, { recursive: true, force: true });
 }
 
+console.log("\n\x1b[1mS3: 干净 HOME 安装器递归同步 extension/sw/* 与 mcp/* 并通过双模式冒烟\x1b[0m");
+{
+  const { spawnSync } = await import("node:child_process");
+  const { pathToFileURL } = await import("node:url");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "aic-s3-home-"));
+  SANDBOX_HOMES.push(home);
+  const chromeBase =
+    process.platform === "darwin"
+      ? path.join(home, "Library", "Application Support", "Google", "Chrome")
+      : path.join(home, ".config", "google-chrome");
+  fs.mkdirSync(chromeBase, { recursive: true });
+  const rt = path.join(home, ".agent-in-chrome", "agent-in-chrome");
+  const inst = runInstaller(["--yes", "--no-agents"], home);
+  check("S3: 干净 HOME 安装退出码 0", inst.status === 0, inst.out.slice(-400));
+
+  const swMods = fs.readdirSync(path.join(ROOT, "extension", "sw")).filter((f) => f.endsWith(".js")).sort();
+  const missingSw = swMods.filter((f) => !fs.existsSync(path.join(rt, "extension", "sw", f)));
+  check("S3: 运行时完整同步全部 extension/sw/*.js 子模块", swMods.length >= 10 && missingSw.length === 0, missingSw.join(", "));
+  const mcpMods = ["server.mjs", "bridge-owner-peer.mjs", "file-guards.mjs", "secret-gates.mjs", "batch.mjs", "tools-schema.mjs", "token.mjs", "config.mjs"];
+  const missingMcp = mcpMods.filter((f) => !fs.existsSync(path.join(rt, f)));
+  check("S3: 运行时完整同步全部拆分后的 mcp/*.mjs 子模块", missingMcp.length === 0, missingMcp.join(", "));
+
+  const swProbe = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+      const noop = () => ({ addListener() {}, removeListener() {} });
+      globalThis.chrome = {
+        runtime: { id: "s3-rt", onStartup: noop(), onInstalled: noop(), onMessage: noop(), connectNative: () => ({ onMessage: noop(), onDisconnect: noop(), postMessage() {}, disconnect() {} }), getURL: (p) => "chrome-extension://s3-rt/" + p },
+        alarms: { onAlarm: noop(), create() {}, clear() {} },
+        debugger: { onDetach: noop(), onEvent: noop() },
+        tabs: { onActivated: noop(), onRemoved: noop(), onCreated: noop(), onUpdated: noop(), query: async () => [] },
+        tabGroups: { onRemoved: noop(), query: async () => [] },
+        windows: { onFocusChanged: noop(), getAll: async () => [] },
+        storage: { session: { get: async () => ({}), set: async () => {} }, local: { get: async () => ({}), set: async () => {}, remove: async () => {} }, sync: { get: async () => ({}), set: async () => {} }, onChanged: noop() },
+        action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+      };
+      await import(${JSON.stringify(pathToFileURL(path.join(rt, "extension", "sw.js")).href)});
+      console.log("RT_SW_OK");
+      `,
+    ],
+    { encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home } }
+  );
+  check(
+    "S3: 已安装运行时的 extension/sw.js 静态 ESM 模块图可独立导入且无 MODULE_TYPELESS_PACKAGE_JSON 告警",
+    swProbe.status === 0 && swProbe.stdout.includes("RT_SW_OK") && !swProbe.stderr.includes("MODULE_TYPELESS_PACKAGE_JSON"),
+    swProbe.stderr.slice(0, 300)
+  );
+
+  const smokeMcp = (extraEnv) => {
+    const req =
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "s3-smoke", version: "1" } } }) +
+      "\n" +
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) +
+      "\n";
+    const r = spawnSync(process.execPath, [path.join(rt, "server.mjs")], {
+      input: req,
+      encoding: "utf8",
+      timeout: 8000,
+      env: { ...process.env, HOME: home, USERPROFILE: home, AGENT_IN_CHROME_NO_UPDATE_CHECK: "1", AGENT_IN_CHROME_TRACE: "off", ...extraEnv },
+    });
+    const frames = String(r.stdout || "").trim().split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    const init = frames.find((f) => f.id === 1);
+    const list = frames.find((f) => f.id === 2);
+    return { initOk: init?.result?.serverInfo?.name === "agent-in-chrome", toolCount: (list?.result?.tools || []).length, stderr: String(r.stderr || "").slice(0, 200) };
+  };
+  const desk = smokeMcp({ AGENT_IN_CHROME_SOCK: path.join(home, "desk.sock") });
+  const cli = smokeMcp({ AGENT_IN_CHROME_LAUNCH: "1", AGENT_IN_CHROME_SOCK: path.join(home, "cli.sock") });
+  check("S3: 干净 HOME 运行时桌面模式 MCP initialize + tools/list 冒烟通过", desk.initOk && desk.toolCount >= 35, JSON.stringify(desk));
+  check("S3: 干净 HOME 运行时 CLI(LAUNCH=1) 模式 MCP initialize + tools/list 冒烟通过", cli.initOk && cli.toolCount === desk.toolCount, JSON.stringify(cli));
+
+  fs.rmSync(home, { recursive: true, force: true });
+}
+
 function diffHint(a, b) {
   if (a === b) return "";
   for (let i = 0; i < Math.max(a.length, b.length); i++)

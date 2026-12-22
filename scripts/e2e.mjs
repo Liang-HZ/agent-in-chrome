@@ -1079,7 +1079,7 @@ const MCP_LAUNCHER = path.join(RUNTIME_DIR, "mcp-launcher.sh");
     check("干净环境下能完成 initialize", got.get(1)?.result?.serverInfo?.name === "agent-in-chrome");
 
     const srcCount = (
-      fs.readFileSync(path.join(ROOT, "mcp", "server.mjs"), "utf8").match(/^\s*name: "browser_/gm) || []
+      fs.readFileSync(path.join(ROOT, "mcp", "tools-schema.mjs"), "utf8").match(/^\s*name: "browser_/gm) || []
     ).length;
     const gotCount = (got.get(2)?.result?.tools || []).length;
     check("干净环境下能列出工具", gotCount > 0, `${gotCount} 个`);
@@ -1141,7 +1141,7 @@ console.log("\n\x1b[1mE. 多会话并发\x1b[0m");
   const listB = await B.rpc("tools/list", {});
   const srcTools = (
     fs
-      .readFileSync(path.join(ROOT, "mcp", "server.mjs"), "utf8")
+      .readFileSync(path.join(ROOT, "mcp", "tools-schema.mjs"), "utf8")
       .split("\nconst DEV_TOOLS = [")[0]
       .match(/^\s*name: "browser_/gm) || []
   ).length;

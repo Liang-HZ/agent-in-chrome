@@ -312,8 +312,16 @@ console.log("\n\x1b[1m4. stdout 纯净（规范：MUST NOT write anything to std
   check("console.debug 不落 stdout", !/MUTANT-DEBUG/.test(mo));
   check("三条都落到了 stderr（是钉过去了，不是被吃掉了）", /MUTANT-LOG/.test(me) && /MUTANT-INFO/.test(me) && /MUTANT-DEBUG/.test(me), me.slice(0, 200));
 
-  const swSrc = fs.readFileSync(path.join(ROOT, "extension", "sw.js"), "utf8");
-  const offenders = [...swSrc.matchAll(/console\.(log|info|debug|dir|table|trace)\s*\(/g)].map((m) => m[0]);
+  const extSwFiles = [
+    path.join(ROOT, "extension", "sw.js"),
+    ...(fs.existsSync(path.join(ROOT, "extension", "sw"))
+      ? fs.readdirSync(path.join(ROOT, "extension", "sw")).filter((f) => f.endsWith(".js")).sort().map((f) => path.join(ROOT, "extension", "sw", f))
+      : []),
+  ];
+  const offenders = extSwFiles.flatMap((f) => {
+    const txt = fs.readFileSync(f, "utf8");
+    return [...txt.matchAll(/console\.(log|info|debug|dir|table|trace)\s*\(/g)].map((m) => `${path.relative(ROOT, f)}:${m[0]}`);
+  });
   check(
     "extension/sw.js 里没有任何 console.log/info/debug（CLI 模式下它们写的是 JSON-RPC 通道）",
     offenders.length === 0,
@@ -377,7 +385,10 @@ console.log("\n\x1b[1m6. _meta 前缀零冲突：六家客户端实样过 sidFor
   }
   check("chatSessionId 不参与 sid 派生（回落成进程级 sid）", true);
 
-  const src = fs.readFileSync(path.join(ROOT, "mcp", "server.mjs"), "utf8");
+  const mcpDir = path.join(ROOT, "mcp");
+  const src = ["server.mjs", "bridge-owner-peer.mjs", "tools-schema.mjs", "batch.mjs", "secret-gates.mjs", "file-guards.mjs"]
+    .map((f) => fs.readFileSync(path.join(mcpDir, f), "utf8"))
+    .join("\n");
   const written = [...src.matchAll(/_meta:\s*\{\s*\[?([A-Za-z_.\/"']+)/g)].map((m) => m[1]);
   check(
     "server.mjs 里往 _meta 写的键只有 META_SERVER_INFO 这一个",
@@ -992,6 +1003,136 @@ console.log("\n\x1b[1m13. P0-1: peer 转发 TTL 匹配长 wait/timeoutMs\x1b[0m"
   rawPeer.destroy();
 
   h.c.destroy();
+  peer.p.kill();
+  owner.p.kill();
+}
+
+console.log("\n\x1b[1m14. OPT-4 & P0-1: 桥接回包捎带 page 零探针往返与融合快照精准脱敏\x1b[0m");
+{
+  const sock = path.join(TMP, "opt4-page.sock");
+  const traceDir = path.join(TMP, "opt4-traces");
+  const dir = path.dirname(sock);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(traceDir, { recursive: true });
+  const token = getToken(dir);
+  const env = {
+    AGENT_IN_CHROME_SOCK: sock,
+    AGENT_IN_CHROME_TRACE_DIR: traceDir,
+    AGENT_IN_CHROME_SHOT_DIR: path.join(TMP, "opt4-shots"),
+    AGENT_IN_CHROME_COOKIE_DIR: path.join(TMP, "opt4-cookies"),
+  };
+  const owner = startServer("opt4-owner", env);
+  await initClient(owner);
+  await until(() => fs.existsSync(sock), 4000);
+
+  let statusProbes = 0;
+  const fakeJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+  const hConn = net.connect(ep(sock));
+  hConn.setEncoding("utf8");
+  let hBuf = "";
+  hConn.on("data", (d) => {
+    hBuf += d;
+    let i;
+    while ((i = hBuf.indexOf("\n")) >= 0) {
+      const line = hBuf.slice(0, i).trim();
+      hBuf = hBuf.slice(i + 1);
+      if (!line) continue;
+      const m = JSON.parse(line);
+      if (m.type === "challenge") {
+        const cnonce = handshakeNonce();
+        hConn.write(
+          JSON.stringify({
+            type: "hello",
+            role: "host",
+            pid: 77,
+            nonce: cnonce,
+            proof: handshakeProof(token, "client", m.nonce, cnonce),
+          }) + "\n"
+        );
+        hConn.write(JSON.stringify({ type: "hello", role: "extension", version: "0.62.0" }) + "\n");
+      } else if (m.type === "call") {
+        if (m.tool === "status") {
+          statusProbes++;
+          hConn.write(JSON.stringify({ id: m.id, type: "result", ok: true, data: { target: null, tabs: [] } }) + "\n");
+        } else if (m.tool === "click") {
+          hConn.write(
+            JSON.stringify({
+              id: m.id,
+              type: "result",
+              ok: true,
+              page: { tabId: 9, url: "https://console.example.com/orders", title: "订单台" },
+              data: {
+                clicked: "ref_3 <button> 查询",
+                at: [120, 45],
+                verified: "hit",
+                snapshot: {
+                  tabId: 9,
+                  url: "https://console.example.com/orders",
+                  title: "订单台",
+                  elements: [
+                    { ref: "ref_1", role: "textbox", name: "客户名", box: [10, 10, 120, 30], value: "张三科技" },
+                    { ref: "ref_2", role: "textbox", name: "", box: [10, 50, 120, 30], value: "ORD-2026" },
+                  ],
+                  text: `查询结果已加载 token=${fakeJwt}`,
+                  _fromPage: ["title", "text", "elements"],
+                },
+                _fromPage: ["clicked", "snapshot"],
+              },
+            }) + "\n"
+          );
+        } else if (m.tool === "type_text") {
+          hConn.write(
+            JSON.stringify({
+              id: m.id,
+              type: "result",
+              ok: false,
+              error: "目标元素被遮挡",
+              page: { tabId: 9, url: "https://console.example.com/orders", title: "订单台" },
+            }) + "\n"
+          );
+        }
+      }
+    }
+  });
+  await sleep(250);
+
+  const peer = startServer("opt4-peer", env);
+  await initClient(peer);
+  await sleep(200);
+
+  const rOwner = await owner.rpc("tools/call", { name: "browser_click", arguments: { ref: "ref_3", snapshot: "true" } });
+  const rPeer = await peer.rpc("tools/call", { name: "browser_click", arguments: { ref: "ref_3", snapshot: "full" } });
+  const rFail = await peer.rpc("tools/call", { name: "browser_type", arguments: { ref: "ref_1", text: "x" } });
+  check("OPT-4: 回包信封带 page 时主会话、从会话及报错路径均零额外 status 探针", statusProbes === 0, `statusProbes=${statusProbes}`);
+  check("OPT-4: 报错路径照常返回错误内容", rFail?.result?.isError === true && /被遮挡/.test(rFail?.result?.content?.[0]?.text || ""));
+
+  const bodyPeer = JSON.parse(rPeer?.result?.content?.[0]?.text || "{}");
+  const bodyOwner = JSON.parse(rOwner?.result?.content?.[0]?.text || "{}");
+  check(
+    "P0-1: 融合 snapshot 中普通表单控件的 value 完整保留（不被误判为 Cookie 对象打码）",
+    bodyPeer.snapshot?.elements?.[0]?.value === "张三科技" &&
+      bodyPeer.snapshot?.elements?.[1]?.value === "ORD-2026" &&
+      bodyOwner.snapshot?.elements?.[0]?.value === "张三科技",
+    JSON.stringify(bodyPeer.snapshot?.elements)
+  );
+  check(
+    "P0-1: 融合 snapshot 正文中若出现真实 JWT 仍被纯文本凭据形状脱敏",
+    bodyPeer.secretsWithheld === true && !JSON.stringify(bodyPeer).includes(fakeJwt),
+    JSON.stringify(bodyPeer.snapshot?.text)
+  );
+
+  const traceFiles = fs.readdirSync(traceDir).filter((f) => f.endsWith(".jsonl"));
+  const stepLines = traceFiles
+    .flatMap((f) => fs.readFileSync(path.join(traceDir, f), "utf8").trim().split("\n").filter(Boolean))
+    .map((l) => JSON.parse(l))
+    .filter((r) => typeof r.tool === "string");
+  check(
+    "OPT-4: 信封捎带的 page 准确落入主从 trace 步骤记录（含成功与报错步骤）",
+    stepLines.length === 3 && stepLines.every((r) => r.page?.tabId === 9 && r.page?.url === "https://console.example.com/orders"),
+    JSON.stringify(stepLines.map((r) => r.page))
+  );
+
+  hConn.destroy();
   peer.p.kill();
   owner.p.kill();
 }

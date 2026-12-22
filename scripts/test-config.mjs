@@ -397,7 +397,10 @@ console.log("\n\x1b[1mtools/list 字节预算\x1b[0m");
 
 console.log("\n\x1b[1mschema 要暴露 sw.js 真收的参数\x1b[0m");
 {
-  const sw = fs.readFileSync(path.join(ROOT, "extension", "sw.js"), "utf8");
+  const sw = [
+    path.join(ROOT, "extension", "sw.js"),
+    ...fs.readdirSync(path.join(ROOT, "extension", "sw")).filter((f) => f.endsWith(".js")).sort().map((f) => path.join(ROOT, "extension", "sw", f)),
+  ].map((f) => fs.readFileSync(f, "utf8")).join("\n");
   const byName = new Map(allTools.map((t) => [t.name, t]));
   const swParams = (tool) => {
     const re = new RegExp(`async ${tool}\\(\\s*\\{([^}]*)\\}`, "m");
@@ -436,7 +439,10 @@ console.log("\n\x1b[1mschema 要暴露 sw.js 真收的参数\x1b[0m");
 console.log("\n\x1b[1m工具说明要和实现对得上\x1b[0m");
 {
   const byName = new Map(allTools.map((t) => [t.name, t]));
-  const sw = fs.readFileSync(path.join(ROOT, "extension", "sw.js"), "utf8");
+  const sw = [
+    path.join(ROOT, "extension", "sw.js"),
+    ...fs.readdirSync(path.join(ROOT, "extension", "sw")).filter((f) => f.endsWith(".js")).sort().map((f) => path.join(ROOT, "extension", "sw", f)),
+  ].map((f) => fs.readFileSync(f, "utf8")).join("\n");
   const click = byName.get("browser_click")?.description || "";
   check("sw.js 的 verified 确实有 navigated 这个取值（判据没跑偏）", sw.includes('verified: "navigated"'));
   check("click 说明不再把 unknown 说成「页面导航了」", !/unknown'?\s*=\s*the page navigated/i.test(click), click.slice(0, 200));

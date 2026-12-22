@@ -93,7 +93,7 @@ console.log("\n\x1b[1mP1-2 update-notice 远程版本号提示注入\x1b[0m");
 
 console.log("\n\x1b[1mP0 路径守卫：别名（8.3 短名 / 软链）不得绕过\x1b[0m");
 {
-  const src = fs.readFileSync(new URL("../mcp/server.mjs", import.meta.url), "utf8");
+  const src = fs.readFileSync(new URL("../mcp/file-guards.mjs", import.meta.url), "utf8");
   const table = (name) => {
     const open = src.indexOf("[", src.indexOf(`const ${name} = [`));
     let depth = 0;
@@ -707,7 +707,7 @@ console.log("\n\x1b[1mP4-2b 桥接行为：握手窗口 / 代发记账 / 分块�
 }
 
 {
-  const src = fs.readFileSync(SERVER, "utf8");
+  const src = fs.readFileSync(path.join(ROOT, "mcp", "bridge-owner-peer.mjs"), "utf8");
   const peerBody = src.slice(src.indexOf("function becomePeer"));
   const iUnauth = peerBody.indexOf('msg.code === "unauthorized"');
   const iGate = peerBody.indexOf("if (ENDPOINT_IS_PIPE && !verified) return;");

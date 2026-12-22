@@ -58,7 +58,7 @@ const BIN_SRC = path.join(ROOT, "bin", "agent-in-chrome.mjs");
 const HOST_PATH = path.join(RUNTIME_DIR, "host.mjs");
 const SERVER_PATH = path.join(RUNTIME_DIR, "server.mjs");
 const MCP_DIR = path.join(ROOT, "mcp");
-function scanDeps(entryAbs, out = new Set()) {
+function scanDeps(entryAbs, out = new Set(), baseDir = MCP_DIR) {
   let src;
   try {
     src = fs.readFileSync(entryAbs, "utf8");
@@ -71,16 +71,21 @@ function scanDeps(entryAbs, out = new Set()) {
   for (const spec of specs) {
     const abs = path.resolve(path.dirname(entryAbs), spec);
     if (!fs.existsSync(abs)) continue;
-    const rel = path.relative(MCP_DIR, abs);
+    const rel = path.relative(baseDir, abs);
     if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
     if (out.has(rel)) continue;
     out.add(rel);
-    scanDeps(abs, out);
+    scanDeps(abs, out, baseDir);
   }
   return out;
 }
 const SERVER_DEPS = [...scanDeps(SERVER_SRC, scanDeps(HOST_SRC, scanDeps(BIN_SRC)))].sort();
-const EXT_FILES = ["sw.js", "manifest.json"];
+const EXT_DIR = path.join(ROOT, "extension");
+const EXT_FILES = [
+  "sw.js",
+  "manifest.json",
+  ...[...scanDeps(path.join(EXT_DIR, "sw.js"), new Set(), EXT_DIR)].sort(),
+];
 const EXT_STABLE_DIR = path.join(DATA_DIR, "extension");
 const IS_GIT_CHECKOUT = fs.existsSync(path.join(ROOT, ".git"));
 const REINSTALL_CMD = IS_GIT_CHECKOUT ? "node scripts/install.mjs" : `npx ${PKG_NAME}@latest install`;
@@ -392,6 +397,11 @@ function sweepRuntime(keep) {
 function syncRuntime() {
   ensureDataDir(DATA_DIR);
   fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+  const rtPkg = path.join(RUNTIME_DIR, "package.json");
+  const rtPkgContent = '{"type":"module"}\n';
+  if (!fs.existsSync(rtPkg) || fs.readFileSync(rtPkg, "utf8") !== rtPkgContent) {
+    fs.writeFileSync(rtPkg, rtPkgContent, { mode: 0o644 });
+  }
   const manifest = runtimeManifest();
   for (const [rel, src, mode] of manifest) replaceAtomically(src, path.join(RUNTIME_DIR, rel), mode);
   if (!IS_GIT_CHECKOUT) {
