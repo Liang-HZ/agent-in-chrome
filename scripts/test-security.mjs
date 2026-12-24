@@ -1266,12 +1266,14 @@ console.log("\n\x1b[1mP4-7 batch 步骤参数：兼容 params + 未知键要在�
   check("arguments 这个既有别名照旧收", !/什么都没做/.test(okArguments), oneline(okArguments, 200));
 
   seen.length = 0;
-  const ownPref1 = await call({ steps: [{ tool: "mcp__agent-in-chrome__browser_eval", args: { expression: "1+1" } }] });
-  const ownPref2 = await call({ steps: [{ tool: "agent-in-chrome_browser_eval", args: { expression: "2+2" } }] });
-  check("batch 剥离 mcp__agent-in-chrome__ 前缀正常执行", /"ok":true/.test(ownPref1) && seen.some((x) => x.tool === "eval_js" && x.args?.expression === "1+1"), oneline(ownPref1, 200));
-  check("batch 剥离 agent-in-chrome_ 前缀正常执行", /"ok":true/.test(ownPref2) && seen.some((x) => x.tool === "eval_js" && x.args?.expression === "2+2"), oneline(ownPref2, 200));
+  const ownPref1 = await call({ steps: [{ tool: "mcp__stagefinch__browser_eval", args: { expression: "1+1" } }] });
+  const ownPref2 = await call({ steps: [{ tool: "stagefinch_browser_eval", args: { expression: "2+2" } }] });
+  const legacyPref = await call({ steps: [{ tool: "mcp__agent-in-chrome__browser_eval", args: { expression: "3+3" } }] });
+  check("batch 剥离 mcp__stagefinch__ 前缀正常执行", /"ok":true/.test(ownPref1) && seen.some((x) => x.tool === "eval_js" && x.args?.expression === "1+1"), oneline(ownPref1, 200));
+  check("batch 剥离 stagefinch_ 前缀正常执行", /"ok":true/.test(ownPref2) && seen.some((x) => x.tool === "eval_js" && x.args?.expression === "2+2"), oneline(ownPref2, 200));
+  check("batch 兼容剥离旧前缀 mcp__agent-in-chrome__ 正常执行", /"ok":true/.test(legacyPref) && seen.some((x) => x.tool === "eval_js" && x.args?.expression === "3+3"), oneline(legacyPref, 200));
 
-  const ownDeny = await call({ steps: [{ tool: "mcp__agent-in-chrome__browser_close_all", args: {} }] });
+  const ownDeny = await call({ steps: [{ tool: "mcp__stagefinch__browser_close_all", args: {} }] });
   check("batch 前缀剥离排在 BATCH_DENY 之前，禁进 batch 的工具照拦", /不能放进 batch/.test(ownDeny) && /什么都没做/.test(ownDeny), oneline(ownDeny, 200));
 
   const foreign1 = await call({ steps: [{ tool: "foo_browser_status", args: {} }] });

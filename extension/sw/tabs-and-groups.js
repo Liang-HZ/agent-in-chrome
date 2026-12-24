@@ -21,7 +21,7 @@ function housekeeping() {
     const snap = await chrome.storage.local.get(null).catch(() => ({}));
     await pruneLedgers(snap);
     await pruneCookieGate(snap);
-    const agentWin = S.agentWindowId != null ? agentWindowId : await adoptAgentWindow().catch(() => null);
+    const agentWin = S.agentWindowId != null ? S.agentWindowId : await adoptAgentWindow().catch(() => null);
     await dissolveOrphanGroups(agentWin);
     await healAgentWindow().catch(() => {});
   })().catch(() => {});
@@ -226,7 +226,7 @@ async function dissolveOrphanGroups(agentWin) {
 async function sweepOrphanGroups() {
   await ensureRestored();
   ledgerInvalidate();
-  const agentWin = S.agentWindowId != null ? agentWindowId : await adoptAgentWindow().catch(() => null);
+  const agentWin = S.agentWindowId != null ? S.agentWindowId : await adoptAgentWindow().catch(() => null);
   return dissolveOrphanGroups(agentWin);
 }
 

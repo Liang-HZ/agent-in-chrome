@@ -35,9 +35,9 @@ What this single command does (all reversible, all edited files backed up automa
 
 1. Installs the local runtime (`host.mjs`, `server.mjs`, `auto-update.mjs`, launchers) into `~/.agent-in-chrome/agent-in-chrome/` and installs `~/.local/bin/stagefinch` + `~/.local/bin/agent-in-chrome` on macOS/Linux.
 2. Writes the Native Messaging Host manifest (`org.liangai.agent_in_chrome`) for all detected Chromium browsers, whitelisting the official **Chrome Web Store** extension ID (`menddiogpdbejmgoeikokenecambioml`) and dev ID (`eknmigackgheebnojadpjepdoebpfnil`).
-3. Detects and registers the `agent-in-chrome` MCP server (touching **only** that key) across **19 supported clients**:
+3. Detects and registers the `stagefinch` MCP server (touching **only** that key and auto-cleaning legacy `agent-in-chrome` entries) across **19 supported clients**:
    - `claude-code`, `claude-desktop`, `cursor`, `windsurf`, `codex`, `antigravity`, `gemini`, `opencode`, `kimi`, `trae`, `trae-cn`, `qoder-cli`, `qoder-cli-cn`, `qoder-ide`, `qoder-ide-cn`, `workbuddy`, `workbuddy-ai`, `zcode`, `deepseek-harness`.
-4. Copies the `agent-in-chrome` skill (and all 7 workflow reference guides) into `~/.agent-in-chrome/skills/` and symlinks it into detected client skill directories (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/config/skills`, `~/.gemini/skills`, `~/.config/opencode/skills`, `~/.workbuddy/skills`, `~/.workbuddy-ai/skills`), skipping any non-managed existing directory.
+4. Copies the `stagefinch` skill (and all 7 workflow reference guides) into `~/.agent-in-chrome/skills/` and symlinks it into detected client skill directories (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/config/skills`, `~/.gemini/skills`, `~/.config/opencode/skills`, `~/.workbuddy/skills`, `~/.workbuddy-ai/skills`), skipping any non-managed existing directory.
 5. Generates a per-machine connection token (`~/.agent-in-chrome/token`, mode `0600`).
 
 > Optional flags:
@@ -55,7 +55,7 @@ npx stagefinch check --print-config=json
 
 - For **GUI / IDE clients**, use `mcp.launcher` (`command` + `args`, because GUI apps lack shell PATH for `node`).
 - For **CLI clients**, use `node <serverPath>` or `mcp.npx` (`npx -y stagefinch serve`).
-- Always back up the config file before editing, modify **only** the `agent-in-chrome` key, and validate JSON/TOML syntax afterwards.
+- Always back up the config file before editing, modify **only** the `stagefinch` key, and validate JSON/TOML syntax afterwards.
 
 ---
 
@@ -87,7 +87,7 @@ Run `npx stagefinch check --print-config=json` and read `extension.dir` (typical
 
 1. Do **not** forcibly kill or restart the user's client or Chrome. Ask the user to reload MCP in their client:
    - Claude Code / WorkBuddy: run `/mcp`
-   - Cursor / Windsurf / Antigravity / Trae / Claude Desktop: reconnect `agent-in-chrome` in MCP settings (or open a fresh session / restart the IDE if it has no reload button)
+   - Cursor / Windsurf / Antigravity / Trae / Claude Desktop: reconnect `stagefinch` in MCP settings (or open a fresh session / restart the IDE if it has no reload button)
 2. Once `browser_*` tools are loaded (in the same or next session), verify by actually calling:
    - `browser_status` → confirm `connected: true`
    - `browser_tabs_list` → confirm it returns the user's real open tabs

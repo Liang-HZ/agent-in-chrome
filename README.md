@@ -58,7 +58,7 @@ npx stagefinch uninstall          # 卸载，全部可逆
 3. 生成本机唯一连接令牌（`~/.agent-in-chrome/token`，权限 `0600`）；
 4. 同步 `agent-in-chrome` 使用 skill 到 `~/.agent-in-chrome/skills/` 并自动软链进已检测到的客户端全局 skills 目录（不覆盖你手工管理的目录）。
 
-> 没收录的客户端？让 agent 读 [AGENT_INSTALL.md](./AGENT_INSTALL.md) 或跑 `/install-agent-in-chrome`（先用 `npx stagefinch check --print-config` 拿本机精确路径再写入）。
+> 没收录的客户端？让 agent 读 [AGENT_INSTALL.md](./AGENT_INSTALL.md) 或跑 `/install-stagefinch`（先用 `npx stagefinch check --print-config` 拿本机精确路径再写入）。
 
 <details>
 <summary>无法访问 Chrome 应用商店？离线 / 开发者「加载已解压」备选步骤</summary>
@@ -323,7 +323,7 @@ npx stagefinch@latest update
 - **接管期间页面顶部有调试提示条**，关不掉（Chrome 的安全设计），`browser_tab_release` 后消失。
 - **跨源 iframe 被 CSS 变换（旋转/缩放/斜切）过时坐标算不出来**，里面的元素点不了，`read_page` 会标 `coords:"未知"`——改用 `browser_new_tab` 直接打开那个地址。
 - **不做性能 / a11y / SEO 审计打分**——那类需求 `npx lighthouse <url> --view` 一条命令就跑完，还带 Chrome 官方的评分口径；插件模式下我们挂的是你自己那个没有调试端口的 Chrome，硬做只会做出一个更差的 Lighthouse。**分工**：跑分交给 `npx lighthouse`，我们负责它进不去的地方——需要登录态的页面、点开某个面板之后才出现的那一屏、以及看具体某个请求的头和响应体。
-- **没有专门的拖拽工具**——拖滑块、拖放排序、画布手势用 `browser_batch` 串一列 `browser_cdp` 的 `Input.dispatchMouseEvent`（配方在 [skills/agent-in-chrome/references/actions-and-waits.md](skills/agent-in-chrome/references/actions-and-waits.md#拖拽--滑块没有-drag-工具)）；用 `eval` 合成事件派的是 `isTrusted: false`，真验证码不认。
+- **没有专门的拖拽工具**——拖滑块、拖放排序、画布手势用 `browser_batch` 串一列 `browser_cdp` 的 `Input.dispatchMouseEvent`（配方在 [skills/stagefinch/references/actions-and-waits.md](skills/stagefinch/references/actions-and-waits.md#拖拽--滑块没有-drag-工具)）；用 `eval` 合成事件派的是 `isTrusted: false`，真验证码不认。
 - **平台**：macOS 完整实测。**Windows 插件模式与 CLI/headless 模式均已支持**（插件模式：注册表 + 命名管道 + `.bat` 启动器，桥接第一道防线由目录权限换成令牌，详见 `mcp/token.mjs` 的 bridgeEndpoint 注释；CLI 模式：进程表/占用者/收场三处数据源走 Windows 对应物，见 `mcp/cdp/browser-launch.mjs`）。CLI 模式在 Windows 上初测通过，长跑反馈欢迎开 issue。Linux 路径已写未验证。欢迎 PR。
 
 ---
@@ -343,7 +343,7 @@ npx stagefinch@latest update
 
 **它在你本机读写哪些地方**（安装器和扩展的「属性」页都会列出精确路径）：
 
-- 安装目录 `~/.agent-in-chrome/`：运行时代码副本、连接令牌、日志、操作留痕（`traces/`）、截图（`screenshots/`，保留最近 100 张）、导出的 cookie（`cookies/`，`0700`）、两份 skill 目录（`skills/`，`agent-in-chrome` 那份含 `references/`）与两条命令（`commands/`）。
+- 安装目录 `~/.agent-in-chrome/`：运行时代码副本、连接令牌、日志、操作留痕（`traces/`）、截图（`screenshots/`，保留最近 100 张）、导出的 cookie（`cookies/`，`0700`）、两份 skill 目录（`skills/`，`stagefinch` 那份含 `references/`）与两条命令（`commands/`）。
 - 各浏览器的 `NativeMessagingHosts/` 里一份 host 清单。
 - 读取（只读）各 Chrome profile 的 `Preferences` 判断扩展是否装上。
 - CLI 模式下一个专用 Chrome profile。

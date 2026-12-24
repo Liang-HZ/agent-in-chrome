@@ -1,6 +1,6 @@
 # 高德网页版路线规划的浮层列表（感知/定位/选中）
 
-适用：`www.amap.com`（2026-09 的 ssr-next + React/antd 版本，`/ssr/dir`、`/ssr/search`）。同类"自定义下拉建议列表"（无 ARIA 角色、React 重渲染频繁）都可套用。实测环境：Chrome 152 + agent-in-chrome 0.53.8。
+适用：`www.amap.com`（2026-09 的 ssr-next + React/antd 版本，`/ssr/dir`、`/ssr/search`）。同类"自定义下拉建议列表"（无 ARIA 角色、React 重渲染频繁）都可套用。实测环境：Chrome 152 + Stagefinch 0.53.8。
 
 ## 三个症状与真因
 

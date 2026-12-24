@@ -2,11 +2,11 @@
 description: 安装 / 配置 / 排障 Stagefinch：装到本机、接到某个 agent 客户端、装不上时定位
 ---
 
-按 `install-agent-in-chrome` 这个 skill 执行。
+按 `install-stagefinch` 这个 skill 执行。
 
 > 插件规范会自动发现 `skills/` 下的每个技能目录（`.claude-plugin/plugin.json` 里 `"skills": "skills"`），
-> 所以用户直说「帮我装 agent-in-chrome」时 skill 本来就会被选中；
-> 这条命令只是给一个可以直接敲的入口（`/install-agent-in-chrome`）。
+> 所以用户直说「帮我装 Stagefinch」时 skill 本来就会被选中；
+> 这条命令只是给一个可以直接敲的入口（`/install-stagefinch`）。
 
 用户在命令后面附带的话（比如「装到 Cursor」「只接 Claude Code」「装不上，帮我看看」）就是这次的具体目标，先按它决定走哪条分支：
 

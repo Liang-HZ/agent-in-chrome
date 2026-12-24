@@ -12,9 +12,9 @@ import { buildAgents } from "./agents.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INSTALLER = path.join(ROOT, "scripts", "install.mjs");
 const BIN = path.join(ROOT, "bin", "agent-in-chrome.mjs");
-const SKILL_DIR = path.join(ROOT, "skills", "install-agent-in-chrome");
+const SKILL_DIR = path.join(ROOT, "skills", "install-stagefinch");
 const SKILL = path.join(SKILL_DIR, "SKILL.md");
-const COMMAND = path.join(ROOT, "commands", "install-agent-in-chrome.md");
+const COMMAND = path.join(ROOT, "commands", "install-stagefinch.md");
 const FAKE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "aic-skill-home-"));
 fs.mkdirSync(
   process.platform === "darwin"
@@ -66,7 +66,7 @@ if (facts) {
   check("默认格式就是 json（不带 =xxx 时）", typeof facts === "object" && !!facts.mcp);
   check("有版本号，且和 package.json 一致", facts.version === JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version, facts.version);
   check("runtimeDir / serverPath 都是绝对路径", path.isAbsolute(facts.runtimeDir || "") && path.isAbsolute(facts.serverPath || ""), `${facts.runtimeDir} / ${facts.serverPath}`);
-  check("server 名字就是 agent-in-chrome（配置里那个键）", facts.mcp.name === "agent-in-chrome", facts.mcp.name);
+  check("server 名字就是 stagefinch（配置里那个键）", facts.mcp.name === "stagefinch", facts.mcp.name);
 
   for (const [k, e] of Object.entries({ launcher: facts.mcp.launcher, npx: facts.mcp.npx })) {
     check(
@@ -112,7 +112,7 @@ check("toml：退出码 0", tomlRun.status === 0, `status=${tomlRun.status}`);
 {
   const lines = tomlRun.stdout.split("\n");
   const live = lines.filter((l) => l.trim() && !l.trim().startsWith("#"));
-  check("toml：有 [mcp_servers.agent-in-chrome] 这张表", live.some((l) => l.trim() === "[mcp_servers.agent-in-chrome]"), JSON.stringify(live.slice(0, 3)));
+  check("toml：有 [mcp_servers.stagefinch] 这张表", live.some((l) => l.trim() === "[mcp_servers.stagefinch]"), JSON.stringify(live.slice(0, 3)));
   check("toml：有一行 command =", live.some((l) => /^command\s*=\s*".+"$/.test(l.trim())), JSON.stringify(live));
   check("toml：有一行 args =", live.some((l) => /^args\s*=\s*\[/.test(l.trim())));
   check("toml：只有一张活着的同名表（另一种启动方式是注释）", live.filter((l) => l.trim().startsWith("[mcp_servers.")).length === 1);
@@ -123,7 +123,7 @@ check("toml：退出码 0", tomlRun.status === 0, `status=${tomlRun.status}`);
 const cliRun = runInstaller(["--check", "--print-config=claude-cli"]);
 check("claude-cli：退出码 0", cliRun.status === 0, `status=${cliRun.status}`);
 check("claude-cli：stdout 第一行就是 claude mcp add", cliRun.stdout.startsWith("claude mcp add"), JSON.stringify(cliRun.stdout.split("\n")[0]));
-check("claude-cli：命令里带 server 名", cliRun.stdout.split("\n")[0].includes("agent-in-chrome"));
+check("claude-cli：命令里带 server 名", cliRun.stdout.split("\n")[0].includes("stagefinch"));
 check("claude-cli：命令里带 --scope user（不写就落进项目级，换个目录就没了）", cliRun.stdout.split("\n")[0].includes("--scope user"));
 check(
   "claude-cli：除了那条命令，其余行要么空要么是 # 注释",
@@ -187,7 +187,7 @@ console.log("\n\x1b[1m--print-config 不写任何文件\x1b[0m");
   try {
     misuseJson = JSON.parse(misuse.stdout);
   } catch {}
-  check("误用成 install 时 stdout 仍是干净的 JSON", !!misuseJson && misuseJson.mcp?.name === "agent-in-chrome");
+  check("误用成 install 时 stdout 仍是干净的 JSON", !!misuseJson && misuseJson.mcp?.name === "stagefinch");
   check("并且在 stderr 上说清楚了「什么都没装」", (misuse.stderr || "").includes("什么都没装"), JSON.stringify((misuse.stderr || "").slice(0, 200)));
 }
 
@@ -211,7 +211,7 @@ console.log("\n\x1b[1mlauncher 条目的形状：print-config 与 agents.mjs 是
   const launcherPath =
     process.platform === "win32" ? facts.mcp.launcher.args[facts.mcp.launcher.args.length - 1] : facts.mcp.launcher.command;
   const trae = buildAgents({ serverPath: facts.serverPath, mcpLauncher: launcherPath }).find((a) => a.id === "trae");
-  const entry = JSON.parse(trae.preview.join("\n")).mcpServers["agent-in-chrome"];
+  const entry = JSON.parse(trae.preview.join("\n")).mcpServers["stagefinch"];
   check(
     "print-config 的 mcp.launcher 和 agents.mjs 写给 GUI 客户端的条目一致",
     entry.command === facts.mcp.launcher.command && JSON.stringify(entry.args || []) === JSON.stringify(facts.mcp.launcher.args),
@@ -314,7 +314,7 @@ console.log("\n\x1b[1mskill 与 command 的形状\x1b[0m");
   const cfm = frontmatter(commandText);
   check("command 有合法的 frontmatter", !!cfm);
   check("command 有 description", (cfm?.description || "").length > 5, String(cfm?.description));
-  check("command 指向这个 skill", commandText.includes("install-agent-in-chrome"));
+  check("command 指向这个 skill", commandText.includes("install-stagefinch"));
 
   const PRIVATE_DOCS = ["docs/" + "DESIGN" + ".md", "docs/" + "RUNBOOK" + ".md", "docs/" + "internal/"];
   for (const doc of PRIVATE_DOCS) check(`skill 里没有引用不公开的 ${doc}`, !skillText.includes(doc));
@@ -333,16 +333,16 @@ console.log("\n\x1b[1m安装器登记了这份 skill\x1b[0m");
   const skillAsset = assets.find((a) => a.from === SKILL_DIR);
   const cmdAsset = assets.find((a) => a.from === COMMAND);
   check("ASSETS 里有安装 skill", !!skillAsset, JSON.stringify(assets.map((a) => a.label)));
-  check("ASSETS 里有 /install-agent-in-chrome 命令", !!cmdAsset);
+  check("ASSETS 里有 /install-stagefinch 命令", !!cmdAsset);
   check("skill 资产指的是整个目录", !!skillAsset && fs.statSync(skillAsset.from).isDirectory());
   check("卸载时它有对应的移除路径（不然会留在用户盘上）", !!skillAsset?.removeWith);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aic-install-skill-"));
   try {
-    install.copyAsset(skillAsset.from, path.join(tmp, "install-agent-in-chrome"));
-    install.copyAsset(cmdAsset.from, path.join(tmp, "commands", "install-agent-in-chrome.md"));
-    check("装完 SKILL.md 在", fs.existsSync(path.join(tmp, "install-agent-in-chrome", "SKILL.md")));
-    check("装完命令文件在", fs.existsSync(path.join(tmp, "commands", "install-agent-in-chrome.md")));
+    install.copyAsset(skillAsset.from, path.join(tmp, "install-stagefinch"));
+    install.copyAsset(cmdAsset.from, path.join(tmp, "commands", "install-stagefinch.md"));
+    check("装完 SKILL.md 在", fs.existsSync(path.join(tmp, "install-stagefinch", "SKILL.md")));
+    check("装完命令文件在", fs.existsSync(path.join(tmp, "commands", "install-stagefinch.md")));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -352,17 +352,17 @@ console.log("\n\x1b[1mregistered 字段真的在读文件\x1b[0m");
 {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aic-reg-"));
   const jsonFile = path.join(tmp, "mcp.json");
-  fs.writeFileSync(jsonFile, JSON.stringify({ mcpServers: { "agent-in-chrome": { command: "node" } } }));
+  fs.writeFileSync(jsonFile, JSON.stringify({ mcpServers: { stagefinch: { command: "node" } } }));
   check("JSON 配置里有我们的键 → true", install.configHasOurEntry(jsonFile) === true);
 
   fs.writeFileSync(jsonFile, JSON.stringify({ mcpServers: { "some-other": { command: "node" } } }));
   check("换成别人的键 → false（不是恒真）", install.configHasOurEntry(jsonFile) === false);
 
-  fs.writeFileSync(jsonFile, JSON.stringify({ mcpServers: { "my-agent-in-chrome-2": { command: "node" } } }));
+  fs.writeFileSync(jsonFile, JSON.stringify({ mcpServers: { "my-stagefinch-2": { command: "node" } } }));
   check("JSON 里含而不等的键名不算我们的", install.configHasOurEntry(jsonFile) === false);
 
   const tomlFile = path.join(tmp, "config.toml");
-  fs.writeFileSync(tomlFile, `[mcp_servers.agent-in-chrome]\ncommand = "node"\n`);
+  fs.writeFileSync(tomlFile, `[mcp_servers.stagefinch]\ncommand = "node"\n`);
   check("TOML（没有零依赖解析器）走全文匹配 → true", install.configHasOurEntry(tomlFile) === true);
   fs.writeFileSync(tomlFile, `[mcp_servers.other]\ncommand = "node"\n`);
   check("TOML 里没有我们 → false", install.configHasOurEntry(tomlFile) === false);

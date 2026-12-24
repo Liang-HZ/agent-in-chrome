@@ -58,7 +58,7 @@ The installer will (all reversible, every touched file backed up automatically):
 3. Generate a per-machine connection token (`~/.agent-in-chrome/token`, mode `0600`);
 4. Install the `agent-in-chrome` skill into `~/.agent-in-chrome/skills/` and symlink it into detected clients' global skill directories (never overwriting user-managed directories).
 
-> Installing into a client outside the 19 auto-detected list? Point your agent at [AGENT_INSTALL.md](./AGENT_INSTALL.md) or run `/install-agent-in-chrome` (uses `npx stagefinch check --print-config` for exact machine paths).
+> Installing into a client outside the 19 auto-detected list? Point your agent at [AGENT_INSTALL.md](./AGENT_INSTALL.md) or run `/install-stagefinch` (uses `npx stagefinch check --print-config` for exact machine paths).
 
 <details>
 <summary>Can't reach the Chrome Web Store? Offline / developer "Load unpacked" fallback</summary>
@@ -320,7 +320,7 @@ follow the npm package `stagefinch`.
 - **A debug notification bar sits at the top of a held page** and can't be hidden (Chrome's security design). It disappears after `browser_tab_release`.
 - **Cross-origin iframes under a CSS transform** (rotate/scale/skew) can't have their coordinates computed, so elements inside them can't be clicked; `read_page` marks them `coords: "未知"` ("unknown" — the field is emitted in Chinese). Work around it by opening that URL directly with `browser_new_tab`.
 - **No performance / a11y / SEO audit scores** — `npx lighthouse <url> --view` is one command away and carries Chrome's own scoring; in extension mode we drive your everyday Chrome, which has no debugging port, so building our own would only produce a worse Lighthouse. **Division of labour**: scores come from `npx lighthouse`; we cover what it can't reach — pages behind a login, the screen that only appears after you open some panel, and the headers and bodies of one specific request.
-- **There is no dedicated drag tool** — drag sliders, drag-and-drop reordering, and canvas gestures are done with `browser_batch` chaining a series of `browser_cdp` `Input.dispatchMouseEvent` calls (recipe in [skills/agent-in-chrome/references/actions-and-waits.md](skills/agent-in-chrome/references/actions-and-waits.md#拖拽--滑块没有-drag-工具), under "拖拽 / 滑块"). Synthesizing events via `eval` dispatches `isTrusted: false`, which real captchas reject.
+- **There is no dedicated drag tool** — drag sliders, drag-and-drop reordering, and canvas gestures are done with `browser_batch` chaining a series of `browser_cdp` `Input.dispatchMouseEvent` calls (recipe in [skills/stagefinch/references/actions-and-waits.md](skills/stagefinch/references/actions-and-waits.md#拖拽--滑块没有-drag-工具), under "拖拽 / 滑块"). Synthesizing events via `eval` dispatches `isTrusted: false`, which real captchas reject.
 - **Platforms**: macOS is fully tested. **Windows extension mode is supported** (registry + named pipes + a `.bat` launcher; the bridge's first line of defense becomes the token rather than directory permissions — see the `bridgeEndpoint` comment in `mcp/token.mjs`). Windows CLI/headless mode (`AGENT_IN_CHROME_LAUNCH=1`) is supported — the three process-management data sources were ported (see `mcp/cdp/browser-launch.mjs`); initial real-machine testing passed, long-run feedback welcome. The Linux path is written but unverified. PRs welcome.
 
 ---
@@ -340,7 +340,7 @@ This tool holds **complete control of your logged-in browser**, so transparency 
 
 **Where it reads and writes on your machine** (the installer and the extension's "properties" page both print exact paths):
 
-- The install directory `~/.agent-in-chrome/`: a copy of the runtime, the connection token, logs, audit traces (`traces/`), screenshots (`screenshots/`, most recent 100 kept), exported cookies (`cookies/`, mode `0700`), both skill directories (`skills/`; the `agent-in-chrome` one includes `references/`) and both commands (`commands/`).
+- The install directory `~/.agent-in-chrome/`: a copy of the runtime, the connection token, logs, audit traces (`traces/`), screenshots (`screenshots/`, most recent 100 kept), exported cookies (`cookies/`, mode `0700`), both skill directories (`skills/`; the `stagefinch` one includes `references/`) and both commands (`commands/`).
 - One host manifest in each browser's `NativeMessagingHosts/` directory.
 - Read-only access to each Chrome profile's `Preferences`, to detect whether the extension is installed.
 - A dedicated Chrome profile in CLI mode.

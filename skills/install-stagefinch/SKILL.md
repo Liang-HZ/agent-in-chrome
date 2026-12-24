@@ -1,6 +1,6 @@
 ---
-name: install-agent-in-chrome
-description: 把 Stagefinch（agent-in-chrome）装到用户机器上、接到某个 agent 客户端、或者装完不通时排障。触发词：安装 stagefinch / 安装 agent-in-chrome / 帮我装一下 / 装到 Cursor（或任意客户端）/ 配置 stagefinch / 配置 agent-in-chrome / 接到某某客户端 / 加到我的 MCP / 装不上 / 连不上 / 自检 / 卸载 / 换台机器重装。English triggers：install stagefinch, install agent-in-chrome, set it up, add it to my MCP client, configure the MCP server, hook it into <client>, it won't connect, browser tools missing, run the self check, uninstall. 安装器没收录的客户端也走这份 skill：先拿 `check --print-config` 要到精确配置，再去探索那家客户端把 MCP 配置放在哪。
+name: install-stagefinch
+description: 把 Stagefinch 装到用户机器上、接到某个 agent 客户端、或者装完不通时排障。触发词：安装 stagefinch / 帮我装一下 / 装到 Cursor（或任意客户端）/ 配置 stagefinch / 接到某某客户端 / 加到我的 MCP / 装不上 / 连不上 / 自检 / 卸载 / 换台机器重装。English triggers：install stagefinch, set it up, add it to my MCP client, configure the MCP server, hook it into <client>, it won't connect, browser tools missing, run the self check, uninstall. 安装器没收录的客户端也走这份 skill：先拿 `check --print-config` 要到精确配置，再去探索那家客户端把 MCP 配置放在哪。
 ---
 
 # 安装 Stagefinch
@@ -39,7 +39,7 @@ npx stagefinch@latest install --yes --no-agents           # 只装运行时，�
 ```
 
 - **可用的 agent id 以 `check` 的输出为准**，不要凭记忆写。`--agents` 里写错的 id 会被安装器点名，但那一家就漏装了。
-- 安装器改的每个文件都会先备份，且只动 `agent-in-chrome` 这一个键。
+- 安装器改的每个文件都会先备份，且只动 `stagefinch` 这一个键（自动清理旧名 `agent-in-chrome` 条目）。
 - 你替用户跑（非 TTY）时它**默认全装**，不会弹选择清单。所以装完必须把"注册进了哪几家"原样转告用户，并告诉他 `npx stagefinch uninstall --agents=<id>` 能单独摘掉一家。这句话是那个默认的正当性来源，不许省。
 - 它会打印**扩展目录**和各个被改动的文件路径。把扩展目录记下来，第 2 步要用。
 
@@ -82,7 +82,7 @@ npx stagefinch check --print-config    # stdout 只有 JSON，可以直接喂 jq
 **不要擅自重启用户的客户端**——他可能正在里面干活。你要做的是说清楚该怎么做，然后等他。
 
 - Claude Code / WorkBuddy：让他敲 `/mcp` 重连，不用重启。
-- 其他 GUI 客户端：Settings → MCP 里重连 `agent-in-chrome`；没有重连入口的才需要重启客户端（**由用户自己动手**）。
+- 其他 GUI 客户端：Settings → MCP 里重连 `stagefinch`；没有重连入口的才需要重启客户端（**由用户自己动手**）。
 - 你自己就跑在刚被注册的那个客户端里时：你这个会话拿不到新工具，得等用户重连/重开之后的下一个会话。如实说明，别假装工具已经在手。
 
 ## 第 4 步：验证（必须真的调一次工具）
@@ -129,7 +129,7 @@ JSON 里你要用到的字段：
 | `mcp.launcher` | `{command, args, env}`：本机启动器版。**GUI 客户端一律用这个**——它固化了 node 的绝对路径，而 GUI 应用拿不到你终端里的 PATH（`node` 在它手里常常直接找不到）。Windows 上这一项是 `cmd /c <启动器.bat>`。 |
 | `mcp.npx` | `npx -y stagefinch serve`：不依赖安装路径的版本。适合还没装过、或不想把路径写死的场合。 |
 | `serverPath` | 装好的 `server.mjs` 绝对路径。客户端要 `node <脚本>` 这种形状时用它。 |
-| `mcp.name` | server 在配置里的键名，固定是 `agent-in-chrome`。用别的名字会让排障和卸载都对不上。 |
+| `mcp.name` | server 在配置里的键名，固定是 `stagefinch`。用别的名字会让排障和卸载都对不上。 |
 | `extension.dir` / `storeUrl` | 第 2 步要用 |
 
 ### A2. 探索这家客户端把 MCP 配置放在哪
@@ -150,7 +150,7 @@ JSON 里你要用到的字段：
 ### A3. 写入
 
 - **写之前先备份**：`cp <配置文件> <配置文件>.bak-$(date +%s)`（Windows：`copy "<配置文件>" "<配置文件>.bak"`）。备份路径要告诉用户。
-- **只加/改 `agent-in-chrome` 这一个键**，文件里其它内容一个字节都不动。
+- **只加/改 `stagefinch` 这一个键**，文件里其它内容一个字节都不动。
 - JSON 配置改完**必须验一遍能不能解析**：`node -e 'JSON.parse(require("fs").readFileSync("<文件>","utf8"))'`。把用户的配置写成坏 JSON，那个客户端会整个起不来——比没装严重得多。
 - 目录不存在就建（那家客户端确实装着的前提下）；**不要给没装的客户端凭空建目录**。
 
@@ -229,9 +229,9 @@ reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\org.liangai.agent_in
 
 ## 安全边界（硬规则）
 
-- **只碰 `agent-in-chrome` 这一个键**。用户配置文件里其它任何内容都不动——那里面常常有别人的 API key 和别的 server。
+- **只碰 `stagefinch` 这一个键**。用户配置文件里其它任何内容都不动——那里面常常有别人的 API key 和别的 server。
 - **改任何配置文件之前先备份**，并把备份路径告诉用户。
-- **不读、不复制、不打印用户的凭据**：token 文件（`~/.agent-in-chrome/` 下那个 0600 的）、配置里别的 server 的 API key、cookie 导出目录。排障要看配置时，只看 `agent-in-chrome` 那一段，别把整份文件贴进对话。
+- **不读、不复制、不打印用户的凭据**：token 文件（`~/.agent-in-chrome/` 下那个 0600 的）、配置里别的 server 的 API key、cookie 导出目录。排障要看配置时，只看 `stagefinch` 那一段，别把整份文件贴进对话。
 - **不擅自重启用户的客户端、不擅自退出他的 Chrome**。说清楚该怎么做，等他自己动手。要收掉某个进程时先说明理由并等他同意。
 - **不擅自卸载**。用户说"重装"时，先跑 `install`（它是幂等的，会覆盖更新）；只有他明确要卸才跑 `uninstall`。
 - **装不上就如实说**，写清楚卡在哪一层、试过什么、看到的原文是什么。别用「应该可以了」收场。

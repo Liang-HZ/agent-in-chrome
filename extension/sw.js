@@ -10,7 +10,7 @@
 
 const HOST_NAME = "org.liangai.agent_in_chrome";
 
-import { DEFAULT_STATE, DORMANT_SWEEP_ALARM, ORPHAN_SWEEP_ALARM, S, SW_BOOTED_AT, SW_HOOKS, agentBySid, agentLabel, cancelledCalls, ensureRestored, groupLedgerDrop, groupLedgerTouch, humanHold, noteAgent, noteCancelled, ourTabs, persist, prefGet, prefSet, sessions, tabOwner, tabsOf } from "./sw/state.js";
+import { DEFAULT_STATE, DORMANT_SWEEP_ALARM, ORPHAN_SWEEP_ALARM, S, SW_BOOTED_AT, SW_HOOKS, agentBySid, agentLabel, attached, cancelledCalls, ensureRestored, groupLedgerDrop, groupLedgerTouch, humanHold, noteAgent, noteCancelled, ourTabs, persist, prefGet, prefSet, sessions, tabOwner, tabsOf } from "./sw/state.js";
 import { ensureAgentWindow, envelopePageFor, groupColor, handleDebuggerDetach, handleTabCreated, handleTabGroupRemoved, handleTabRemoved, handleTabUpdated, housekeeping, onSessionEnd, openAgentWindow, orphanGroups, reclaimForSid, releaseTab, sweepDormant, sweepOrphanGroups, syncGroupTitle, ungroupIfEmptying } from "./sw/tabs-and-groups.js";
 import { applyCursorPref, attach, collectAutoDismissed, collectFocusLosses, collectRecoveryReloads, detach, detachAll, ensureCursorPref, focusLossErrorSuffix, handleOverlayLeaseAlarm, handleStorageChanged, handleTabActivated, handleWindowFocusChanged } from "./sw/cdp-core.js";
 import { COOKIE_ASK_PREFIX, COOKIE_GRANT_PREFIX, COOKIE_ONCE_PREFIX, cookieDomainKey, cookieGateStore, cookieGrantCovers, isSensitiveCookieDomain, pruneCookieGate } from "./sw/cookie-gate.js";
@@ -20,7 +20,7 @@ import { actTools } from "./sw/tools-act.js";
 import { debugTools } from "./sw/tools-debug.js";
 import { handleDebuggerEvent } from "./sw/network-and-redact.js";
 
-const VERSION = "0.62.1";
+const VERSION = "0.62.2";
 S.version = VERSION;
 
 const TOOLS = {

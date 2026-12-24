@@ -177,7 +177,7 @@ console.log("\n\x1b[1m1. 版本协商矩阵（legacy initialize）\x1b[0m");
     r2026.result?.protocolVersion
   );
   check("initialize 声明了 tools.listChanged", r2026.result?.capabilities?.tools?.listChanged === true);
-  check("serverInfo 带上了 name/version", r2026.result?.serverInfo?.name === "agent-in-chrome" && !!r2026.result?.serverInfo?.version);
+  check("serverInfo 带上了 name/version", r2026.result?.serverInfo?.name === "stagefinch" && !!r2026.result?.serverInfo?.version);
   check(
     "serverInfo 带 description / websiteUrl（Implementation 的可选字段）",
     typeof r2026.result?.serverInfo?.description === "string" &&
@@ -202,7 +202,7 @@ console.log("\n\x1b[1m2. server/discover（2026-07-28 规定服务端 MUST 实�
     JSON.stringify(R.supportedVersions)
   );
   check("capabilities 报了 tools", !!R.capabilities?.tools, JSON.stringify(R.capabilities));
-  check("_meta 带 serverInfo（规范：Servers SHOULD include this field）", R._meta?.["io.modelcontextprotocol/serverInfo"]?.name === "agent-in-chrome", JSON.stringify(R._meta));
+  check("_meta 带 serverInfo（规范：Servers SHOULD include this field）", R._meta?.["io.modelcontextprotocol/serverInfo"]?.name === "stagefinch", JSON.stringify(R._meta));
   check("ttlMs 是正数（CacheableResult 必填）", typeof R.ttlMs === "number" && R.ttlMs > 0, String(R.ttlMs));
   check("cacheScope 是 private（工具表因本机配置 / 客户端而异，标 public 是假的）", R.cacheScope === "private", R.cacheScope);
   const init = await s.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "x", version: "0" } });
@@ -237,7 +237,7 @@ console.log("\n\x1b[1m3. modern 分流与 UnsupportedProtocolVersionError\x1b[0m
 
   check("modern tools/list 带 resultType:complete", modernList.result?.resultType === "complete");
   check("modern tools/list 带 ttlMs / cacheScope（ListToolsResult extends CacheableResult）", typeof modernList.result?.ttlMs === "number" && modernList.result?.cacheScope === "private");
-  check("modern tools/list 带 _meta.serverInfo", modernList.result?._meta?.["io.modelcontextprotocol/serverInfo"]?.name === "agent-in-chrome");
+  check("modern tools/list 带 _meta.serverInfo", modernList.result?._meta?.["io.modelcontextprotocol/serverInfo"]?.name === "stagefinch");
   check(
     "两个时代的 tools 数组逐字节相同（年代差别只在外面那层壳上）",
     JSON.stringify(modernList.result.tools) === JSON.stringify(legacyTools)

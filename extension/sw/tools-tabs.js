@@ -1,6 +1,6 @@
 // 会话、标签页管理、标签组、Cookie 迁移与导航工具处理器
 
-import { DEFAULT_STATE, GROUP_TITLE, S, STATES, capped, groupLedgerWrite, humanHold, isOurGroup, ledgerRead, ourTabs, persist, sess, sessions, tabOwner, tabsOf, throwIfHeld, waitForLoad } from "./state.js";
+import { DEFAULT_STATE, GROUP_TITLE, S, STATES, attached, capped, groupLedgerWrite, humanHold, isOurGroup, ledgerRead, ourTabs, persist, sess, sessions, tabOwner, tabsOf, throwIfHeld, waitForLoad } from "./state.js";
 import { agentGroupCount, anchorUrl, assertNavigable, cdpNavigate, createAgentTab, dropTab, groupInto, groupTitle, heldTabs, holdTab, inMyGroup, lastDocStatus, listTabs, releaseBookkeeping, releaseTab, requireTarget, setState, syncGroupTitle, ungroupIfEmptying, withTarget } from "./tabs-and-groups.js";
 import { parseSnapshotMode } from "./dialogs-and-settle.js";
 import { RELOAD_WAIT_MS, attach, cdp, detach, takeFocusLoss } from "./cdp-core.js";

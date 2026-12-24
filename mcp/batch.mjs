@@ -15,7 +15,7 @@ const WAIT_TIMEOUT_CAP_MS = 600_000;
  */
 /** 一个 batch 步骤对象上允许出现的键。别的一律在 plan 阶段拒掉，见下面那段头注释 */
 const KNOWN_STEP_KEYS = new Set(["tool", "name", "args", "arguments", "params"]);
-const OWN_MCP_TOOL_PREFIX_RE = /^(?:(?:mcp__)?agent[-_]in[-_]chrome(?:__|[_.:/-]))(browser_[a-z0-9_]+)$/i;
+const OWN_MCP_TOOL_PREFIX_RE = /^(?:(?:mcp__)?(?:stagefinch|agent[-_]in[-_]chrome)(?:__|[_.:/-]))(browser_[a-z0-9_]+)$/i;
 const BATCH_DENY = {
   browser_batch: "batch 不能套 batch：嵌套之后「第几步断的」不再是一个数，出事就定位不了。把步骤摊平成一串。",
   browser_close_all:

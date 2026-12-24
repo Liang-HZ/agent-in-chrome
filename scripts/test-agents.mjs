@@ -60,10 +60,10 @@ const readOr = (f) => {
 const entrySnapshot = (text) => {
   if (text == null) return null;
   try {
-    const e = JSON.parse(text)?.mcpServers?.["agent-in-chrome"];
+    const e = JSON.parse(text)?.mcpServers?.["stagefinch"];
     return e === undefined ? null : JSON.stringify(e);
   } catch {
-    return text.includes("[mcp_servers.agent-in-chrome]") ? "toml" : null;
+    return text.includes("[mcp_servers.stagefinch]") ? "toml" : null;
   }
 };
 const LIVE_WRITTEN = path.join(REAL_HOME, ".claude.json");
@@ -172,7 +172,7 @@ console.log("\n\x1b[1m卸载：只摘我们的键\x1b[0m");
 
   await quiet(() => runAgents("uninstall", opts(home)));
   const after = JSON.parse(fs.readFileSync(f, "utf8"));
-  check("卸载后我们的键没了", !("agent-in-chrome" in after.mcpServers));
+  check("卸载后我们的键没了", !("stagefinch" in after.mcpServers));
   check("用户中途改的条目保持改后的值（不是还原成装之前）", after.mcpServers.other?.command === "用户后来改的");
   check("用户中途新加的条目还在", after.mcpServers.addedLater?.command === "用户后来加的");
   check("用户中途新加的顶层设置还在", after.theme === "dark");
@@ -182,11 +182,11 @@ console.log("\n\x1b[1m卸载：只摘我们的键\x1b[0m");
 {
   const rel = ".kimi/mcp.json";
   const home = makeHome([
-    [rel, canonicalJson({ mcpServers: { "agent-in-chrome": { command: "node", args: ["/手写的/path.mjs"] }, keep: { command: "keep" } } })],
+    [rel, canonicalJson({ mcpServers: { "stagefinch": { command: "node", args: ["/手写的/path.mjs"] }, keep: { command: "keep" } } })],
   ]);
   await quiet(() => runAgents("uninstall", opts(home)));
   const after = JSON.parse(fs.readFileSync(path.join(home, rel), "utf8"));
-  check("没经我们装、本来就在的条目照样摘掉", !("agent-in-chrome" in after.mcpServers));
+  check("没经我们装、本来就在的条目照样摘掉", !("stagefinch" in after.mcpServers));
   check("同一份文件里别人的条目不受影响", after.mcpServers.keep?.command === "keep");
   fs.rmSync(home, { recursive: true, force: true });
 }
@@ -254,7 +254,7 @@ theme = "dark"
   const home = makeHome([[rel, before]]);
   await quiet(() => runAgents("install", opts(home)));
   const mid = fs.readFileSync(path.join(home, rel), "utf8");
-  check("Codex：写进去了", mid.includes("[mcp_servers.agent-in-chrome]"));
+  check("Codex：写进去了", mid.includes("[mcp_servers.stagefinch]"));
   check("Codex：别人的表还在", mid.includes("[mcp_servers.filesystem]") && mid.includes("[tui]"));
 
   await quiet(() => runAgents("uninstall", opts(home)));
@@ -371,8 +371,8 @@ const deskCfg = (home) => JSON.parse(fs.readFileSync(path.join(home, DESK_REL), 
   ]);
   const r = await withoutClaudeCli(() => quiet(() => runAgents("install", opts(home))));
   const cc = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8"));
-  check("user scope 注册上了", !!cc.mcpServers?.["agent-in-chrome"], JSON.stringify(cc.mcpServers));
-  check("同一轮里桌面端连接器不写", !deskCfg(home).mcpServers["agent-in-chrome"], JSON.stringify(deskCfg(home)));
+  check("user scope 注册上了", !!cc.mcpServers?.["stagefinch"], JSON.stringify(cc.mcpServers));
+  check("同一轮里桌面端连接器不写", !deskCfg(home).mcpServers["stagefinch"], JSON.stringify(deskCfg(home)));
   check("桌面端配置里别人的键一个没动", deskCfg(home).mcpServers.keepme?.command === "keep" && deskCfg(home).globalShortcut === "Alt+C");
   check("不写也就不留备份（没改过文件）", backupsOf(home, DESK_REL).length === 0);
   check("说清楚了为什么不写", r.lines.join("\n").includes("工具命名空间"), r.lines.join("\n").slice(-300));
@@ -385,13 +385,13 @@ const deskCfg = (home) => JSON.parse(fs.readFileSync(path.join(home, DESK_REL), 
       DESK_REL,
       canonicalJson({
         globalShortcut: "Alt+C",
-        mcpServers: { keepme: { command: "keep" }, "agent-in-chrome": { command: "/老的/mcp-launcher.sh", args: [] } },
+        mcpServers: { keepme: { command: "keep" }, "stagefinch": { command: "/老的/mcp-launcher.sh", args: [] } },
       }),
     ],
     [".claude.json", canonicalJson({ mcpServers: {} })],
   ]);
   await withoutClaudeCli(() => quiet(() => runAgents("install", opts(home))));
-  check("已有的桌面端连接器被主动摘掉", !deskCfg(home).mcpServers["agent-in-chrome"], JSON.stringify(deskCfg(home)));
+  check("已有的桌面端连接器被主动摘掉", !deskCfg(home).mcpServers["stagefinch"], JSON.stringify(deskCfg(home)));
   check("摘的时候只摘我们的键", deskCfg(home).mcpServers.keepme?.command === "keep" && deskCfg(home).globalShortcut === "Alt+C");
   check("摘之前留了备份", backupsOf(home, DESK_REL).length >= 1);
   const c = await withoutClaudeCli(() => quiet(() => runAgents("check", opts(home))));
@@ -405,36 +405,36 @@ const deskCfg = (home) => JSON.parse(fs.readFileSync(path.join(home, DESK_REL), 
     [".claude.json", "{ 这不是 JSON"],
   ]);
   const r = await withoutClaudeCli(() => quiet(() => runAgents("install", opts(home))));
-  check("user scope 写不成时，桌面端连接器照写", deskCfg(home).mcpServers["agent-in-chrome"]?.command === opts(home).mcpLauncher, JSON.stringify(deskCfg(home)));
+  check("user scope 写不成时，桌面端连接器照写", deskCfg(home).mcpServers["stagefinch"]?.command === opts(home).mcpLauncher, JSON.stringify(deskCfg(home)));
   check("坏掉的 ~/.claude.json 没被我们改坏", fs.readFileSync(path.join(home, ".claude.json"), "utf8") === "{ 这不是 JSON", r.lines.join("\n").slice(-200));
   fs.rmSync(home, { recursive: true, force: true });
 }
 
 {
   const home = makeHome([
-    [DESK_REL, canonicalJson({ mcpServers: { "agent-in-chrome": { command: "/x/mcp-launcher.sh" }, keepme: { command: "keep" } } })],
-    [".claude.json", canonicalJson({ mcpServers: { "agent-in-chrome": { command: "node" }, existing: { command: "x" } } })],
+    [DESK_REL, canonicalJson({ mcpServers: { "stagefinch": { command: "/x/mcp-launcher.sh" }, keepme: { command: "keep" } } })],
+    [".claude.json", canonicalJson({ mcpServers: { "stagefinch": { command: "node" }, existing: { command: "x" } } })],
   ]);
   await withoutClaudeCli(() => quiet(() => runAgents("uninstall", opts(home))));
-  check("uninstall：桌面端那条照旧摘掉", !deskCfg(home).mcpServers["agent-in-chrome"] && deskCfg(home).mcpServers.keepme?.command === "keep");
+  check("uninstall：桌面端那条照旧摘掉", !deskCfg(home).mcpServers["stagefinch"] && deskCfg(home).mcpServers.keepme?.command === "keep");
   const cc = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8"));
-  check("uninstall：user scope 那条也摘掉", !cc.mcpServers["agent-in-chrome"] && cc.mcpServers.existing?.command === "x");
+  check("uninstall：user scope 那条也摘掉", !cc.mcpServers["stagefinch"] && cc.mcpServers.existing?.command === "x");
   fs.rmSync(home, { recursive: true, force: true });
 }
 
 console.log("\n\x1b[1mDeepSeek Harness：cordis.patch.yml 的整块手术\x1b[0m");
 {
-  const MARKER = "# 由 agent-in-chrome 安装器管理（卸载：npx stagefinch uninstall）";
+  const MARKER = "# 由 stagefinch 安装器管理（卸载：npx stagefinch uninstall）";
   const REL = ".dsh/profiles/web/cordis.patch.yml";
   const PROFILE_PKG = [".dsh/profiles/web/package.json", JSON.stringify({ name: "dsh-profile-web", private: true, dsh: { profile: { bundles: ["@deepseek-ai/dsh-base"] } } })];
   const LAUNCHER = path.join(ROOT, "bin", "agent-in-chrome.mjs");
   const ourBlock = [
     MARKER,
     "- insert:",
-    "    - id: mcp-agent-in-chrome",
+    "    - id: mcp-stagefinch",
     "      name: '@deepseek-ai/dsh-mcp-client'",
     "      config:",
-    "        serverName: agent-in-chrome",
+    "        serverName: stagefinch",
     "        transport: stdio",
     `        command: '${LAUNCHER}'`,
     "        args: []",
@@ -458,7 +458,7 @@ console.log("\n\x1b[1mDeepSeek Harness：cordis.patch.yml 的整块手术\x1b[0m
   }
 
   {
-    const hand = ["- insert:", "    - id: mcp-agent-in-chrome", "      name: '@deepseek-ai/dsh-mcp-client'", "      config:", "        serverName: agent-in-chrome", "        transport: stdio", "        command: /Users/u/old/mcp-launcher.sh", "        args: []", "        reconnect:", "          enabled: true"].join("\n");
+    const hand = ["- insert:", "    - id: mcp-stagefinch", "      name: '@deepseek-ai/dsh-mcp-client'", "      config:", "        serverName: stagefinch", "        transport: stdio", "        command: /Users/u/old/mcp-launcher.sh", "        args: []", "        reconnect:", "          enabled: true"].join("\n");
     const home = makeHome([PROFILE_PKG, [REL, `${othersItem}\n\n${hand}\n`]]);
     await run(home, "install");
     const after = fs.readFileSync(path.join(home, REL), "utf8");
@@ -467,7 +467,7 @@ console.log("\n\x1b[1mDeepSeek Harness：cordis.patch.yml 的整块手术\x1b[0m
   }
 
   {
-    const mixed = ["- insert:", "    - id: mcp-agent-in-chrome", "      name: '@deepseek-ai/dsh-mcp-client'", "      config:", "        serverName: agent-in-chrome", "    - id: other", "      name: '@deepseek-ai/dsh-mcp-client'", "      config:", "        serverName: other"].join("\n");
+    const mixed = ["- insert:", "    - id: mcp-stagefinch", "      name: '@deepseek-ai/dsh-mcp-client'", "      config:", "        serverName: stagefinch", "    - id: other", "      name: '@deepseek-ai/dsh-mcp-client'", "      config:", "        serverName: other"].join("\n");
     const home = makeHome([PROFILE_PKG, [REL, mixed + "\n"]]);
     await run(home, "install");
     check("混写的项不动（装）", fs.readFileSync(path.join(home, REL), "utf8") === mixed + "\n");
@@ -516,11 +516,11 @@ console.log("\n\x1b[1mAntigravity：空配置文件 + 和 Gemini CLI 共用 ~/.g
 
   const ins = await quiet(() => runAgents("install", { ...opts(home), agents: ["antigravity"] }));
   const written = JSON.parse(fs.readFileSync(path.join(home, REL), "utf8"));
-  check("0 字节的配置文件按 {} 算，照样注册得上", !!written.mcpServers?.["agent-in-chrome"], JSON.stringify(written));
+  check("0 字节的配置文件按 {} 算，照样注册得上", !!written.mcpServers?.["stagefinch"], JSON.stringify(written));
   check(
     "GUI 应用走 launcher（拿不到终端 PATH），同 Claude Desktop / Trae",
-    written.mcpServers["agent-in-chrome"].command === path.join(ROOT, "bin", "agent-in-chrome.mjs"),
-    JSON.stringify(written.mcpServers["agent-in-chrome"])
+    written.mcpServers["stagefinch"].command === path.join(ROOT, "bin", "agent-in-chrome.mjs"),
+    JSON.stringify(written.mcpServers["stagefinch"])
   );
   check("装的是 antigravity 这一家", ins.value.installed.includes("antigravity"), JSON.stringify(ins.value));
   check("改动前留了备份", backupsOf(home, REL).length >= 1);
@@ -531,7 +531,7 @@ console.log("\n\x1b[1mAntigravity：空配置文件 + 和 Gemini CLI 共用 ~/.g
 
   await quiet(() => runAgents("uninstall", { ...opts(home), agents: ["antigravity"] }));
   const after = JSON.parse(fs.readFileSync(path.join(home, REL), "utf8"));
-  check("卸载把我们那一个键摘干净（它自己 read-merge-write 这份文件，别的键不能动）", !after.mcpServers?.["agent-in-chrome"], JSON.stringify(after));
+  check("卸载把我们那一个键摘干净（它自己 read-merge-write 这份文件，别的键不能动）", !after.mcpServers?.["stagefinch"], JSON.stringify(after));
   const chk2 = await quiet(() => runAgents("check", { ...opts(home), agents: ["antigravity"] }));
   check("卸载后 check 报未注册", chk2.lines.some((l) => /Antigravity: 未注册/.test(l)), chk2.lines.join("\n"));
   fs.rmSync(home, { recursive: true, force: true });
@@ -549,7 +549,7 @@ console.log("\n\x1b[1mAntigravity：空配置文件 + 和 Gemini CLI 共用 ~/.g
 {
   const home = makeHome([[".gemini/config/mcp_config.json", "  \n\t "], [".kimi/mcp.json", "{ 这不是 JSON"]]);
   const r = await quiet(() => runAgents("install", { ...opts(home), agents: ["antigravity", "kimi"] }));
-  check("纯空白的配置文件也按 {} 算", !!JSON.parse(fs.readFileSync(path.join(home, ".gemini/config/mcp_config.json"), "utf8")).mcpServers?.["agent-in-chrome"]);
+  check("纯空白的配置文件也按 {} 算", !!JSON.parse(fs.readFileSync(path.join(home, ".gemini/config/mcp_config.json"), "utf8")).mcpServers?.["stagefinch"]);
   check("坏 JSON 照旧拒写、原样留着", fs.readFileSync(path.join(home, ".kimi/mcp.json"), "utf8") === "{ 这不是 JSON");
   check("坏 JSON 那家算失败，不拖累别家", r.value.failed.includes("kimi") && r.value.installed.includes("antigravity"), JSON.stringify(r.value));
   fs.rmSync(home, { recursive: true, force: true });
@@ -597,7 +597,7 @@ console.log("\n\x1b[1mQoder IDE：SharedClientCache 的位置按平台分\x1b[0m
   const b = path.join(home, "AppData", "Roaming", "Qoder", "SharedClientCache", "mcp.json");
   check(
     "win32 上 B 存在就写 B（不是退回 A）",
-    !!JSON.parse(fs.readFileSync(b, "utf8"))?.mcpServers?.["agent-in-chrome"],
+    !!JSON.parse(fs.readFileSync(b, "utf8"))?.mcpServers?.["stagefinch"],
     fs.readFileSync(b, "utf8")
   );
   check(
@@ -872,17 +872,17 @@ console.log("\n\x1b[1mWindows 的 GUI 条目形状：cmd /c\x1b[0m");
   const cfgRel = path.join("AppData", "Roaming", "Claude", "claude_desktop_config.json");
   const cfg = path.join(home, cfgRel);
   fs.mkdirSync(path.dirname(cfg), { recursive: true });
-  fs.writeFileSync(cfg, canonicalJson({ mcpServers: { "agent-in-chrome": { command: "cmd", args: ["/c", launcher] } } }));
+  fs.writeFileSync(cfg, canonicalJson({ mcpServers: { "stagefinch": { command: "cmd", args: ["/c", launcher] } } }));
   const winOpts = { home, platform: "win32", serverPath: SERVER_PATH, mcpLauncher: launcher, yes: true, agents: ["claude-desktop"] };
   const r = await quiet(() => runAgents("check", winOpts));
   const said = r.lines.join("\n");
   check("win32 的 check 认得出「已注册」", /Claude Desktop: 已注册/.test(said), said.slice(-300));
   check("check 不再去找一个叫 /c 的文件", !/\/c 不存在/.test(said), said.slice(-300));
 
-  fs.writeFileSync(cfg, canonicalJson({ mcpServers: { keepme: { command: "keep" }, "agent-in-chrome": { command: launcher, args: [] } } }));
+  fs.writeFileSync(cfg, canonicalJson({ mcpServers: { keepme: { command: "keep" }, "stagefinch": { command: launcher, args: [] } } }));
   await quiet(() => runAgents("install", winOpts));
   const after = JSON.parse(fs.readFileSync(cfg, "utf8"));
-  check("旧形状被更新成 cmd /c", after.mcpServers["agent-in-chrome"].command === "cmd" && after.mcpServers["agent-in-chrome"].args[0] === "/c" && after.mcpServers["agent-in-chrome"].args[1] === launcher, JSON.stringify(after));
+  check("旧形状被更新成 cmd /c", after.mcpServers["stagefinch"].command === "cmd" && after.mcpServers["stagefinch"].args[0] === "/c" && after.mcpServers["stagefinch"].args[1] === launcher, JSON.stringify(after));
   check("更新时别人的键没动", after.mcpServers.keepme?.command === "keep", JSON.stringify(after));
   check("更新前留了备份", backupsOf(home, cfgRel).length >= 1, backupsOf(home, cfgRel).join(","));
   const n = backupsOf(home, cfgRel).length;
@@ -992,16 +992,16 @@ console.log("\n\x1b[1mWorkBuddy AI：与国内版互不串写\x1b[0m");
   const r = await quiet(() => runAgents("install", { ...opts(home), agents: ["workbuddy", "workbuddy-ai"] }));
   const ai = JSON.parse(fs.readFileSync(path.join(home, aiRel), "utf8"));
   const cn = JSON.parse(fs.readFileSync(path.join(home, cnRel), "utf8"));
-  check("国际版写进 ~/.workbuddy-ai/mcp.json", ai.mcpServers?.["agent-in-chrome"]?.command === launcher, JSON.stringify(ai));
+  check("国际版写进 ~/.workbuddy-ai/mcp.json", ai.mcpServers?.["stagefinch"]?.command === launcher, JSON.stringify(ai));
   check(
     "国际版条目形状与国内版逐字相同（type/disabled 都带）",
-    JSON.stringify(ai.mcpServers?.["agent-in-chrome"]) ===
+    JSON.stringify(ai.mcpServers?.["stagefinch"]) ===
       JSON.stringify({ type: "stdio", command: launcher, args: [], disabled: false }),
-    JSON.stringify(ai.mcpServers?.["agent-in-chrome"])
+    JSON.stringify(ai.mcpServers?.["stagefinch"])
   );
   check(
     "两家各写各的文件，国内版原有的键没被碰",
-    cn.mcpServers?.["agent-in-chrome"]?.command === launcher && cn.mcpServers?.keepme?.command === "keep",
+    cn.mcpServers?.["stagefinch"]?.command === launcher && cn.mcpServers?.keepme?.command === "keep",
     JSON.stringify(cn)
   );
   check(
@@ -1022,8 +1022,8 @@ console.log("\n\x1b[1mWorkBuddy AI：与国内版互不串写\x1b[0m");
   await quiet(() => runAgents("uninstall", { ...opts(home), agents: ["workbuddy-ai"] }));
   const aiAfter = JSON.parse(fs.readFileSync(path.join(home, aiRel), "utf8"));
   const cnAfter = JSON.parse(fs.readFileSync(path.join(home, cnRel), "utf8"));
-  check("卸载摘掉国际版那条", aiAfter.mcpServers?.["agent-in-chrome"] === undefined, JSON.stringify(aiAfter));
-  check("卸载没碰国内版那条", cnAfter.mcpServers?.["agent-in-chrome"]?.command === launcher, JSON.stringify(cnAfter));
+  check("卸载摘掉国际版那条", aiAfter.mcpServers?.["stagefinch"] === undefined, JSON.stringify(aiAfter));
+  check("卸载没碰国内版那条", cnAfter.mcpServers?.["stagefinch"]?.command === launcher, JSON.stringify(cnAfter));
 }
 
 if (process.platform !== "win32") {
@@ -1079,13 +1079,13 @@ if (process.platform !== "win32") {
   check("Cursor 与 Windsurf 均注册成功", ins.value.installed.includes("cursor") && ins.value.installed.includes("windsurf"), JSON.stringify(ins.value));
   const curCfg = JSON.parse(fs.readFileSync(path.join(home, ".cursor/mcp.json"), "utf8"));
   const wsCfg = JSON.parse(fs.readFileSync(path.join(home, ".codeium/windsurf/mcp_config.json"), "utf8"));
-  check("Cursor 写入 launcher 且保留其他 server", curCfg.mcpServers?.["agent-in-chrome"]?.command === launcher && !!curCfg.mcpServers?.other);
-  check("Windsurf 写入 launcher 且保留其他 server", wsCfg.mcpServers?.["agent-in-chrome"]?.command === launcher && !!wsCfg.mcpServers?.keep);
+  check("Cursor 写入 launcher 且保留其他 server", curCfg.mcpServers?.["stagefinch"]?.command === launcher && !!curCfg.mcpServers?.other);
+  check("Windsurf 写入 launcher 且保留其他 server", wsCfg.mcpServers?.["stagefinch"]?.command === launcher && !!wsCfg.mcpServers?.keep);
 
   await quiet(() => runAgents("uninstall", { ...o, agents: ["cursor", "windsurf"] }));
   const curAfter = JSON.parse(fs.readFileSync(path.join(home, ".cursor/mcp.json"), "utf8"));
   const wsAfter = JSON.parse(fs.readFileSync(path.join(home, ".codeium/windsurf/mcp_config.json"), "utf8"));
-  check("卸载只摘 agent-in-chrome，不动其他 server", !curAfter.mcpServers?.["agent-in-chrome"] && !!curAfter.mcpServers?.other && !wsAfter.mcpServers?.["agent-in-chrome"] && !!wsAfter.mcpServers?.keep);
+  check("卸载只摘 agent-in-chrome，不动其他 server", !curAfter.mcpServers?.["stagefinch"] && !!curAfter.mcpServers?.other && !wsAfter.mcpServers?.["stagefinch"] && !!wsAfter.mcpServers?.keep);
   fs.rmSync(home, { recursive: true, force: true });
 }
 
@@ -1096,14 +1096,20 @@ if (process.platform !== "win32") {
   fakeBrowserDir(home);
   fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
   fs.mkdirSync(path.join(home, ".cursor"), { recursive: true });
-  const customSkill = path.join(home, ".codex", "skills", "agent-in-chrome");
+  const customSkill = path.join(home, ".codex", "skills", "stagefinch");
   fs.mkdirSync(customSkill, { recursive: true });
   fs.writeFileSync(path.join(customSkill, "SKILL.md"), "custom-user-skill");
+  const legacyTarget = path.join(home, ".agent-in-chrome", "skills", "agent-in-chrome");
+  fs.mkdirSync(legacyTarget, { recursive: true });
+  const legacyClaudeLink = path.join(home, ".claude", "skills", "agent-in-chrome");
+  fs.mkdirSync(path.dirname(legacyClaudeLink), { recursive: true });
+  fs.symlinkSync(legacyTarget, legacyClaudeLink, "dir");
 
   const r1 = runInstaller(["--yes", "--no-agents"], home);
-  const claudeLink = path.join(home, ".claude", "skills", "agent-in-chrome");
-  const cursorLink = path.join(home, ".cursor", "skills", "agent-in-chrome");
-  check("检测到 ~/.claude 与 ~/.cursor 时自动链接 skill", r1.status === 0 && fs.lstatSync(claudeLink).isSymbolicLink() && fs.lstatSync(cursorLink).isSymbolicLink(), r1.out.slice(-400));
+  const claudeLink = path.join(home, ".claude", "skills", "stagefinch");
+  const cursorLink = path.join(home, ".cursor", "skills", "stagefinch");
+  check("检测到 ~/.claude 与 ~/.cursor 时自动链接 stagefinch skill", r1.status === 0 && fs.lstatSync(claudeLink).isSymbolicLink() && fs.lstatSync(cursorLink).isSymbolicLink(), r1.out.slice(-400));
+  check("升级安装自动清理旧版受管 agent-in-chrome 软链与旧资产目录", !fs.existsSync(legacyClaudeLink) && !fs.existsSync(legacyTarget), r1.out.slice(-400));
   check("未装 Chrome 扩展时安装引导指向 Chrome 应用商店", r1.out.includes("https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml"), r1.out.slice(-500));
   check("非本安装器托管的自定义 skill 绝不覆盖", fs.readFileSync(path.join(customSkill, "SKILL.md"), "utf8") === "custom-user-skill");
 
@@ -1122,6 +1128,30 @@ if (process.platform !== "win32") {
 
   const un = runInstaller(["--uninstall"], home);
   check("卸载移除托管 skill 链接且保留用户自定义 skill", un.status === 0 && !fs.existsSync(claudeLink) && !fs.existsSync(cursorLink) && fs.readFileSync(path.join(customSkill, "SKILL.md"), "utf8") === "custom-user-skill", un.out.slice(-400));
+  fs.rmSync(home, { recursive: true, force: true });
+}
+
+{
+  console.log("\n\x1b[1m升级迁移：旧键 agent-in-chrome 自动迁为 stagefinch 且不留双份\x1b[0m");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "aic-migrate-key-"));
+  SANDBOX_HOMES.push(home);
+  const o = opts(home);
+  fs.mkdirSync(path.join(home, ".cursor"), { recursive: true });
+  fs.writeFileSync(
+    path.join(home, ".cursor", "mcp.json"),
+    canonicalJson({ mcpServers: { "agent-in-chrome": { command: "/old/launcher.sh", args: [] }, keep: { command: "keep" } } })
+  );
+  fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+  fs.writeFileSync(
+    path.join(home, ".codex", "config.toml"),
+    `# 由 agent-in-chrome 安装器管理（卸载：npx stagefinch uninstall）\n[mcp_servers.agent-in-chrome]\ncommand = "node"\nargs = ["/old/server.mjs"]\n\n[mcp_servers.other]\ncommand = "other"\n`
+  );
+
+  await quiet(() => runAgents("install", { ...o, agents: ["cursor", "codex"] }));
+  const curAfter = JSON.parse(fs.readFileSync(path.join(home, ".cursor", "mcp.json"), "utf8"));
+  const codexAfter = fs.readFileSync(path.join(home, ".codex", "config.toml"), "utf8");
+  check("Cursor 升级后旧键 agent-in-chrome 自动清理且写入 stagefinch（不留双份）", !curAfter.mcpServers["agent-in-chrome"] && !!curAfter.mcpServers.stagefinch && !!curAfter.mcpServers.keep, JSON.stringify(curAfter));
+  check("Codex 升级后旧表 [mcp_servers.agent-in-chrome] 与旧注释自动替换为 [mcp_servers.stagefinch]", !codexAfter.includes("[mcp_servers.agent-in-chrome]") && !codexAfter.includes("# 由 agent-in-chrome") && codexAfter.includes("[mcp_servers.stagefinch]") && codexAfter.includes("[mcp_servers.other]"), codexAfter);
   fs.rmSync(home, { recursive: true, force: true });
 }
 
@@ -1191,7 +1221,7 @@ console.log("\n\x1b[1mS3: 干净 HOME 安装器递归同步 extension/sw/* 与 m
     const frames = String(r.stdout || "").trim().split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
     const init = frames.find((f) => f.id === 1);
     const list = frames.find((f) => f.id === 2);
-    return { initOk: init?.result?.serverInfo?.name === "agent-in-chrome", toolCount: (list?.result?.tools || []).length, stderr: String(r.stderr || "").slice(0, 200) };
+    return { initOk: init?.result?.serverInfo?.name === "stagefinch", toolCount: (list?.result?.tools || []).length, stderr: String(r.stderr || "").slice(0, 200) };
   };
   const desk = smokeMcp({ AGENT_IN_CHROME_SOCK: path.join(home, "desk.sock") });
   const cli = smokeMcp({ AGENT_IN_CHROME_LAUNCH: "1", AGENT_IN_CHROME_SOCK: path.join(home, "cli.sock") });

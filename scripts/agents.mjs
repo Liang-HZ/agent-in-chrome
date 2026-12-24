@@ -11,7 +11,7 @@
 //   - **同一家客户端不注册两遍**：Claude Desktop 的连接器和 Claude Code 的 user scope
 //     注册同名，两条都在时桌面端里的 Claude Code 会话会被连接器抢走工具命名空间。
 //     所以桌面端那条只在 user scope 注册不到位时才写，已经写过的会被主动摘掉。
-//   - 只动 mcpServers["agent-in-chrome"]（Codex 是 [mcp_servers.agent-in-chrome] 表）
+//   - 只动 mcpServers["stagefinch"]（Codex 是 [mcp_servers.stagefinch] 表）
 //     这一个键，文件里其他内容一个字不碰。卸载同理，只摘我们自己的键。
 //   - 令牌内容任何时候不打印（这个模块根本不 import token.mjs，想打也打不了）。
 //
@@ -25,11 +25,11 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { pickMulti } from "./pick.mjs";
 
-const MCP_NAME = "agent-in-chrome";
+const MCP_NAME = "stagefinch";
 const PKG_NAME = JSON.parse(
   fs.readFileSync(path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "package.json"), "utf8")
 ).name;
-const MARKER = `# 由 agent-in-chrome 安装器管理（卸载：npx ${PKG_NAME} uninstall）`;
+const MARKER = `# 由 stagefinch 安装器管理（卸载：npx ${PKG_NAME} uninstall）`;
 
 const ok = (s) => console.log(`  \x1b[32m✓\x1b[0m ${s}`);
 const skip = (s) => console.log(`  \x1b[90m·\x1b[0m ${s}`);
@@ -115,7 +115,7 @@ function delIn(obj, keyPath) {
   if (parent && typeof parent === "object") delete parent[keyPath[keyPath.length - 1]];
 }
 
-const OUR_NAMES = [MCP_NAME, "zcode-in-chrome"];
+const OUR_NAMES = [MCP_NAME, "agent-in-chrome", "zcode-in-chrome"];
 
 /*
  * 按**名字**在整份配置里找出我们的条目，返回它们的路径（不按位置找：位置会变）。
@@ -160,12 +160,12 @@ function installJsonEntry(name, file, entry, { section = DEFAULT_SECTION } = {})
     }
   }
   const cur = getIn(cfg, [...section, MCP_NAME]);
-  if (cur && JSON.stringify(cur) === JSON.stringify(entry)) {
+  const stale = findOurEntries(cfg).filter((h) => h.path.join(".") !== [...section, MCP_NAME].join("."));
+  if (cur && JSON.stringify(cur) === JSON.stringify(entry) && stale.length === 0) {
     ok(`${name}: 已是最新，未改动 ${file}`);
     return;
   }
   const backup = existed ? backupFile(file) : null;
-  const stale = findOurEntries(cfg).filter((h) => h.path.join(".") !== [...section, MCP_NAME].join("."));
   for (const h of stale) delIn(cfg, h.path);
   setIn(cfg, [...section, MCP_NAME], entry);
   const out = JSON.stringify(cfg, null, 2) + "\n";
@@ -234,7 +234,7 @@ function codexFindBlock(lines) {
   const at = lines.findIndex((l) => CODEX_HEADER_RE.test(l));
   if (at === -1) return null;
   let start = at;
-  while (start > 0 && lines[start - 1].trim().startsWith("#") && lines[start - 1].includes(MCP_NAME)) start--;
+  while (start > 0 && lines[start - 1].trim().startsWith("#") && OUR_NAMES.some((n) => lines[start - 1].includes(n))) start--;
   let end = lines.length;
   for (let i = at + 1; i < lines.length; i++) {
     if (/^\s*\[/.test(lines[i])) {
@@ -245,7 +245,7 @@ function codexFindBlock(lines) {
   return { start, end, headerAt: at };
 }
 
-/* 没有就追加，有就整块替换（表头到下一个表头），文件其余部分原样。 */
+/* 没有就追加，有就整块替换（表头到下一个表头），若同时存在新旧多张表一并去重，文件其余部分原样。 */
 function codexUpsert(text, serverPath) {
   const block = codexBlock(serverPath);
   const lines = text.split("\n");
@@ -260,7 +260,11 @@ function codexUpsert(text, serverPath) {
     tail.unshift(lines[end - 1]);
     end--;
   }
-  return [...lines.slice(0, found.start), ...block, ...tail, ...lines.slice(found.end)].join("\n");
+  const before = lines.slice(0, found.start);
+  let after = lines.slice(found.end);
+  const cleanedAfter = codexRemove(after.join("\n"));
+  if (cleanedAfter !== null) after = cleanedAfter.split("\n");
+  return [...before, ...block, ...tail, ...after].join("\n");
 }
 
 /* 只摘我们的表（含管理注释），返回 null 表示本来就没有。 */
@@ -325,7 +329,7 @@ function codexUninstall(name, file) {
 // 不存在 / 空或 `[]` / 顶层全是 `- ` 列表项与注释——其余形状一律不动手，把手动片段
 // 打出来让用户自己贴。宁可少装一家，不许把用户的 profile 写坏。
 
-const DSH_ENTRY_ID = "mcp-agent-in-chrome";
+const DSH_ENTRY_ID = "mcp-stagefinch";
 
 const yamlStr = (s) => `'${String(s).replace(/'/g, "''")}'`;
 
@@ -348,7 +352,7 @@ function dshItemRanges(lines) {
   for (let i = 0; i < lines.length; i++) if (/^- /.test(lines[i]) || /^-$/.test(lines[i])) heads.push(i);
   return heads.map((h, k) => {
     let start = h;
-    while (start > 0 && lines[start - 1].trim().startsWith("#") && lines[start - 1].includes(MCP_NAME)) start--;
+    while (start > 0 && lines[start - 1].trim().startsWith("#") && OUR_NAMES.some((n) => lines[start - 1].includes(n))) start--;
     let end = k + 1 < heads.length ? heads[k + 1] : lines.length;
     while (end > h + 1 && lines[end - 1].trim() === "") end--;
     return { start, end, head: h };
@@ -560,7 +564,8 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
   };
   const desktopHasOurs = () => {
     try {
-      return !!JSON.parse(fs.readFileSync(desktopConfig, "utf8"))?.mcpServers?.[MCP_NAME];
+      const m = JSON.parse(fs.readFileSync(desktopConfig, "utf8"))?.mcpServers;
+      return !!m && OUR_NAMES.some((n) => !!m[n]);
     } catch {
       return false;
     }
@@ -596,9 +601,11 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
         : previewJson(claudeEntry),
       install() {
         if (claudeBin) {
-          try {
-            runClaude(["mcp", "remove", "--scope", "user", MCP_NAME]);
-          } catch {}
+          for (const n of OUR_NAMES) {
+            try {
+              runClaude(["mcp", "remove", "--scope", "user", n]);
+            } catch {}
+          }
           try {
             runClaude(["mcp", "add", "--scope", "user", MCP_NAME, "--", "node", serverPath]);
             ok(`Claude Code: claude mcp add 完成（scope: user，落在 ${claudeJson}）`);
@@ -614,14 +621,19 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       },
       uninstall() {
         if (claudeBin) {
-          try {
-            runClaude(["mcp", "remove", "--scope", "user", MCP_NAME]);
-            ok(`Claude Code: claude mcp remove 完成（scope: user）`);
-          } catch {}
+          let removedAny = false;
+          for (const n of OUR_NAMES) {
+            try {
+              runClaude(["mcp", "remove", "--scope", "user", n]);
+              removedAny = true;
+            } catch {}
+          }
+          if (removedAny) ok(`Claude Code: claude mcp remove 完成（scope: user）`);
         }
         let still = false;
         try {
-          still = !!JSON.parse(fs.readFileSync(claudeJson, "utf8"))?.mcpServers?.[MCP_NAME];
+          const m = JSON.parse(fs.readFileSync(claudeJson, "utf8"))?.mcpServers;
+          still = !!m && OUR_NAMES.some((n) => !!m[n]);
         } catch {}
         if (still) uninstallJsonEntry("Claude Code", claudeJson);
         else if (!claudeBin) skip("Claude Code: 本来就没注册");

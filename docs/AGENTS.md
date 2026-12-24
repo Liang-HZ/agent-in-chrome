@@ -8,18 +8,18 @@
 
 **Claude Code**——有 `claude` 命令时安装器直接调它（等价于你手动跑）：
 ```bash
-claude mcp add --scope user agent-in-chrome -- node <RUNTIME>/server.mjs
+claude mcp add --scope user stagefinch -- node <RUNTIME>/server.mjs
 ```
 没有 `claude` 命令时直接编辑 `~/.claude.json` 顶层的 `mcpServers`：
 ```json
-{ "mcpServers": { "agent-in-chrome": {
+{ "mcpServers": { "stagefinch": {
   "type": "stdio", "command": "node", "args": ["<RUNTIME>/server.mjs"], "env": {}
 } } }
 ```
 
 **Claude Desktop**（macOS `~/Library/Application Support/Claude/claude_desktop_config.json`，Linux `~/.config/Claude/claude_desktop_config.json`）:
 ```json
-{ "mcpServers": { "agent-in-chrome": {
+{ "mcpServers": { "stagefinch": {
   "command": "<RUNTIME>/mcp-launcher.sh", "args": []
 } } }
 ```
@@ -33,7 +33,7 @@ claude mcp add --scope user agent-in-chrome -- node <RUNTIME>/server.mjs
 
 **WorkBuddy**（`~/.workbuddy/mcp.json`，**非隐藏**那份）:
 ```json
-{ "mcpServers": { "agent-in-chrome": {
+{ "mcpServers": { "stagefinch": {
   "type": "stdio", "command": "<RUNTIME>/mcp-launcher.sh", "args": [], "disabled": false
 } } }
 ```
@@ -43,7 +43,7 @@ claude mcp add --scope user agent-in-chrome -- node <RUNTIME>/server.mjs
 
 **WorkBuddy AI**（国际版，`~/.workbuddy-ai/mcp.json`，**非隐藏**那份）:
 ```json
-{ "mcpServers": { "agent-in-chrome": {
+{ "mcpServers": { "stagefinch": {
   "type": "stdio", "command": "<RUNTIME>/mcp-launcher.sh", "args": [], "disabled": false
 } } }
 ```
@@ -66,7 +66,7 @@ claude mcp add --scope user agent-in-chrome -- node <RUNTIME>/server.mjs
 **Antigravity**（`~/.gemini/config/mcp_config.json`，官方文档 antigravity.google/docs/ide/mcp 明写的全局位置；
 IDE 和 agy CLI 共用这一份）也是标准 `mcpServers`，但它是 GUI 应用，所以走 `mcp-launcher.sh`：
 ```json
-{ "mcpServers": { "agent-in-chrome": {
+{ "mcpServers": { "stagefinch": {
   "command": "<RUNTIME>/mcp-launcher.sh", "args": []
 } } }
 ```
@@ -78,7 +78,7 @@ IDE 和 agy CLI 共用这一份）也是标准 `mcpServers`，但它是 GUI 应�
 
 **Cursor**（`~/.cursor/mcp.json`）和 **Windsurf**（`~/.codeium/windsurf/mcp_config.json`）都是标准 `mcpServers` 形状，且均为 GUI IDE，走 `mcp-launcher.sh`（Windows 走 `cmd /c <RUNTIME>\mcp-launcher.bat`）：
 ```json
-{ "mcpServers": { "agent-in-chrome": {
+{ "mcpServers": { "stagefinch": {
   "command": "<RUNTIME>/mcp-launcher.sh", "args": []
 } } }
 ```
@@ -109,7 +109,7 @@ IDE 和 agy CLI 共用这一份）也是标准 `mcpServers`，但它是 GUI 应�
 
 **Codex CLI**（`~/.codex/config.toml`）:
 ```toml
-[mcp_servers.agent-in-chrome]
+[mcp_servers.stagefinch]
 command = "node"
 args = ["<RUNTIME>/server.mjs"]
 ```

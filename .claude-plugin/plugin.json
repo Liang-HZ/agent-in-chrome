@@ -1,6 +1,6 @@
 {
-  "name": "agent-in-chrome",
-  "version": "0.62.1",
+  "name": "stagefinch",
+  "version": "0.62.2",
   "description": "Stagefinch：纯本地 AI 浏览器自动化与 Chrome MCP 插件，让 AI Agent 直接操作已登录的真实 Chrome 标签页，复用现有登录态。",
   "author": {
     "name": "Liang",
@@ -11,7 +11,7 @@
   "skills": "skills",
   "commands": "commands",
   "mcpServers": {
-    "agent-in-chrome": {
+    "stagefinch": {
       "command": "node",
       "args": [
         "${CLAUDE_PLUGIN_ROOT}/mcp/server.mjs"

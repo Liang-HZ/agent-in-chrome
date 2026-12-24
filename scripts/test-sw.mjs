@@ -12162,9 +12162,10 @@ const askKeys = (st) => Object.keys(st.localStorage).filter((k) => k.startsWith(
     read("../scripts/install.mjs").includes('const HOST_NAME = "org.liangai.agent_in_chrome";')
   );
   check(
-    "MCP 配置里那个键没变（改了 = 卸载摘不掉旧条目、同一个 server 挂两遍）",
-    read("../scripts/install.mjs").includes('const MCP_NAME = "agent-in-chrome";') &&
-      read("../scripts/agents.mjs").includes('const MCP_NAME = "agent-in-chrome";')
+    "MCP 配置里那个键已统一为 stagefinch，且 OUR_NAMES 保留 agent-in-chrome 自动迁移清理",
+    read("../scripts/install.mjs").includes('const MCP_NAME = "stagefinch";') &&
+      read("../scripts/agents.mjs").includes('const MCP_NAME = "stagefinch";') &&
+      read("../scripts/agents.mjs").includes('"agent-in-chrome"')
   );
   check(
     "数据目录没变（改了 = 令牌、留痕、扩展稳定副本全部失联）",
@@ -15852,6 +15853,92 @@ console.log("\n\x1b[1mS3: 原生静态 ESM 模块隔离与注入函数零闭包�
     "S3-6: 原生 Node ESM import(extension/sw.js) 全链接成功且全部 MV3 事件监听器在顶层同步注册",
     probe.status === 0 && missingEv.length === 0,
     probe.status !== 0 ? probe.stderr.slice(0, 400) : `缺: ${missingEv.join(", ")}`
+  );
+
+  const esmRun = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+      const listeners = new Map();
+      const sent = [];
+      const ev = (name) => ({
+        addListener(fn) {
+          if (!listeners.has(name)) listeners.set(name, []);
+          listeners.get(name).push(fn);
+        },
+        removeListener() {},
+      });
+      globalThis.chrome = {
+        runtime: {
+          id: "s3-probe",
+          onStartup: ev("runtime.onStartup"),
+          onInstalled: ev("runtime.onInstalled"),
+          onMessage: ev("runtime.onMessage"),
+          connectNative: () => ({
+            onMessage: ev("port.onMessage"),
+            onDisconnect: ev("port.onDisconnect"),
+            postMessage(m) { sent.push(m); },
+            disconnect() {},
+          }),
+          getURL: (p) => "chrome-extension://s3-probe/" + p,
+        },
+        alarms: { onAlarm: ev("alarms.onAlarm"), create() {}, clear() {} },
+        debugger: { onDetach: ev("debugger.onDetach"), onEvent: ev("debugger.onEvent") },
+        tabs: { onActivated: ev("tabs.onActivated"), onRemoved: ev("tabs.onRemoved"), onCreated: ev("tabs.onCreated"), onUpdated: ev("tabs.onUpdated"), query: async () => [] },
+        tabGroups: { onRemoved: ev("tabGroups.onRemoved"), query: async () => [] },
+        windows: { onFocusChanged: ev("windows.onFocusChanged"), getAll: async () => [], get: async () => ({ id: 999 }) },
+        storage: {
+          session: { get: async () => ({ agentWindowId: 999 }), set: async () => {} },
+          local: { get: async () => ({}), set: async () => {}, remove: async () => {} },
+          sync: { get: async () => ({}), set: async () => {} },
+          onChanged: ev("storage.onChanged"),
+        },
+        action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+      };
+      await import(${JSON.stringify(pathToFileURL(path.join(extDir, "sw.js")).href)});
+      const { sweepOrphanGroups, housekeeping } = await import(${JSON.stringify(pathToFileURL(path.join(extDir, "sw", "tabs-and-groups.js")).href)});
+      const { S } = await import(${JSON.stringify(pathToFileURL(path.join(extDir, "sw", "state.js")).href)});
+
+      // 1) 真实调用 browser_status
+      const onPortMsg = listeners.get("port.onMessage")?.[0];
+      await onPortMsg({ id: "esm-1", type: "call", tool: "status", args: {}, session: "s-esm" });
+      const statusRes = sent.find((m) => m.id === "esm-1");
+
+      // 2) 真实调用 popup-status
+      const onRuntimeMsg = listeners.get("runtime.onMessage")?.[0];
+      const popupRes = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("popup-status timeout")), 3000);
+        onRuntimeMsg({ type: "popup-status" }, { id: "s3-probe" }, (r) => {
+          clearTimeout(timer);
+          resolve(r);
+        });
+      });
+
+      // 3) S.agentWindowId 非空时实跑 housekeeping 与 sweepOrphanGroups（防裸 agentWindowId ReferenceError）
+      S.agentWindowId = 999;
+      await housekeeping();
+      const swept = await sweepOrphanGroups();
+
+      console.log(JSON.stringify({
+        statusOk: statusRes?.ok === true && Array.isArray(statusRes?.data?.attachedTabs),
+        statusErr: statusRes?.error || null,
+        popupOk: Array.isArray(popupRes?.attached) && typeof popupRes?.connected === "boolean",
+        sweptCount: swept,
+      }));
+      `,
+    ],
+    { encoding: "utf8" }
+  );
+  let esmOut = null;
+  try {
+    esmOut = JSON.parse(String(esmRun.stdout || "").trim().split("\n").pop() || "null");
+  } catch {}
+  check(
+    "S3-7: 原生 ESM 隔离作用域实跑 status / popup-status / housekeeping / sweepOrphanGroups 零 ReferenceError",
+    esmRun.status === 0 && esmOut?.statusOk === true && esmOut?.popupOk === true && typeof esmOut?.sweptCount === "number",
+    esmRun.status !== 0 ? esmRun.stderr.slice(0, 500) : JSON.stringify(esmOut)
   );
 }
 

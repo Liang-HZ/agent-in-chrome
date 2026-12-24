@@ -53,8 +53,8 @@ If you need your AI agent to interact with **already signed-in web apps, interna
    Or paste this single prompt into any AI coding agent:
    `Install Stagefinch for me by following https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md`
 
-### Why is the MCP config key still `agent-in-chrome`?
-Stagefinch was formerly named *Agent in Chrome*. To guarantee zero-breakage upgrades for existing users across 19 supported AI clients, the internal MCP server key (`agent-in-chrome`), data directory (`~/.agent-in-chrome`), and skill directory (`skills/agent-in-chrome`) remain backward-compatible while the official brand, website (`https://stagefinch.dev`), and unscoped npm package (`stagefinch`) use **Stagefinch**.
+### Why is the data directory still `~/.agent-in-chrome`?
+Stagefinch was formerly named *Agent in Chrome*. To guarantee zero-breakage upgrades for existing users across 19 supported AI clients, the local data directory (`~/.agent-in-chrome`), Chrome Native Messaging host (`org.liangai.agent_in_chrome`), and Chrome Web Store extension ID (`menddiogpdbejmgoeikokenecambioml`) remain backward-compatible, while the official brand, website (`https://stagefinch.dev`), unscoped npm package (`stagefinch`), skills (`skills/stagefinch`), and MCP server key (`stagefinch`, with automatic legacy `agent-in-chrome` migration cleanup) use **Stagefinch**.
 
 ---
 

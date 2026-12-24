@@ -9,9 +9,9 @@
 //   1. 各 Chromium 浏览器的 NativeMessagingHosts/org.liangai.agent_in_chrome.json  （新增文件）
 //   2. 本机各 agent（Claude Code / Claude Desktop / WorkBuddy / ZCode / opencode / Kimi /
 //      Gemini / Antigravity / Trae / Qoder / Codex）的 MCP 配置里
-//      mcpServers["agent-in-chrome"] 这一个键（改前自动备份，详见 scripts/agents.mjs）
-//   3. ~/.agent-in-chrome/skills/{agent-in-chrome,install-agent-in-chrome}/ 与
-//      ~/.agent-in-chrome/commands/{agent-in-chrome,install-agent-in-chrome}.md（新增文件）
+//      mcpServers["stagefinch"] 这一个键（改前自动备份，自动清理旧名 agent-in-chrome，详见 scripts/agents.mjs）
+//   3. ~/.agent-in-chrome/skills/{stagefinch,install-stagefinch}/ 与
+//      ~/.agent-in-chrome/commands/{stagefinch,install-stagefinch}.md（新增文件）
 //
 // 本文件同时被 bin/agent-in-chrome.mjs（npx 入口）import：主流程包在 run(mode, opts)
 // 里导出，直接 node 跑本文件时走文件末尾的主守卫，两个入口行为一致。
@@ -29,7 +29,7 @@ import { orphansFrom, pidAlive, readProfileRecord, stopBrowser } from "../mcp/cd
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = os.homedir();
 const HOST_NAME = "org.liangai.agent_in_chrome";
-const MCP_NAME = "agent-in-chrome";
+const MCP_NAME = "stagefinch";
 const PKG_NAME = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).name;
 
 let MODE = "install";
@@ -1026,26 +1026,33 @@ function doMcp() {
 export const ASSETS = [
   {
     label: "skill",
-    from: path.join(ROOT, "skills", "agent-in-chrome"),
-    to: path.join(DATA_DIR, "skills", "agent-in-chrome"),
-    removeWith: path.join(DATA_DIR, "skills", "agent-in-chrome"),
+    from: path.join(ROOT, "skills", "stagefinch"),
+    to: path.join(DATA_DIR, "skills", "stagefinch"),
+    removeWith: path.join(DATA_DIR, "skills", "stagefinch"),
   },
   {
     label: "command",
-    from: path.join(ROOT, "commands", "agent-in-chrome.md"),
-    to: path.join(DATA_DIR, "commands", "agent-in-chrome.md"),
+    from: path.join(ROOT, "commands", "stagefinch.md"),
+    to: path.join(DATA_DIR, "commands", "stagefinch.md"),
   },
   {
     label: "install skill",
-    from: path.join(ROOT, "skills", "install-agent-in-chrome"),
-    to: path.join(DATA_DIR, "skills", "install-agent-in-chrome"),
-    removeWith: path.join(DATA_DIR, "skills", "install-agent-in-chrome"),
+    from: path.join(ROOT, "skills", "install-stagefinch"),
+    to: path.join(DATA_DIR, "skills", "install-stagefinch"),
+    removeWith: path.join(DATA_DIR, "skills", "install-stagefinch"),
   },
   {
     label: "install command",
-    from: path.join(ROOT, "commands", "install-agent-in-chrome.md"),
-    to: path.join(DATA_DIR, "commands", "install-agent-in-chrome.md"),
+    from: path.join(ROOT, "commands", "install-stagefinch.md"),
+    to: path.join(DATA_DIR, "commands", "install-stagefinch.md"),
   },
+];
+
+const LEGACY_ASSETS = [
+  path.join(DATA_DIR, "skills", "agent-in-chrome"),
+  path.join(DATA_DIR, "skills", "install-agent-in-chrome"),
+  path.join(DATA_DIR, "commands", "agent-in-chrome.md"),
+  path.join(DATA_DIR, "commands", "install-agent-in-chrome.md"),
 ];
 
 /*
@@ -1068,15 +1075,15 @@ const SKILL_COPY_MARKER = ".aic-managed-skill";
  */
 export function agentSkillTargets(home = HOME) {
   return [
-    { name: "全局 Agent Skills", detectDir: path.join(home, ".agents"), dst: path.join(home, ".agents", "skills", "agent-in-chrome") },
-    { name: "Claude Code", detectDir: path.join(home, ".claude"), dst: path.join(home, ".claude", "skills", "agent-in-chrome") },
-    { name: "Codex CLI", detectDir: path.join(home, ".codex"), dst: path.join(home, ".codex", "skills", "agent-in-chrome") },
-    { name: "Cursor", detectDir: path.join(home, ".cursor"), dst: path.join(home, ".cursor", "skills", "agent-in-chrome") },
-    { name: "Antigravity", detectDir: path.join(home, ".gemini", "config"), dst: path.join(home, ".gemini", "config", "skills", "agent-in-chrome") },
-    { name: "Gemini CLI", detectDir: path.join(home, ".gemini"), dst: path.join(home, ".gemini", "skills", "agent-in-chrome") },
-    { name: "opencode", detectDir: path.join(home, ".config", "opencode"), dst: path.join(home, ".config", "opencode", "skills", "agent-in-chrome") },
-    { name: "WorkBuddy", detectDir: path.join(home, ".workbuddy"), dst: path.join(home, ".workbuddy", "skills", "agent-in-chrome") },
-    { name: "WorkBuddy AI", detectDir: path.join(home, ".workbuddy-ai"), dst: path.join(home, ".workbuddy-ai", "skills", "agent-in-chrome") },
+    { name: "全局 Agent Skills", detectDir: path.join(home, ".agents"), dst: path.join(home, ".agents", "skills", "stagefinch"), legacyDst: path.join(home, ".agents", "skills", "agent-in-chrome") },
+    { name: "Claude Code", detectDir: path.join(home, ".claude"), dst: path.join(home, ".claude", "skills", "stagefinch"), legacyDst: path.join(home, ".claude", "skills", "agent-in-chrome") },
+    { name: "Codex CLI", detectDir: path.join(home, ".codex"), dst: path.join(home, ".codex", "skills", "stagefinch"), legacyDst: path.join(home, ".codex", "skills", "agent-in-chrome") },
+    { name: "Cursor", detectDir: path.join(home, ".cursor"), dst: path.join(home, ".cursor", "skills", "stagefinch"), legacyDst: path.join(home, ".cursor", "skills", "agent-in-chrome") },
+    { name: "Antigravity", detectDir: path.join(home, ".gemini", "config"), dst: path.join(home, ".gemini", "config", "skills", "stagefinch"), legacyDst: path.join(home, ".gemini", "config", "skills", "agent-in-chrome") },
+    { name: "Gemini CLI", detectDir: path.join(home, ".gemini"), dst: path.join(home, ".gemini", "skills", "stagefinch"), legacyDst: path.join(home, ".gemini", "skills", "agent-in-chrome") },
+    { name: "opencode", detectDir: path.join(home, ".config", "opencode"), dst: path.join(home, ".config", "opencode", "skills", "stagefinch"), legacyDst: path.join(home, ".config", "opencode", "skills", "agent-in-chrome") },
+    { name: "WorkBuddy", detectDir: path.join(home, ".workbuddy"), dst: path.join(home, ".workbuddy", "skills", "stagefinch"), legacyDst: path.join(home, ".workbuddy", "skills", "agent-in-chrome") },
+    { name: "WorkBuddy AI", detectDir: path.join(home, ".workbuddy-ai"), dst: path.join(home, ".workbuddy-ai", "skills", "stagefinch"), legacyDst: path.join(home, ".workbuddy-ai", "skills", "agent-in-chrome") },
   ];
 }
 
@@ -1099,17 +1106,24 @@ function isManagedSkillLink(dst, dataDir = DATA_DIR) {
   return "foreign";
 }
 
+function cleanupManagedSkillPath(targetPath, label) {
+  if (!targetPath) return;
+  const kind = isManagedSkillLink(targetPath, DATA_DIR);
+  if (kind === "symlink") {
+    fs.unlinkSync(targetPath);
+    ok(`已移除${label}: ${targetPath}`);
+  } else if (kind === "copy") {
+    removeAndReport(label, targetPath);
+  }
+}
+
 function doAgentSkills() {
-  const skillSrc = path.join(DATA_DIR, "skills", "agent-in-chrome");
+  const skillSrc = path.join(DATA_DIR, "skills", "stagefinch");
   for (const t of agentSkillTargets(HOME)) {
     const kind = isManagedSkillLink(t.dst, DATA_DIR);
     if (MODE === "uninstall") {
-      if (kind === "symlink") {
-        fs.unlinkSync(t.dst);
-        ok(`已移除 ${t.name} skill 链接: ${t.dst}`);
-      } else if (kind === "copy") {
-        removeAndReport(`${t.name} skill 副本`, t.dst);
-      }
+      cleanupManagedSkillPath(t.dst, ` ${t.name} skill 链接`);
+      cleanupManagedSkillPath(t.legacyDst, `旧版 ${t.name} skill 链接`);
       continue;
     }
     if (!fs.existsSync(t.detectDir)) continue;
@@ -1119,6 +1133,7 @@ function doAgentSkills() {
       else warn(`${t.name} skill 未链接到 ${t.dst}，重跑 ${REINSTALL_CMD} 可自动同步`);
       continue;
     }
+    cleanupManagedSkillPath(t.legacyDst, `旧版 ${t.name} skill 链接`);
     if (kind === "foreign") {
       skip(`${t.name} skill: ${t.dst} 已存在（非本安装器托管，跳过）`);
       continue;
@@ -1141,7 +1156,7 @@ function doAgentSkills() {
       ok(`${t.name} skill: ${t.dst} → ${skillSrc}`);
     } catch {
       fs.cpSync(skillSrc, t.dst, { recursive: true, force: true });
-      fs.writeFileSync(path.join(t.dst, SKILL_COPY_MARKER), "managed by agent-in-chrome installer\n");
+      fs.writeFileSync(path.join(t.dst, SKILL_COPY_MARKER), "managed by stagefinch installer\n");
       ok(`${t.name} skill: ${t.dst}（副本）`);
     }
   }
@@ -1160,6 +1175,11 @@ function doAssets() {
     }
     copyAsset(a.from, a.to);
     ok(`${a.label}: ${a.to}`);
+  }
+  if (MODE !== "check") {
+    for (const oldPath of LEGACY_ASSETS) {
+      if (fs.existsSync(oldPath)) removeAndReport("旧版资产", oldPath);
+    }
   }
   doAgentSkills();
 }
@@ -1370,7 +1390,7 @@ export function renderConfig(fmt, facts = configFacts()) {
   const { launcher, npx } = facts.mcp;
   if (fmt === "toml") {
     return (
-      `# agent-in-chrome v${facts.version} — Codex 风格的 MCP 配置\n` +
+      `# Stagefinch v${facts.version} — Codex 风格的 MCP 配置\n` +
       `# 本机 launcher 版：路径在安装后稳定，且固化了 node 绝对路径（GUI 客户端没有终端 PATH）\n` +
       `[mcp_servers.${MCP_NAME}]\n` +
       `command = ${tomlStr(launcher.command)}\n` +
@@ -1403,7 +1423,7 @@ function doPrintConfig(fmt, mode) {
     console.error(`生成配置失败：${String(e?.message || e)}`);
     return 1;
   }
-  console.error(`# agent-in-chrome --print-config=${fmt}（只读：没有检查、也没有改动任何文件）`);
+  console.error(`# stagefinch --print-config=${fmt}（只读：没有检查、也没有改动任何文件）`);
   if (mode !== "check") console.error(`# 注意：--print-config 忽略了 ${mode} 这个动作，什么都没装/没卸。`);
   process.stdout.write(text);
   return 0;
@@ -1596,14 +1616,14 @@ ${steps}
   Claude Code / WorkBuddy 跑 \x1b[36m/mcp\x1b[0m 重连即可；别的客户端在 Settings → MCP 里
   重连一下 "${MCP_NAME}"。只有完全没有重连入口的客户端才需要重开。
 
-\x1b[1m然后直接在 agent 里验：\x1b[0m说「列一下我打开的标签页」，或跑 /agent-in-chrome。
+\x1b[1m然后直接在 agent 里验：\x1b[0m说「列一下我打开的标签页」，或跑 /stagefinch。
 能列出你真实的标签页，就说明整条链路通了。
 
 要是不通，\x1b[33m先退出 agent\x1b[0m，再跑这条逐项自检看卡在哪：
   npx ${PKG_NAME}@latest check
 
 （桥接 socket 是单主的：agent 开着的时候它占着通道，自检插不进去。
- 所以自检要在 agent 关闭时跑。装不上、连不通的完整排查步骤在 /install-agent-in-chrome 里。）
+ 所以自检要在 agent 关闭时跑。装不上、连不通的完整排查步骤在 /install-stagefinch 里。）
 `);
   } else if (MODE === "check") {
     console.log("\n上面有 ✗ 的项就是没装好的地方。全绿仍连不上：点扩展图标看弹窗里的断开原因，或点「重连」（不用重启 Chrome）。\n");

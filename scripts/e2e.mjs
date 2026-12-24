@@ -148,7 +148,7 @@ const init = await rpc("initialize", {
 check("initialize 有响应", !!init.result, JSON.stringify(init).slice(0, 120));
 check("协议版本按客户端请求回显", init.result?.protocolVersion === "2025-06-18", init.result?.protocolVersion);
 check("声明了 tools capability", !!init.result?.capabilities?.tools);
-check("serverInfo.name 正确", init.result?.serverInfo?.name === "agent-in-chrome");
+check("serverInfo.name 正确", init.result?.serverInfo?.name === "stagefinch");
 
 {
   const ins = init.result?.instructions || "";
@@ -1076,7 +1076,7 @@ const MCP_LAUNCHER = path.join(RUNTIME_DIR, "mcp-launcher.sh");
     mp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
 
     await waitFor(() => got.has(2), 8000);
-    check("干净环境下能完成 initialize", got.get(1)?.result?.serverInfo?.name === "agent-in-chrome");
+    check("干净环境下能完成 initialize", got.get(1)?.result?.serverInfo?.name === "stagefinch");
 
     const srcCount = (
       fs.readFileSync(path.join(ROOT, "mcp", "tools-schema.mjs"), "utf8").match(/^\s*name: "browser_/gm) || []
@@ -2713,7 +2713,7 @@ if (process.platform === "win32") {
       check("Windows: 一步失败之后，后面的步骤照样跑完 — 注册表键被删掉", !regHas(KEY), u.out.slice(-800));
       check(
         "Windows: 一步失败之后 — agent 配置里的键照样摘掉了",
-        !JSON.parse(fs.readFileSync(path.join(K_HOME, ".kimi", "mcp.json"), "utf8")).mcpServers["agent-in-chrome"]
+        !JSON.parse(fs.readFileSync(path.join(K_HOME, ".kimi", "mcp.json"), "utf8")).mcpServers["stagefinch"]
       );
       check("Windows: 一步失败之后 — 令牌照样删掉了", !fs.existsSync(path.join(DATA, "token")));
       check("Windows: 删得掉的照样删掉（不是撞上一个就整棵放弃）", !fs.existsSync(path.join(RT, "host.mjs")));
@@ -2820,7 +2820,7 @@ if (process.platform === "win32") {
   fs.writeFileSync(
     DESK,
     JSON.stringify(
-      { globalShortcut: "Alt+C", mcpServers: { keepme: { command: "keep" }, "agent-in-chrome": { command: "/老的/mcp-launcher.sh", args: [] } } },
+      { globalShortcut: "Alt+C", mcpServers: { keepme: { command: "keep" }, "stagefinch": { command: "/老的/mcp-launcher.sh", args: [] } } },
       null,
       2
     )
@@ -2890,17 +2890,17 @@ if (process.platform === "win32") {
   }
 
   const kimiCfg = JSON.parse(fs.readFileSync(KIMI, "utf8"));
-  const ourKimi = kimiCfg.mcpServers?.["agent-in-chrome"];
+  const ourKimi = kimiCfg.mcpServers?.["stagefinch"];
   check("Kimi CLI: 写入 {command:'node', args:[server.mjs]}", ourKimi?.command === "node" && ourKimi?.args?.[0] === SERVER, JSON.stringify(ourKimi));
   check("Kimi CLI: 原有的无关 server 原样保留", kimiCfg.mcpServers["other-server"]?.command === "other", JSON.stringify(kimiCfg));
   check("Kimi CLI: 改前留了备份", fs.readdirSync(path.dirname(KIMI)).some((f) => f.startsWith("mcp.json.bak-")));
 
   const zcCfg = JSON.parse(fs.readFileSync(ZC, "utf8"));
-  check("ZCode: 写进 mcp.servers（不是顶层 mcpServers）", zcCfg.mcp?.servers?.["agent-in-chrome"]?.command === LAUNCH && !zcCfg.mcpServers, JSON.stringify(zcCfg));
+  check("ZCode: 写进 mcp.servers（不是顶层 mcpServers）", zcCfg.mcp?.servers?.["stagefinch"]?.command === LAUNCH && !zcCfg.mcpServers, JSON.stringify(zcCfg));
   check("ZCode: 别人的 server 和别的设置都还在", zcCfg.mcp.servers["cua-driver"]?.command === "cua" && zcCfg.theme === "dark", JSON.stringify(zcCfg));
 
   const ocCfg = JSON.parse(fs.readFileSync(OC, "utf8"));
-  const ourOc = ocCfg.mcp?.["agent-in-chrome"];
+  const ourOc = ocCfg.mcp?.["stagefinch"];
   check("opencode: 写成 {type:'local', command:[node, server], enabled:true}",
     ourOc?.type === "local" && ourOc?.command?.[0] === "node" && ourOc?.command?.[1] === SERVER && ourOc?.enabled === true, JSON.stringify(ourOc));
   check("opencode: $schema、model、别人的 server 都没动", ocCfg.$schema && ocCfg.model === "x" && ocCfg.mcp.other?.command?.[0] === "o", JSON.stringify(ocCfg));
@@ -2926,7 +2926,7 @@ if (process.platform === "win32") {
     check("配置目录还不存在时，替它建出来再写（不能 ENOENT）", fs.existsSync(f), out.slice(-300));
     check(
       "建出来的内容是对的",
-      fs.existsSync(f) && !!JSON.parse(fs.readFileSync(f, "utf8")).mcpServers?.["agent-in-chrome"],
+      fs.existsSync(f) && !!JSON.parse(fs.readFileSync(f, "utf8")).mcpServers?.["stagefinch"],
       fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "(没写出来)"
     );
   }
@@ -2934,42 +2934,42 @@ if (process.platform === "win32") {
   check("Kimi CLI: 原有的 context7 还在", !!kimiCfg.mcpServers.context7, JSON.stringify(kimiCfg));
 
   const gemCfg = JSON.parse(fs.readFileSync(GEM, "utf8"));
-  check("Gemini CLI: 注册进 mcpServers", gemCfg.mcpServers?.["agent-in-chrome"]?.args?.[0] === SERVER, JSON.stringify(gemCfg));
+  check("Gemini CLI: 注册进 mcpServers", gemCfg.mcpServers?.["stagefinch"]?.args?.[0] === SERVER, JSON.stringify(gemCfg));
   check("Gemini CLI: 认证方式/主题/别人的 server 一字未动", gemCfg.selectedAuthType === "oauth" && gemCfg.theme === "Default" && gemCfg.mcpServers.git?.command === "uvx", JSON.stringify(gemCfg));
 
   const qodCfg = JSON.parse(fs.readFileSync(QOD, "utf8"));
-  check("Qoder CLI: 写进 ~/.qoder/settings.json，别的设置不动", qodCfg.mcpServers?.["agent-in-chrome"]?.args?.[0] === SERVER && qodCfg.model === "qoder" && !!qodCfg.mcpServers.fetch, JSON.stringify(qodCfg));
-  check("Qoder CLI 和 Qoder IDE 各写各的文件", fs.existsSync(QIDE) && JSON.parse(fs.readFileSync(QIDE, "utf8")).mcpServers?.["agent-in-chrome"] && !qodCfg.mcpServers["agent-in-chrome"].command.endsWith("mcp.json"), "");
+  check("Qoder CLI: 写进 ~/.qoder/settings.json，别的设置不动", qodCfg.mcpServers?.["stagefinch"]?.args?.[0] === SERVER && qodCfg.model === "qoder" && !!qodCfg.mcpServers.fetch, JSON.stringify(qodCfg));
+  check("Qoder CLI 和 Qoder IDE 各写各的文件", fs.existsSync(QIDE) && JSON.parse(fs.readFileSync(QIDE, "utf8")).mcpServers?.["stagefinch"] && !qodCfg.mcpServers["stagefinch"].command.endsWith("mcp.json"), "");
 
   const qideCfg = JSON.parse(fs.readFileSync(QIDE, "utf8"));
-  check("Qoder IDE: 写进 ~/.qoder/mcp.json 且用 launcher", qideCfg.mcpServers?.["agent-in-chrome"]?.command === LAUNCH, JSON.stringify(qideCfg));
+  check("Qoder IDE: 写进 ~/.qoder/mcp.json 且用 launcher", qideCfg.mcpServers?.["stagefinch"]?.command === LAUNCH, JSON.stringify(qideCfg));
   const traeCfg = JSON.parse(fs.readFileSync(TRAE, "utf8"));
-  check("Trae: 写进 profile 下的 User/mcp.json 且用 launcher", traeCfg.mcpServers?.["agent-in-chrome"]?.command === LAUNCH, JSON.stringify(traeCfg));
+  check("Trae: 写进 profile 下的 User/mcp.json 且用 launcher", traeCfg.mcpServers?.["stagefinch"]?.command === LAUNCH, JSON.stringify(traeCfg));
   check("Trae: 原有的 server 还在", traeCfg.mcpServers.existing?.command === "keep", JSON.stringify(traeCfg));
 
   const qcnCli = JSON.parse(fs.readFileSync(QODCN, "utf8"));
   const qcnIde = JSON.parse(fs.readFileSync(QIDECN, "utf8"));
-  check("Qoder CN CLI: 写进 ~/.qoder-cn/settings.json（裸 node）", qcnCli.mcpServers?.["agent-in-chrome"]?.args?.[0] === SERVER, JSON.stringify(qcnCli));
+  check("Qoder CN CLI: 写进 ~/.qoder-cn/settings.json（裸 node）", qcnCli.mcpServers?.["stagefinch"]?.args?.[0] === SERVER, JSON.stringify(qcnCli));
   const qcnHome = JSON.parse(fs.readFileSync(QHOME_CN, "utf8"));
-  check("Qoder CN IDE: QODER_HOME/mcp.json 存在时写它（那才是活配置）", qcnHome.mcpServers?.["agent-in-chrome"]?.command === LAUNCH, JSON.stringify(qcnHome));
-  check("Qoder CN IDE: 不去写已经失效的迁移源", !qcnIde.mcpServers?.["agent-in-chrome"], JSON.stringify(qcnIde));
+  check("Qoder CN IDE: QODER_HOME/mcp.json 存在时写它（那才是活配置）", qcnHome.mcpServers?.["stagefinch"]?.command === LAUNCH, JSON.stringify(qcnHome));
+  check("Qoder CN IDE: 不去写已经失效的迁移源", !qcnIde.mcpServers?.["stagefinch"], JSON.stringify(qcnIde));
   const traeCnCfg = JSON.parse(fs.readFileSync(TRAECN, "utf8"));
-  check("Trae CN: 写进自己的 profile 而不是国际版那个", traeCnCfg.mcpServers?.["agent-in-chrome"]?.command === LAUNCH && !TRAECN.includes("/Trae/"), TRAECN);
+  check("Trae CN: 写进自己的 profile 而不是国际版那个", traeCnCfg.mcpServers?.["stagefinch"]?.command === LAUNCH && !TRAECN.includes("/Trae/"), TRAECN);
 
   const wbCfg = JSON.parse(fs.readFileSync(WB, "utf8"));
-  const ourWb = wbCfg.mcpServers?.["agent-in-chrome"];
+  const ourWb = wbCfg.mcpServers?.["stagefinch"];
   check("WorkBuddy: 写入 launcher（不是裸 node）", ourWb?.command === LAUNCH && !ourWb?.args?.length, JSON.stringify(ourWb));
   check("WorkBuddy: 条目形状带 type/disabled:false", ourWb?.type === "stdio" && ourWb?.disabled === false, JSON.stringify(ourWb));
   check("WorkBuddy: 写的是活配置 mcp.json（不是它自己的输出文件）", !WB.endsWith("/.mcp.json"), WB);
   const wbOld = JSON.parse(fs.readFileSync(WB_OLD, "utf8"));
-  check("WorkBuddy: 写错地方的旧注册被摘掉", !wbOld.mcpServers["agent-in-chrome"], JSON.stringify(wbOld));
+  check("WorkBuddy: 写错地方的旧注册被摘掉", !wbOld.mcpServers["stagefinch"], JSON.stringify(wbOld));
   check("WorkBuddy: 摘旧注册时 connector-proxy 一字不动", wbOld.mcpServers["connector-proxy"]?.url === "http://127.0.0.1:51042/mcp", JSON.stringify(wbOld));
   check("WorkBuddy: 原有的用户条目原样保留", wbCfg.mcpServers["my-tool"]?.command === "mytool", JSON.stringify(wbCfg));
 
   const codexText = fs.readFileSync(CODEX, "utf8");
   check(
     "Codex: 追加了我们的 TOML 表",
-    codexText.includes("[mcp_servers.agent-in-chrome]") && codexText.includes(`command = "node"`) && codexText.includes(JSON.stringify(SERVER)),
+    codexText.includes("[mcp_servers.stagefinch]") && codexText.includes(`command = "node"`) && codexText.includes(JSON.stringify(SERVER)),
     codexText
   );
   check(
@@ -2977,13 +2977,13 @@ if (process.platform === "win32") {
     codexText.includes(`model = "gpt-5"`) && codexText.includes(`[mcp_servers.other]\ncommand = "othercmd"\nargs = ["y"]`) && codexText.includes(`[history]\npersistence = "save-all"`),
     codexText
   );
-  check("Codex: 带了管理标记注释（卸载时据此一并清掉）", /#.*agent-in-chrome/.test(codexText));
+  check("Codex: 带了管理标记注释（卸载时据此一并清掉）", /#.*stagefinch/.test(codexText));
   check("Codex: 改前留了备份", fs.readdirSync(path.dirname(CODEX)).some((f) => f.startsWith("config.toml.bak-")));
 
   const deskCfg = JSON.parse(fs.readFileSync(DESK, "utf8"));
   check(
     "Claude Desktop: user scope 在，就不留同名连接器（埋着的那条被摘掉）",
-    !deskCfg.mcpServers?.["agent-in-chrome"],
+    !deskCfg.mcpServers?.["stagefinch"],
     JSON.stringify(deskCfg.mcpServers)
   );
   check("Claude Desktop: 摘的时候只摘我们的键", deskCfg.globalShortcut === "Alt+C" && deskCfg.mcpServers.keepme?.command === "keep");
@@ -2994,7 +2994,7 @@ if (process.platform === "win32") {
   const ccCfg = JSON.parse(fs.readFileSync(CLAUDE_JSON, "utf8"));
   check(
     "Claude Code（无 claude 二进制时回落编辑 ~/.claude.json）: 写入条目",
-    ccCfg.mcpServers?.["agent-in-chrome"]?.command === "node" && ccCfg.mcpServers["agent-in-chrome"].args?.[0] === SERVER,
+    ccCfg.mcpServers?.["stagefinch"]?.command === "node" && ccCfg.mcpServers["stagefinch"].args?.[0] === SERVER,
     JSON.stringify(ccCfg.mcpServers)
   );
   check(
@@ -3009,7 +3009,7 @@ if (process.platform === "win32") {
 
   const out2 = runInstaller([]);
   const codexText2 = fs.readFileSync(CODEX, "utf8");
-  check("重复安装: Codex 表不重复", (codexText2.match(/\[mcp_servers\.agent-in-chrome\]/g) || []).length === 1, codexText2);
+  check("重复安装: Codex 表不重复", (codexText2.match(/\[mcp_servers\.stagefinch\]/g) || []).length === 1, codexText2);
   check("重复安装: Codex 内容逐字不变", codexText2 === codexText);
   check("重复安装: Kimi CLI 条目不变", JSON.stringify(JSON.parse(fs.readFileSync(KIMI, "utf8"))) === JSON.stringify(kimiCfg));
   check(
@@ -3024,8 +3024,8 @@ if (process.platform === "win32") {
 
   {
     const moved = JSON.parse(fs.readFileSync(KIMI, "utf8"));
-    moved.someOtherSection = { "agent-in-chrome": moved.mcpServers["agent-in-chrome"] };
-    delete moved.mcpServers["agent-in-chrome"];
+    moved.someOtherSection = { "stagefinch": moved.mcpServers["stagefinch"] };
+    delete moved.mcpServers["stagefinch"];
     fs.writeFileSync(KIMI, JSON.stringify(moved, null, 2));
     fs.writeFileSync(CODEX, fs.readFileSync(CODEX, "utf8") + `\n[mcp_servers.zcode-in-chrome]\ncommand = "/gone/zcode/mcp-launcher.sh"\nargs = []\n`);
     const gem = JSON.parse(fs.readFileSync(GEM, "utf8"));
@@ -3054,47 +3054,47 @@ if (process.platform === "win32") {
   const kimiCfg3 = JSON.parse(fs.readFileSync(KIMI, "utf8"));
   check(
     "uninstall: Kimi CLI 只移除我们的键",
-    !kimiCfg3.mcpServers["agent-in-chrome"] && kimiCfg3.mcpServers["other-server"]?.command === "other",
+    !kimiCfg3.mcpServers["stagefinch"] && kimiCfg3.mcpServers["other-server"]?.command === "other",
     JSON.stringify(kimiCfg3)
   );
-  check("uninstall: Trae 只摘我们的键", !JSON.parse(fs.readFileSync(TRAE, "utf8")).mcpServers["agent-in-chrome"] && !!JSON.parse(fs.readFileSync(TRAE, "utf8")).mcpServers.existing);
+  check("uninstall: Trae 只摘我们的键", !JSON.parse(fs.readFileSync(TRAE, "utf8")).mcpServers["stagefinch"] && !!JSON.parse(fs.readFileSync(TRAE, "utf8")).mcpServers.existing);
   check("uninstall: Qoder 的两个候选位置都清干净（迁移源里留着会在下次首启诈尸）",
-    !JSON.parse(fs.readFileSync(QHOME_CN, "utf8")).mcpServers["agent-in-chrome"] &&
-      !JSON.parse(fs.readFileSync(QIDECN, "utf8")).mcpServers["agent-in-chrome"]);
+    !JSON.parse(fs.readFileSync(QHOME_CN, "utf8")).mcpServers["stagefinch"] &&
+      !JSON.parse(fs.readFileSync(QIDECN, "utf8")).mcpServers["stagefinch"]);
   const zcCfg3 = JSON.parse(fs.readFileSync(ZC, "utf8"));
-  check("uninstall: ZCode 只摘我们的键", !zcCfg3.mcp.servers["agent-in-chrome"] && !!zcCfg3.mcp.servers["cua-driver"] && zcCfg3.theme === "dark", JSON.stringify(zcCfg3));
+  check("uninstall: ZCode 只摘我们的键", !zcCfg3.mcp.servers["stagefinch"] && !!zcCfg3.mcp.servers["cua-driver"] && zcCfg3.theme === "dark", JSON.stringify(zcCfg3));
   const ocCfg3 = JSON.parse(fs.readFileSync(OC, "utf8"));
-  check("uninstall: opencode 只摘我们的键", !ocCfg3.mcp["agent-in-chrome"] && !!ocCfg3.mcp.other, JSON.stringify(ocCfg3));
+  check("uninstall: opencode 只摘我们的键", !ocCfg3.mcp["stagefinch"] && !!ocCfg3.mcp.other, JSON.stringify(ocCfg3));
   const gemCfg3 = JSON.parse(fs.readFileSync(GEM, "utf8"));
-  check("uninstall: Gemini 只摘我们的键，别的设置不动", !gemCfg3.mcpServers["agent-in-chrome"] && !!gemCfg3.mcpServers.git && gemCfg3.theme === "Default", JSON.stringify(gemCfg3));
+  check("uninstall: Gemini 只摘我们的键，别的设置不动", !gemCfg3.mcpServers["stagefinch"] && !!gemCfg3.mcpServers.git && gemCfg3.theme === "Default", JSON.stringify(gemCfg3));
   const wbCfg3 = JSON.parse(fs.readFileSync(WB, "utf8"));
   check(
     "uninstall: WorkBuddy 只移除我们的键",
-    !wbCfg3.mcpServers["agent-in-chrome"] && !!wbCfg3.mcpServers["my-tool"],
+    !wbCfg3.mcpServers["stagefinch"] && !!wbCfg3.mcpServers["my-tool"],
     JSON.stringify(wbCfg3)
   );
   const wbOld3 = JSON.parse(fs.readFileSync(WB_OLD, "utf8"));
   check(
     "uninstall: WorkBuddy 输出文件里的 connector-proxy 不受牵连",
-    !wbOld3.mcpServers["agent-in-chrome"] && !!wbOld3.mcpServers["connector-proxy"],
+    !wbOld3.mcpServers["stagefinch"] && !!wbOld3.mcpServers["connector-proxy"],
     JSON.stringify(wbOld3)
   );
   const codexText3 = fs.readFileSync(CODEX, "utf8");
   check(
     "uninstall: Codex 只移除我们的表",
-    !codexText3.includes("[mcp_servers.agent-in-chrome]") && codexText3.includes("[mcp_servers.other]") && codexText3.includes(`model = "gpt-5"`) && codexText3.includes("[history]"),
+    !codexText3.includes("[mcp_servers.stagefinch]") && codexText3.includes("[mcp_servers.other]") && codexText3.includes(`model = "gpt-5"`) && codexText3.includes("[history]"),
     codexText3
   );
   check("uninstall: Codex 的管理注释一并清掉", !/#.*agent-in-chrome/.test(codexText3), codexText3);
   const deskCfg3 = JSON.parse(fs.readFileSync(DESK, "utf8"));
   check(
     "uninstall: Desktop 只移除我们的键",
-    !deskCfg3.mcpServers["agent-in-chrome"] && deskCfg3.mcpServers.keepme?.command === "keep" && deskCfg3.globalShortcut === "Alt+C"
+    !deskCfg3.mcpServers["stagefinch"] && deskCfg3.mcpServers.keepme?.command === "keep" && deskCfg3.globalShortcut === "Alt+C"
   );
   const ccCfg3 = JSON.parse(fs.readFileSync(CLAUDE_JSON, "utf8"));
   check(
     "uninstall: ~/.claude.json 只移除我们的键",
-    !ccCfg3.mcpServers["agent-in-chrome"] && ccCfg3.mcpServers.existing?.command === "x" && ccCfg3.numStartups === 42
+    !ccCfg3.mcpServers["stagefinch"] && ccCfg3.mcpServers.existing?.command === "x" && ccCfg3.numStartups === 42
   );
   check("uninstall: 报出了它移除的东西", /移除/.test(outU) && outU.includes(KIMI));
   {
@@ -3102,28 +3102,28 @@ if (process.platform === "win32") {
     check("uninstall: 摘之前留了备份，且收敛到还原点那一份", baks.length === 1, JSON.stringify(baks));
     check(
       "uninstall: 留下的那份是卸载前快照（含我们即将摘掉的表）",
-      baks.length === 1 && fs.readFileSync(path.join(path.dirname(CODEX), baks[0]), "utf8").includes("[mcp_servers.agent-in-chrome]"),
+      baks.length === 1 && fs.readFileSync(path.join(path.dirname(CODEX), baks[0]), "utf8").includes("[mcp_servers.stagefinch]"),
       baks[0]
     );
   }
 
   runInstaller(["--agents=kimi", "--yes"]);
-  check("--agents=kimi: Kimi CLI 注册上了", !!JSON.parse(fs.readFileSync(KIMI, "utf8")).mcpServers["agent-in-chrome"]);
-  check("--agents=kimi: Codex 没被动", !fs.readFileSync(CODEX, "utf8").includes("[mcp_servers.agent-in-chrome]"));
-  check("--agents=kimi: Desktop 没被动", !JSON.parse(fs.readFileSync(DESK, "utf8")).mcpServers["agent-in-chrome"]);
-  check("--agents=kimi: WorkBuddy 没被动", !JSON.parse(fs.readFileSync(WB, "utf8")).mcpServers["agent-in-chrome"]);
+  check("--agents=kimi: Kimi CLI 注册上了", !!JSON.parse(fs.readFileSync(KIMI, "utf8")).mcpServers["stagefinch"]);
+  check("--agents=kimi: Codex 没被动", !fs.readFileSync(CODEX, "utf8").includes("[mcp_servers.stagefinch]"));
+  check("--agents=kimi: Desktop 没被动", !JSON.parse(fs.readFileSync(DESK, "utf8")).mcpServers["stagefinch"]);
+  check("--agents=kimi: WorkBuddy 没被动", !JSON.parse(fs.readFileSync(WB, "utf8")).mcpServers["stagefinch"]);
   check("--agents=kimi: ZCode / opencode / Gemini / Trae 全没被动",
-    !JSON.parse(fs.readFileSync(ZC, "utf8")).mcp.servers["agent-in-chrome"] &&
-      !JSON.parse(fs.readFileSync(OC, "utf8")).mcp["agent-in-chrome"] &&
-      !JSON.parse(fs.readFileSync(GEM, "utf8")).mcpServers["agent-in-chrome"] &&
-      !JSON.parse(fs.readFileSync(TRAE, "utf8")).mcpServers["agent-in-chrome"]);
+    !JSON.parse(fs.readFileSync(ZC, "utf8")).mcp.servers["stagefinch"] &&
+      !JSON.parse(fs.readFileSync(OC, "utf8")).mcp["stagefinch"] &&
+      !JSON.parse(fs.readFileSync(GEM, "utf8")).mcpServers["stagefinch"] &&
+      !JSON.parse(fs.readFileSync(TRAE, "utf8")).mcpServers["stagefinch"]);
   runInstaller(["--uninstall"]);
   runInstaller(["--no-agents"]);
   check(
     "--no-agents: 一个 agent 配置都不动",
-    !fs.readFileSync(CODEX, "utf8").includes("[mcp_servers.agent-in-chrome]") &&
-      !JSON.parse(fs.readFileSync(KIMI, "utf8")).mcpServers["agent-in-chrome"] &&
-      !JSON.parse(fs.readFileSync(CLAUDE_JSON, "utf8")).mcpServers["agent-in-chrome"]
+    !fs.readFileSync(CODEX, "utf8").includes("[mcp_servers.stagefinch]") &&
+      !JSON.parse(fs.readFileSync(KIMI, "utf8")).mcpServers["stagefinch"] &&
+      !JSON.parse(fs.readFileSync(CLAUDE_JSON, "utf8")).mcpServers["stagefinch"]
   );
 
   const K2 = path.join(TMP, "k2-home");
@@ -3148,7 +3148,7 @@ if (process.platform === "win32") {
   );
   check(
     "只有 .kimi 目录时也能注册（新建 mcp.json）",
-    JSON.parse(fs.readFileSync(path.join(K2, ".kimi", "mcp.json"), "utf8")).mcpServers["agent-in-chrome"]?.command === "node"
+    JSON.parse(fs.readFileSync(path.join(K2, ".kimi", "mcp.json"), "utf8")).mcpServers["stagefinch"]?.command === "node"
   );
 }
 
@@ -3204,7 +3204,7 @@ console.log("\n\x1b[1mL. bin 分发器\x1b[0m");
   );
   check(
     "serve 起的是真 MCP server（initialize 能握手）",
-    await waitFor(() => sInit?.result?.serverInfo?.name === "agent-in-chrome", 8000),
+    await waitFor(() => sInit?.result?.serverInfo?.name === "stagefinch", 8000),
     JSON.stringify(sInit).slice(0, 160)
   );
   sp.kill();
@@ -3666,7 +3666,7 @@ console.log("\n\x1b[1mN. 会话身份跨进程重启存活\x1b[0m");
     903: {
       ppid: 900,
       command:
-        '/Users/x/Library/Application Support/Claude/claude-code/2.1.227/claude.app/Contents/MacOS/claude --mcp-config {"mcpServers":{"agent-in-chrome":{"command":"node","args":["/Users/x/.agent-in-chrome/agent-in-chrome/server.mjs"]}}}',
+        '/Users/x/Library/Application Support/Claude/claude-code/2.1.227/claude.app/Contents/MacOS/claude --mcp-config {"mcpServers":{"stagefinch":{"command":"node","args":["/Users/x/.agent-in-chrome/agent-in-chrome/server.mjs"]}}}',
     },
   };
   const info = (pid) => tree[pid] || { ppid: null, command: "" };
