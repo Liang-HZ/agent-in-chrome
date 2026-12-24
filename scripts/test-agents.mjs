@@ -145,7 +145,7 @@ console.log("\n\x1b[1m卸载：只摘我们的键\x1b[0m");
   const afterInstall = readAll(home, rels);
   check(
     "install 把条目写进了每一家",
-    rels.every((r) => afterInstall[r].includes("agent-in-chrome")),
+    rels.every((r) => afterInstall[r].includes('"stagefinch"')),
     JSON.stringify(ins.value)
   );
 
@@ -313,7 +313,7 @@ console.log("\n\x1b[1m单家失败的隔离\x1b[0m");
   check("已探测到的客户端：建父目录并注册成功", fs.existsSync(path.join(home, ".qoder", "settings.json")));
   check("这不算失败（不进 failed）", !r.value.failed.includes("qoder-cli"), JSON.stringify(r.value));
   check("同一轮里别家照样装上", r.value.installed.includes("kimi"), JSON.stringify(r.value));
-  check("kimi 的配置真的写进去了", fs.readFileSync(path.join(home, rel), "utf8").includes("agent-in-chrome"));
+  check("kimi 的配置真的写进去了", fs.readFileSync(path.join(home, rel), "utf8").includes('"stagefinch"'));
   fs.rmSync(home, { recursive: true, force: true });
 }
 
