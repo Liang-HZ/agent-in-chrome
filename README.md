@@ -2,13 +2,14 @@
 
 # Stagefinch
 
-**让 AI agent 操作你已经登录的那个 Chrome，而不是另起一个空白浏览器。**
+**让 AI agent 操作你已经登录的那个 Chrome，而不是另起一个空白浏览器。**  
+*Let your AI agent drive the real, signed-in Chrome you already use — 100% local, zero cloud relay, zero dependencies.*
 
 by Liang · [liangai.org](https://liangai.org) · *(formerly Agent in Chrome)*
 
 直接继承你现有的登录态——内网系统、OA、Gmail、后台管理页，不用再解决一遍身份问题。
 
-[English](./README.en.md) · [官网](https://stagefinch.dev) · [Chrome 应用商店](https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml) · [让 Agent 替你装](./AGENT_INSTALL.md) · [快速开始](#快速开始) · [对比其他方案](#和其他方案怎么选) · [深度架构对比](./docs/COMPARISON.md) · [两种模式](#两种模式) · [工具清单](#工具清单) · [安全与透明度](#安全与透明度)
+[English Documentation (README.en.md)](./README.en.md) · [官网](https://stagefinch.dev) · [Chrome 应用商店](https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml) · [让 Agent 替你装](./AGENT_INSTALL.md) · [快速开始](#快速开始) · [对比其他方案](#和其他方案怎么选) · [深度架构对比](./docs/COMPARISON.md) · [两种模式](#两种模式) · [工具清单](#工具清单) · [安全与透明度](#安全与透明度)
 
 [![Chrome Web Store](https://img.shields.io/badge/Chrome%20Web%20Store-安装扩展-4285F4?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml)
 [![npm](https://img.shields.io/npm/v/stagefinch?color=cb3837&label=npm)](https://www.npmjs.com/package/stagefinch)
@@ -16,6 +17,10 @@ by Liang · [liangai.org](https://liangai.org) · *(formerly Agent in Chrome)*
 [![测试](https://img.shields.io/github/actions/workflow/status/Liang-HZ/stagefinch/test.yml?branch=main&label=%E6%B5%8B%E8%AF%95)](https://github.com/Liang-HZ/stagefinch/actions/workflows/test.yml)
 
 </div>
+
+> **English Quick Start** ([full English docs → README.en.md](./README.en.md)): Paste into any AI agent:  
+> ``Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it.``  
+> Or manual 2-step setup: install the [Chrome Web Store extension](https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml), then run `npx -y stagefinch@latest install` (Node.js 18+).
 
 ---
 
@@ -33,13 +38,13 @@ Stagefinch（原名 Agent in Chrome）把你本机的 AI agent（Claude Code、C
 
 ### 方式 A（最省事）：直接贴给你的任意 AI agent 自动装
 
-**无需预装任何 skill**，把下面这句话发给你的 AI agent（Claude Code / Cursor / Windsurf / Codex / Antigravity / Gemini CLI / Trae / WorkBuddy……）：
+**无需预装任何 skill**，把下面这句话发给你的任意 AI agent（Claude Code / Cursor / Windsurf / Codex / Antigravity / Gemini CLI / Trae / WorkBuddy 或任意其他 MCP 客户端）：
 
 ```text
-帮我安装 Stagefinch，按 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md 执行
+帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。
 ```
 
-agent 会自动完成环境检查、本机桥接安装、19 家客户端 MCP 注册与 skill 同步，只把唯一需要你点 1 下的 Chrome 应用商店链接发给你。
+agent 会自动完成环境检查、本机桥接安装、19 家内置客户端或任意未收录客户端的自主配置与 skill 同步（离线不依赖 GitHub），只把唯一需要你点 1 下的 Chrome 应用商店链接（或无商店离线解压路径）发给你。
 
 ### 方式 B：自己手动两步装（30 秒，先后顺序随意，不用重启 Chrome）
 
@@ -47,23 +52,25 @@ agent 会自动完成环境检查、本机桥接安装、19 家客户端 MCP 注
 2. **终端跑一行装本机桥接组件**：
 
 ```bash
-npx stagefinch@latest install     # 安装（全部可逆，改前自动备份）
-npx stagefinch check              # 自检，不改任何东西（任一项未过返回非零）
-npx stagefinch uninstall          # 卸载，全部可逆
+npx -y stagefinch@latest install     # 安装（全部可逆，改前自动备份；支持 --lang=zh|en）
+npx -y stagefinch@latest check       # 自检，不改任何东西（支持 --json / --offline）
+npx -y stagefinch@latest uninstall   # 卸载，全部可逆
 ```
 
+> 中国大陆或受限网络：加国内镜像 `npx -y --registry=https://registry.npmmirror.com stagefinch@latest install`；无法访问 Chrome 应用商店可展开下方离线「加载已解压」步骤（`~/.stagefinch/extension`，ID `eknmigackgheebnojadpjepdoebpfnil`）。
+
 安装器会自动完成：
-1. 同步运行时到 `~/.stagefinch/runtime/`，写入全部 Chromium 浏览器的 `NativeMessagingHosts/dev.stagefinch.host.json` 清单（已放行官方商店扩展 ID `menddiogpdbejmgoeikokenecambioml`）；
+1. 同步运行时到 `~/.stagefinch/runtime/`，写入全部 Chromium 浏览器的 `NativeMessagingHosts/dev.stagefinch.host.json` 清单（已放行官方商店扩展 ID `menddiogpdbejmgoeikokenecambioml` 与离线解压 ID `eknmigackgheebnojadpjepdoebpfnil`）；
 2. 自动探测本机已装的 **19 家 AI 客户端**（Claude Code / Claude Desktop / Cursor / Windsurf / Codex CLI / Antigravity / Gemini CLI / opencode / Kimi CLI / WorkBuddy / WorkBuddy AI / ZCode / Qoder CLI / Qoder IDE / Trae / DeepSeek Harness 及国内版 Qoder CN / Trae CN），逐个备份并注册 MCP（`--yes` 跳过确认，`--agents=claude-code,cursor,codex` 限定范围，`--no-agents` 跳过注册）；
 3. 生成本机唯一连接令牌（`~/.stagefinch/token`，权限 `0600`）；
 4. 同步 `stagefinch` 使用 skill 到 `~/.stagefinch/skills/` 并自动软链进已检测到的客户端全局 skills 目录（不覆盖你手工管理的目录）。
 
-> 没收录的客户端？让 agent 读 [AGENT_INSTALL.md](./AGENT_INSTALL.md) 或跑 `/install-stagefinch`（先用 `npx stagefinch check --print-config` 拿本机精确路径再写入）。
+> 没收录的客户端？让 agent 跑 `npx -y stagefinch@latest guide`（或读 [AGENT_INSTALL.md](./AGENT_INSTALL.md)）按自主 4 步流程用 `npx -y stagefinch@latest check --json --offline` 获取本机精确配置再安全写入。
 
 <details>
 <summary>无法访问 Chrome 应用商店？离线 / 开发者「加载已解压」备选步骤</summary>
 
-1. 先跑完上面的 `npx stagefinch@latest install`（它会把完整扩展副本落到 `~/.stagefinch/extension`；git 克隆用户使用仓库里的 `extension/`）；
+1. 先跑完上面的 `npx -y stagefinch@latest install`（它会把完整扩展副本落到 `~/.stagefinch/extension`；git 克隆用户使用仓库里的 `extension/`）；
 2. 地址栏输入 `chrome://extensions` 回车，右上角打开「开发者模式」；
 3. 点「加载已解压的扩展程序」，选择 `~/.stagefinch/extension`（macOS 文件选择器按 `⌘⇧G` 粘路径，或按 `⌘⇧.` 显示隐藏目录）；
 4. 核对卡片上的扩展 ID 为 `eknmigackgheebnojadpjepdoebpfnil`，再把它钉到工具栏。
@@ -88,7 +95,7 @@ npx stagefinch uninstall          # 卸载，全部可逆
 打开我已登录的后台管理页，帮我核对今天的新增数据并整理成表格
 ```
 
-点扩展图标看弹窗顶部显示**已连接**即表示桥接就绪；如果还不通，随时跑 `npx stagefinch check`（agent 运行中也能直接查桥接与在线配置文件状态），每条 ✗ 都自带下一步修复命令。
+点扩展图标看弹窗顶部显示**已连接**即表示桥接就绪；如果还不通，随时跑 `npx -y stagefinch@latest check`（agent 运行中也能直接查桥接与在线配置文件状态），每条 ✗ 都自带下一步修复命令。
 
 <details>
 <summary>各 agent 的 MCP 配置细节见 <a href="docs/AGENTS.md">docs/AGENTS.md</a>（安装器已自动写好，一般用不到）</summary>
@@ -297,7 +304,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 **本机组件（MCP server + native host）**：
 
 ```bash
-npx stagefinch@latest update
+npx -y stagefinch@latest update
 ```
 
 它会拿 `~/.stagefinch/runtime/server.mjs` 里实际已装的运行时版本去和 npm 最新版对比；已经是最新就什么都不做，有新版才用**精确版本号**拉取并运行新版的安装器，装完再核对一次真正落地的版本。透传 `--yes`、`--agents=claude-code,codex`、`--no-agents`，和 `install` 一样。断网时它只说一句「未能联网查询」，不会报错退出。

@@ -330,12 +330,23 @@ function noteDrop(why) {
 
 function connectSocket() {
   if (sock && !sock.destroyed) return;
-  // 文件不存在 = 主没起来，省一次注定失败的 connect。命名管道跳过这一步：
-  // 对 \\.\pipe\ 路径做 stat 本身就是一次 CreateFile，会真的连上管道并消耗
-  // 一个实例——「检查」比「直接连」更重，直接连、失败走重连即可。
+  // 文件不存在 = 主没起来，省一次注定失败的 connect；同时立即通知扩展 agentLinkUp=false，
+  // 否则扩展乐观默认 agentUp=true，会在无任何 AI 客户端运行时误报「已连接 agent」。
+  // 命名管道跳过 existsSync：对 \\.\pipe\ 做 stat 本身就是一次 CreateFile，会消耗管道实例。
   if (ENDPOINT === SOCK && !fs.existsSync(SOCK)) {
+    notifyAgentLink(false);
     scheduleReconnect();
     return;
+  }
+  let initialPipeTimer = null;
+  if (ENDPOINT_IS_PIPE && agentLinkUp === null) {
+    // Windows 上管道不存在时 net.connect 会在 ~1-5ms 内触发 error → drop() → notifyAgentLink(false)；
+    // 加 60ms 兜底防慢建连竞态，同时避免在 MCP server 已监听时多发一次误导性的 linkDrops。
+    initialPipeTimer = setTimeout(() => {
+      initialPipeTimer = null;
+      if (agentLinkUp === null) notifyAgentLink(false);
+    }, 60);
+    initialPipeTimer.unref?.();
   }
   const s = net.connect(ENDPOINT);
   s.setEncoding("utf8");
@@ -410,6 +421,10 @@ function connectSocket() {
   hsTimer.unref?.();
 
   s.on("connect", () => {
+    if (initialPipeTimer) {
+      clearTimeout(initialPipeTimer);
+      initialPipeTimer = null;
+    }
     sock = s;
     sockBuf = "";
     outboundReady = false; // 新连接，第一行还得是我们自己的 hello
@@ -513,6 +528,10 @@ function connectSocket() {
     if (dropped) return;
     dropped = true;
     clearTimeout(hsTimer);
+    if (initialPipeTimer) {
+      clearTimeout(initialPipeTimer);
+      initialPipeTimer = null;
+    }
     if (sock === s) sock = null;
     outboundReady = false; // 这条连接没走完握手，扣下的帧等下一条连接再发
     s.destroy();

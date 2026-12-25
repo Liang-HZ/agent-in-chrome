@@ -38,6 +38,7 @@ import { readEnv } from "../mcp/env.mjs";
 import { runAgents, buildAgents, agentProblemCount, repointLegacyAgents } from "./agents.mjs";
 import { resolveExtKey } from "./pack-crx.mjs";
 import { orphansFrom, pidAlive, readProfileRecord, stopBrowser } from "../mcp/cdp/browser-launch.mjs";
+import { isZh, t } from "../mcp/i18n.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = os.homedir();
@@ -53,6 +54,9 @@ const PKG_NAME = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "ut
 
 // run(mode, opts) 进来时赋值；直接跑本文件时由末尾的主守卫解析 argv。
 let MODE = "install";
+let ACTIVE_LANG = null;
+const L = (zh, en, lang = ACTIVE_LANG) => t(zh, en, lang);
+const SEP = (lang = ACTIVE_LANG) => (isZh(lang) ? "、" : ", ");
 
 // 默认走「加载已解压」——改完代码点一下刷新就生效，不用重新打包。
 // --with-crx 才会把签名 CRX 写进 Chrome 的 External Extensions 目录自动装载；
@@ -171,7 +175,7 @@ const IS_GIT_CHECKOUT = fs.existsSync(path.join(ROOT, ".git"));
  * 运行时缺模块、令牌没了），也就是他最需要一条能直接照做的命令的时刻。
  * 2026-09-10 用一个空 HOME + tarball 全新装一遍时实测撞到：check 的三条 ✗ 里两条这样指路。
  */
-const REINSTALL_CMD = IS_GIT_CHECKOUT ? "node scripts/install.mjs" : `npx ${PKG_NAME}@latest install`;
+const REINSTALL_CMD = IS_GIT_CHECKOUT ? "node scripts/install.mjs" : `npx -y ${PKG_NAME}@latest install`;
 const WIN = process.platform === "win32";
 // Windows 上 Chrome 拉起 native host 走 CreateProcess，认的是 .exe/.bat——
 // Chrome 官方 native messaging 示例在 Windows 用的就是 .bat 包装。
@@ -205,16 +209,24 @@ const RUNTIME_KEEP_DIRS = new Set(["cli-profile"]);
  *
  * stdin 关掉之后 server 自己会退出，所以可以同步跑完，不用异步编排。
  */
-function smokeTestRuntime() {
-  const srcVersion = /const VERSION = "([^"]+)"/.exec(fs.readFileSync(SERVER_SRC, "utf8"))?.[1];
+function smokeTestRuntimeData() {
+  const srcVersion = /const VERSION = "([^"]+)"/.exec(fs.readFileSync(SERVER_SRC, "utf8"))?.[1] || null;
+  if (!fs.existsSync(MCP_LAUNCHER)) {
+    return {
+      ok: false,
+      version: null,
+      srcVersion,
+      versionMatch: false,
+      toolCount: 0,
+      error: L("MCP 启动器不存在", "MCP launcher does not exist"),
+      code: "launcher-missing",
+    };
+  }
   const req =
     JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {} } }) +
     "\n" +
     JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) +
     "\n";
-  // 用一个**短的临时 socket 路径**跑这一次：我们只想知道「起不起得来、列不列得出工具」，
-  // 不需要真的建桥。不换的话，HOME 很深的机器会撞上 unix socket 104 字节上限，
-  // 于是这条检查报的是环境的事，不是安装的事（e2e 的临时 HOME 就是这种）。
   const smokeSock = path.join(os.tmpdir(), `sf-check-${process.pid}.sock`);
   let out;
   const opts = {
@@ -225,20 +237,18 @@ function smokeTestRuntime() {
     env: { ...process.env, STAGEFINCH_SOCK: smokeSock },
   };
   try {
-    // Windows 上这里**必须走真的那个 .bat**。
-    //
-    // 以前这里绕开 .bat 直接 `node server.mjs`，理由是「execFileSync 一个 .bat 会被
-    // Node 以 EINVAL 拒掉，.bat 本身只有两行，验的是同一件事」——不是同一件事：
-    // 中文用户名下 .bat 被 cmd 按 GBK 读坏，node 根本找不到 server.mjs（见
-    // winLauncherBody 的注释），而这条检查当时报的是绿的。用户拿到的是「自检全绿 +
-    // 扩展一句 Native host has exited」，无从下手。绕开 .bat 就等于不查启动器。
     out = WIN ? runBat(MCP_LAUNCHER, [], opts) : execFileSync(MCP_LAUNCHER, [], opts);
   } catch (e) {
     const why = String(e.stderr || e.message || "").trim().split("\n").slice(0, 3).join(" ").slice(0, 240);
-    return bad(
-      `装好的 MCP server 起不来：${why}\n    → 跑 ${REINSTALL_CMD} 重装；agent 那边看到的会是一句 Connection closed` +
-        (WIN ? `\n    （这条是连着启动器一起验的：${path.basename(MCP_LAUNCHER)} 本身被 cmd 读坏时也会报在这里）` : "")
-    );
+    return {
+      ok: false,
+      version: null,
+      srcVersion,
+      versionMatch: false,
+      toolCount: 0,
+      error: why,
+      code: "spawn-failed",
+    };
   }
   const msgs = out
     .split("\n")
@@ -256,14 +266,69 @@ function smokeTestRuntime() {
   } catch {}
   const init = msgs.find((m) => m.id === 1)?.result;
   const tools = msgs.find((m) => m.id === 2)?.result?.tools;
-  if (!init) return bad("装好的 MCP server 没能完成 initialize 握手，重装试试");
-  if (!tools?.length) return bad("装好的 MCP server 一个工具都没列出来，重装试试");
-  if (srcVersion && init.serverInfo?.version !== srcVersion) {
+  if (!init) {
+    return {
+      ok: false,
+      version: null,
+      srcVersion,
+      versionMatch: false,
+      toolCount: 0,
+      error: L("装好的 MCP server 没能完成 initialize 握手，重装试试", "Installed MCP server failed initialize handshake; try reinstalling"),
+      code: "init-failed",
+    };
+  }
+  if (!tools?.length) {
+    return {
+      ok: false,
+      version: init.serverInfo?.version || null,
+      srcVersion,
+      versionMatch: !srcVersion || init.serverInfo?.version === srcVersion,
+      toolCount: 0,
+      error: L("装好的 MCP server 一个工具都没列出来，重装试试", "Installed MCP server returned zero tools; try reinstalling"),
+      code: "no-tools",
+    };
+  }
+  const version = init.serverInfo?.version || null;
+  return {
+    ok: true,
+    version,
+    srcVersion,
+    versionMatch: !srcVersion || version === srcVersion,
+    toolCount: tools.length,
+    error: null,
+    code: "ok",
+  };
+}
+
+function smokeTestRuntime() {
+  const r = smokeTestRuntimeData();
+  if (!r.ok) {
+    if (r.code === "spawn-failed" || r.code === "launcher-missing") {
+      return bad(
+        L(
+          `装好的 MCP server 起不来：${r.error}\n    → 跑 ${REINSTALL_CMD} 重装；agent 那边看到的会是一句 Connection closed` +
+            (WIN ? `\n    （这条是连着启动器一起验的：${path.basename(MCP_LAUNCHER)} 本身被 cmd 读坏时也会报在这里）` : ""),
+          `Installed MCP server failed to start: ${r.error}\n    → Run ${REINSTALL_CMD} to reinstall; agents will otherwise see "Connection closed"` +
+            (WIN ? `\n    (Verified through ${path.basename(MCP_LAUNCHER)} via cmd.exe)` : "")
+        )
+      );
+    }
+    return bad(r.error);
+  }
+  if (!r.versionMatch) {
     return warn(
-      `装的是 v${init.serverInfo?.version}，${IS_GIT_CHECKOUT ? "仓库里" : "这个包"}是 v${srcVersion} —— 没重装，agent 用的还是旧代码。跑 ${REINSTALL_CMD}`
+      L(
+        `装的是 v${r.version}，${IS_GIT_CHECKOUT ? "仓库里" : "这个包"}是 v${r.srcVersion} —— 没重装，agent 用的还是旧代码。跑 ${REINSTALL_CMD}`,
+        `Installed runtime is v${r.version}, while ${IS_GIT_CHECKOUT ? "repo" : "this package"} is v${r.srcVersion} — agents are still running older code. Run ${REINSTALL_CMD}`
+      )
     );
   }
-  ok(`装好的 MCP server 真的起得来（v${init.serverInfo?.version}，${tools.length} 个工具）`);
+  ok(
+    L(
+      `装好的 MCP server 真的起得来（v${r.version}，${r.toolCount} 个工具）`,
+      `Installed MCP server boots cleanly (v${r.version}, ${r.toolCount} tools)`
+    )
+  );
 }
 
 /**
@@ -541,7 +606,7 @@ function readTokenReadOnly(sockPath) {
 }
 
 /** 校验 ~/.stagefinch/config.json（纯只读，支持 STAGEFINCH_SOCK 对应的数据目录）。 */
-function checkConfig() {
+function readConfigInfo() {
   const sock = readEnv("SOCK");
   const primaryDir = sock ? dataDirFor(sock) : DATA_DIR;
   const primaryFile = path.join(primaryDir, "config.json");
@@ -551,13 +616,28 @@ function checkConfig() {
     : primaryFile !== fallbackFile && fs.existsSync(fallbackFile)
       ? fallbackFile
       : primaryFile;
-  const r = loadConfigSync(cfgPath);
+  const loaded = loadConfigSync(cfgPath);
+  return { loaded, cfgPath };
+}
+
+function checkConfig() {
+  const { loaded: r, cfgPath } = readConfigInfo();
   if (r.source === "error" || r.value === null) {
-    bad(`配置文件无效（${cfgPath}，启动时将失败关闭）：${(r.problems || []).join("；")}`);
+    bad(
+      L(
+        `配置文件无效（${cfgPath}，启动时将失败关闭）：${(r.problems || []).join("；")}`,
+        `Invalid config file (${cfgPath}, will fail-closed on startup): ${(r.problems || []).join("; ")}`
+      )
+    );
     return { loaded: r, cfgPath };
   }
   if (r.source === "default") {
-    skip(`配置文件尚未创建（${cfgPath}，使用默认：工具档位 full · 默认配置未指定 · 已开域名线索开启）`);
+    skip(
+      L(
+        `配置文件尚未创建（${cfgPath}，使用默认：工具档位 full · 默认配置未指定 · 已开域名线索开启）`,
+        `Config file not created yet (${cfgPath}, defaults: profile full · default Chrome profile unset · open host hints on)`
+      )
+    );
     return { loaded: r, cfgPath };
   }
   const tier = r.value.tools?.profile || "full";
@@ -570,15 +650,26 @@ function checkConfig() {
       ? Object.values(cp.profiles).filter((v) => v && (v.label || v.note)).length
       : 0;
   const parts = [
-    `工具档位 ${tier}`,
-    `默认配置 ${defaultId ? (defaultLabel ? `${defaultLabel} (${defaultId})` : defaultId) : "未指定"}`,
-    `已开域名线索 ${shareHostHints ? "开启" : "已关闭"}`,
+    L(`工具档位 ${tier}`, `tool profile ${tier}`),
+    L(
+      `默认配置 ${defaultId ? (defaultLabel ? `${defaultLabel} (${defaultId})` : defaultId) : "未指定"}`,
+      `default profile ${defaultId ? (defaultLabel ? `${defaultLabel} (${defaultId})` : defaultId) : "unset"}`
+    ),
+    L(
+      `已开域名线索 ${shareHostHints ? "开启" : "已关闭"}`,
+      `host hints ${shareHostHints ? "on" : "off"}`
+    ),
   ];
-  if (namedCount > 0) parts.push(`已命名 ${namedCount} 个配置`);
+  if (namedCount > 0) parts.push(L(`已命名 ${namedCount} 个配置`, `${namedCount} named profile(s)`));
   if (r.problems?.length) {
-    warn(`配置文件已加载（${cfgPath}：${parts.join(" · ")}），但存在非致命问题：${r.problems.join("；")}`);
+    warn(
+      L(
+        `配置文件已加载（${cfgPath}：${parts.join(" · ")}），但存在非致命问题：${r.problems.join("；")}`,
+        `Config loaded (${cfgPath}: ${parts.join(" · ")}) with non-fatal issues: ${r.problems.join("; ")}`
+      )
+    );
   } else {
-    ok(`配置文件正常（${cfgPath}：${parts.join(" · ")}）`);
+    ok(L(`配置文件正常（${cfgPath}：${parts.join(" · ")}）`, `Config valid (${cfgPath}: ${parts.join(" · ")})`));
   }
   return { loaded: r, cfgPath };
 }
@@ -598,13 +689,19 @@ async function bridgeState({ inspectCluster = false } = {}) {
 
 /** 把 bridgeState 的结果说成人话。 */
 function reportBridge({ owner, cluster, stale }, cfgInfo = null) {
-  if (owner === "free") return skip("未建立 —— agent 没在跑，或 MCP server 没起来");
+  if (owner === "free")
+    return skip(
+      L(
+        "未建立 —— agent 没在跑，或 MCP server 没起来",
+        "Not established — no agent is running, or the MCP server has not started"
+      )
+    );
   if (owner === "modern") {
     if (cluster?.ok && cluster.state) {
       const st = cluster.state;
-      const pidText = st.ownerPid != null ? `owner pid ${st.ownerPid}` : "owner 在线";
+      const pidText = st.ownerPid != null ? `owner pid ${st.ownerPid}` : L("owner 在线", "owner online");
       const verText = st.ownerVersion ? ` · v${st.ownerVersion}` : "";
-      ok(`已建立，本版握手（${pidText}${verText}）`);
+      ok(L(`已建立，本版握手（${pidText}${verText}）`, `Established with modern handshake (${pidText}${verText})`));
 
       const list = Array.isArray(st.profiles) ? st.profiles : [];
       const cfgProfiles = cfgInfo?.loaded?.value?.chromeProfiles?.profiles || {};
@@ -615,43 +712,60 @@ function reportBridge({ owner, cluster, stale }, cfgInfo = null) {
           hitOnline?.label || st.offlineDefault?.label || cfgProfiles[defaultId]?.label || null;
         const defName = defLabel ? `${defLabel} (${defaultId})` : defaultId;
         if (st.defaultOnline) {
-          ok(`默认配置文件：${defName} [在线]`);
+          ok(L(`默认配置文件：${defName} [在线]`, `Default Chrome profile: ${defName} [online]`));
         } else {
           warn(
-            `默认配置文件：${defName} [当前离线] —— 严格失败关闭：恢复在线或更改默认前，未显式指定配置的工具调用将被拒绝`
+            L(
+              `默认配置文件：${defName} [当前离线] —— 严格失败关闭：恢复在线或更改默认前，未显式指定配置的工具调用将被拒绝`,
+              `Default Chrome profile: ${defName} [offline] — fail-closed: tool calls without an explicit profile are rejected until online or changed`
+            )
           );
         }
       } else {
-        skip("默认配置文件：未指定（单配置在线自动直连；2 个及以上需显式指定或在弹窗设为默认）");
+        skip(
+          L(
+            "默认配置文件：未指定（单配置在线自动直连；2 个及以上需显式指定或在弹窗设为默认）",
+            "Default Chrome profile: unset (auto-connects when 1 profile is online; specify or set default in popup for 2+)"
+          )
+        );
       }
 
       if (list.length === 0) {
-        skip("在线 Chrome 配置文件：0 个（打开已安装 Stagefinch 扩展的 Chrome 窗口后自动接入）");
+        skip(
+          L(
+            "在线 Chrome 配置文件：0 个（打开已安装 Stagefinch 扩展的 Chrome 窗口后自动接入）",
+            "Online Chrome profiles: 0 (open a Chrome window with Stagefinch extension installed to connect)"
+          )
+        );
       } else {
-        ok(`在线 Chrome 配置文件：${list.length} 个`);
+        ok(L(`在线 Chrome 配置文件：${list.length} 个`, `Online Chrome profiles: ${list.length}`));
         const distinctVers = new Set(list.map((p) => p.version || p.extensionVersion).filter(Boolean));
         for (const p of list) {
-          const pid = p.profileId || p.id || "(未知)";
-          const name = p.label ? `${p.label} (${pid})` : `未命名 (${pid})`;
+          const pid = p.profileId || p.id || L("(未知)", "(unknown)");
+          const name = p.label ? `${p.label} (${pid})` : L(`未命名 (${pid})`, `Unnamed (${pid})`);
           const isDef = !!(p.isDefault || (defaultId && pid === defaultId));
           const ver = p.version || p.extensionVersion || null;
           const sessCount = Number(p.activeSessions ?? p.sessions ?? 0) || 0;
           const tabCount = p.openTabCount ?? p.tabs ?? null;
           const parts = [];
-          if (isDef) parts.push("[默认]");
+          if (isDef) parts.push(L("[默认]", "[default]"));
           if (p.browser) parts.push(p.browser);
-          parts.push(ver ? `ext v${ver}` : "ext 版本未知");
-          parts.push(sessCount > 0 ? `${sessCount} 个活跃会话` : "空闲");
-          if (tabCount != null) parts.push(`${tabCount} 页`);
-          if (p.note) parts.push(`备注：${p.note}`);
+          parts.push(ver ? `ext v${ver}` : L("ext 版本未知", "ext version unknown"));
+          parts.push(
+            sessCount > 0
+              ? L(`${sessCount} 个活跃会话`, `${sessCount} active session(s)`)
+              : L("空闲", "idle")
+          );
+          if (tabCount != null) parts.push(L(`${tabCount} 页`, `${tabCount} tab(s)`));
+          if (p.note) parts.push(L(`备注：${p.note}`, `note: ${p.note}`));
 
           const ownerMismatch = !!(ver && st.ownerVersion && ver !== st.ownerVersion);
           const siblingMismatch = !!(ver && distinctVers.size > 1);
           if (ownerMismatch || siblingMismatch) {
             const why = ownerMismatch
-              ? `版本与 MCP server v${st.ownerVersion} 不一致`
-              : "与其他在线配置文件扩展版本不一致";
-            warn(`  ${name} · ${parts.join(" · ")}（${why}）`);
+              ? L(`版本与 MCP server v${st.ownerVersion} 不一致`, `version differs from MCP server v${st.ownerVersion}`)
+              : L("与其他在线配置文件扩展版本不一致", "extension version differs from other online profiles");
+            warn(`  ${name} · ${parts.join(" · ")} (${why})`);
           } else {
             console.log(`    · ${name} · ${parts.join(" · ")}`);
           }
@@ -660,13 +774,28 @@ function reportBridge({ owner, cluster, stale }, cfgInfo = null) {
       return;
     }
     if (cluster?.reason === "impostor") {
-      return bad("桥接端点反向证明未通过：占着端点的进程拿不出本机令牌");
+      return bad(
+        L(
+          "桥接端点反向证明未通过：占着端点的进程拿不出本机令牌",
+          "Bridge endpoint failed mutual authentication: process holding the endpoint could not prove the local token"
+        )
+      );
     }
-    ok("已建立，且对面走的是本版握手（agent 侧的 MCP server 在跑）");
+    ok(
+      L(
+        "已建立，且对面走的是本版握手（agent 侧的 MCP server 在跑）",
+        "Established with modern handshake (agent MCP server is running)"
+      )
+    );
     if (cluster && cluster.reason === "no-token") {
-      skip("未找到本地桥接令牌，跳过在线配置文件集群探测");
+      skip(L("未找到本地桥接令牌，跳过在线配置文件集群探测", "Local bridge token missing; skipped online profile cluster probe"));
     } else if (cluster && !cluster.ok) {
-      skip("主节点未返回多配置集群快照（可能仍是旧版 MCP server，重连 MCP 后可查看全部在线配置文件）");
+      skip(
+        L(
+          "主节点未返回多配置集群快照（可能仍是旧版 MCP server，重连 MCP 后可查看全部在线配置文件）",
+          "Bridge owner did not return a multi-profile snapshot (older MCP server; reconnect MCP to view all online profiles)"
+        )
+      );
     }
     return;
   }
@@ -674,47 +803,71 @@ function reportBridge({ owner, cluster, stale }, cfgInfo = null) {
   const hasPids = !!stale && stale.kind === "found" && stale.procs.length > 0;
   const who =
     !stale || stale.kind === "unavailable"
-      ? "\n    （进程表查不了，请自己在任务管理器里找 node.exe）"
+      ? L("\n    （进程表查不了，请自己在任务管理器里找 node.exe）", "\n    (Process list unavailable; check Task Manager for node.exe)")
       : hasPids
-        ? "\n    本机在跑的我们的 server：" +
-          stale.procs.map((p) => "pid " + p.pid).join("、") +
-          "（占着端点的是其中之一——零依赖下拿不到管道属主的 pid，只能把在跑的都列出来）"
-        : "\n    进程表里没认出我们自己的 server —— 可能它是从别处跑起来的，也可能是别的程序占着这个端点名";
+        ? L(
+            "\n    本机在跑的我们的 server：" +
+              stale.procs.map((p) => "pid " + p.pid).join("、") +
+              "（占着端点的是其中之一——零依赖下拿不到管道属主的 pid，只能把在跑的都列出来）",
+            "\n    Running Stagefinch server process(es): " +
+              stale.procs.map((p) => "pid " + p.pid).join(", ") +
+              " (one of these holds the endpoint)"
+          )
+        : L(
+            "\n    进程表里没认出我们自己的 server —— 可能它是从别处跑起来的，也可能是别的程序占着这个端点名",
+            "\n    Could not identify our server in the process table — it may be running from another path or another process owns the endpoint"
+          );
   const why = WIN
-    ? "这条桥现在是**不通**的：本版拨号方在管道上等不到出题就一个字节都不发（fail-closed，令牌不会泄露，但也连不上）。"
-    : "unix socket 上本版会退回老握手，所以还能用；但两边版本不一致，建议一并升上来。";
+    ? L(
+        "这条桥现在是**不通**的：本版拨号方在管道上等不到出题就一个字节都不发（fail-closed，令牌不会泄露，但也连不上）。",
+        "Bridge is currently unreachable: modern clients fail-closed on pipes when the owner does not issue a challenge."
+      )
+    : L(
+        "unix socket 上本版会退回老握手，所以还能用；但两边版本不一致，建议一并升上来。",
+        "Unix socket falls back to legacy handshake so it may still work, but versions differ — reconnecting MCP is recommended."
+      );
   (WIN ? bad : warn)(
-    "端点有人占着，但对面不出题 —— 多半是升级前就在跑的旧版 MCP server。\n    " +
-      why +
-      who +
-      "\n    修：先把还开着的 agent 客户端里的 MCP 重连一次（Claude Code / WorkBuddy 跑 /mcp）；" +
-      (hasPids
-        ? "\n    重连仍不通，再从上面那些进程里挑着结束 —— 客户端下次用到时会自己重起新版。"
-        : "\n    仍不通的话，在任务管理器里找占着这个端点的 node.exe 结束掉。")
+    L(
+      "端点有人占着，但对面不出题 —— 多半是升级前就在跑的旧版 MCP server。\n    " +
+        why +
+        who +
+        "\n    修：先把还开着的 agent 客户端里的 MCP 重连一次（Claude Code / WorkBuddy 跑 /mcp）；" +
+        (hasPids
+          ? "\n    重连仍不通，再从上面那些进程里挑着结束 —— 客户端下次用到时会自己重起新版。"
+          : "\n    仍不通的话，在任务管理器里找占着这个端点的 node.exe 结束掉。"),
+      "Endpoint is occupied by an older MCP server (no challenge issued).\n    " +
+        why +
+        who +
+        "\n    Fix: reconnect MCP in open AI clients (e.g. /mcp in Claude Code / WorkBuddy);" +
+        (hasPids
+          ? "\n    if still stuck, stop the older server pid(s) above — clients will spawn the new version automatically."
+          : "\n    if still stuck, stop the stale node process holding the endpoint.")
+    )
   );
 }
 
-/**
- * 报告「我们自己留下的、主人已经死了的浏览器」。
- *
- * 为什么这条要放在自检里：孤儿最实际的危害是**用户的 Chrome 打不开**——它用的是
- * 同一个浏览器（macOS 只认 app bundle，Windows 上表现为「Chrome 已在运行」），
- * 于是点图标只会激活这个没有窗口的进程。用户遇到时的第一反应是「Chrome 坏了」，绝不会想到跟这个工具有关。
- * 所以必须由我们主动说出来，并给一条能照做的命令。
- */
 function checkStrayBrowsers() {
   const st = strayStatus(procSnapshot());
   if (st.kind === "unavailable")
-    // 「查不了」必须说出来。以前这里是 return，用户看到的是一句「✓ 没有残留」——
-    // 一条永远为真的绿，比没有这条检查更糟。
-    return warn(`查不了本机进程表（${st.err}），这条没法判：残留的自启浏览器要靠你自己看`);
-  if (st.kind === "clean") return ok("没有残留的自启浏览器");
+    return warn(
+      L(
+        `查不了本机进程表（${st.err}），这条没法判：残留的自启浏览器要靠你自己看`,
+        `Could not inspect process table (${st.err}); cannot check for stray auto-launched browsers`
+      )
+    );
+  if (st.kind === "clean") return ok(L("没有残留的自启浏览器", "No stray auto-launched browser processes"));
   warn(
-    `发现 ${st.pids.length} 个残留的浏览器进程（pid ${st.pids.join(", ")}）：它们是本工具起的，` +
-      `主人已经退出但没收干净。\n    它们用的是你自己那个浏览器——` +
-      (WIN
-        ? `你可能会看到「Chrome 已在运行」、点图标没反应。\n    收掉：taskkill /PID ${st.pids.join(" /PID ")} /F`
-        : `macOS 只认 app bundle，会因此认为「Chrome 已在运行」，你点 Dock 图标可能什么都不会发生。\n    收掉：kill ${st.pids.join(" ")}`)
+    L(
+      `发现 ${st.pids.length} 个残留的浏览器进程（pid ${st.pids.join(", ")}）：它们是本工具起的，` +
+        `主人已经退出但没收干净。\n    它们用的是你自己那个浏览器——` +
+        (WIN
+          ? `你可能会看到「Chrome 已在运行」、点图标没反应。\n    收掉：taskkill /PID ${st.pids.join(" /PID ")} /F`
+          : `macOS 只认 app bundle，会因此认为「Chrome 已在运行」，你点 Dock 图标可能什么都不会发生。\n    收掉：kill ${st.pids.join(" ")}`),
+      `Found ${st.pids.length} stray Stagefinch-launched browser process(es) (pid ${st.pids.join(", ")}).\n    ` +
+        (WIN
+          ? `Clean up: taskkill /PID ${st.pids.join(" /PID ")} /F`
+          : `Clean up: kill ${st.pids.join(" ")}`)
+    )
   );
 }
 
@@ -913,7 +1066,11 @@ export function runtimeDrift(manifest = runtimeManifest(), runtimeDir = RUNTIME_
 // `#!/usr/bin/env node` 在它们手里必然 ENOENT。所以到处都必须写绝对路径。
 // 用跑安装脚本的这个 node（process.execPath 是绝对路径），不依赖调用方的 PATH。
 function resolveRuntime() {
-  return { command: process.execPath, env: {}, label: `系统 node (${process.execPath})` };
+  return {
+    command: process.execPath,
+    env: {},
+    label: () => L(`系统 node (${process.execPath})`, `node (${process.execPath})`),
+  };
 }
 const RUNTIME = resolveRuntime();
 
@@ -973,7 +1130,7 @@ async function stepAsync(what, fn) {
 
 function stepFailed(what, e) {
   const why = String(e?.code || e?.message || e).slice(0, 160);
-  bad(`${what} 失败：${why}（其余步骤照常继续）`);
+  bad(L(`${what} 失败：${why}（其余步骤照常继续）`, `${what} failed: ${why} (continuing remaining steps)`));
   LEFTOVERS.push({ what, why });
 }
 
@@ -1016,15 +1173,17 @@ function removeTree(target) {
 
 /** 删一棵树并如实汇报：删干净了报 ✓，没删干净报 ✗ 并记进 LEFTOVERS */
 function removeAndReport(label, target, hint = "") {
-  if (!fs.existsSync(target)) return skip(`${label}: 本来就没有`);
+  if (!fs.existsSync(target)) return skip(L(`${label}: 本来就没有`, `${label}: not present`));
   const failed = removeTree(target);
-  if (!failed.length) return ok(`${label}已移除 ${target}`);
+  if (!failed.length) return ok(L(`${label}已移除 ${target}`, `Removed ${label}: ${target}`));
   const [first, code] = failed[0];
   bad(
-    `${label}没能全部移除（${failed.length} 项没删掉，第一个：${first} — ${code}）` +
-      (hint ? `\n    ${hint}` : "")
+    L(
+      `${label}没能全部移除（${failed.length} 项没删掉，第一个：${first} — ${code}）`,
+      `Could not fully remove ${label} (${failed.length} item(s) remaining, first: ${first} — ${code})`
+    ) + (hint ? `\n    ${hint}` : "")
   );
-  LEFTOVERS.push({ what: label, why: `${failed.length} 项残留于 ${target}`, hint });
+  LEFTOVERS.push({ what: label, why: L(`${failed.length} 项残留于 ${target}`, `${failed.length} item(s) remaining in ${target}`), hint });
 }
 
 // ------------------------------------------------------- 浏览器 host 目录
@@ -1302,21 +1461,22 @@ function doHostsWin() {
   const body = JSON.stringify(hostManifest(HOST_NAME), null, 2) + "\n";
   if (MODE === "install") fs.writeFileSync(WIN_HOST_MANIFEST, body);
   else if (MODE === "check") {
-    if (!fs.existsSync(WIN_HOST_MANIFEST)) bad(`host manifest 不存在（${WIN_HOST_MANIFEST}），请重新安装`);
+    if (!fs.existsSync(WIN_HOST_MANIFEST))
+      bad(L(`host manifest 不存在（${WIN_HOST_MANIFEST}），请重新安装`, `Host manifest missing (${WIN_HOST_MANIFEST}); please reinstall`));
     else {
       const cur = JSON.parse(fs.readFileSync(WIN_HOST_MANIFEST, "utf8"));
-      if (cur.path !== LAUNCHER) warn(`host manifest 指向 ${cur.path}，应为 ${LAUNCHER}，重装可修`);
+      if (cur.path !== LAUNCHER)
+        warn(L(`host manifest 指向 ${cur.path}，应为 ${LAUNCHER}，重装可修`, `Host manifest points to ${cur.path} (expected ${LAUNCHER}); reinstall to fix`));
       else if (!EXT_IDS.every((id) => cur.allowed_origins?.includes(`chrome-extension://${id}/`)))
-        warn("host manifest 的扩展 ID 清单不全，重新安装可修");
+        warn(L("host manifest 的扩展 ID 清单不全，重新安装可修", "Host manifest is missing allowed extension IDs; reinstall to fix"));
       else ok(`host manifest: ${WIN_HOST_MANIFEST}`);
     }
   }
-  // uninstall 不用删 manifest 文件：它在 RUNTIME_DIR 里，doHosts 已整目录移除
 
   const keys = winBrowserKeys(HOST_NAME);
   const legacyKeys = new Map(winBrowserKeys(LEGACY_HOST_NAME).map(([n, k]) => [n, k]));
   if (keys.length === 0) {
-    bad("没找到任何 Chromium 系浏览器的用户数据目录");
+    bad(L("没找到任何 Chromium 系浏览器的用户数据目录", "No Chromium-based browser profile directory found"));
     return;
   }
   let keepLegacyWinManifest = false;
@@ -1324,30 +1484,41 @@ function doHostsWin() {
     const legacyKey = legacyKeys.get(name);
     if (MODE === "check") {
       const cur = regQueryDefault(key);
-      if (cur === null) bad(`${name}: 注册表未登记`);
-      else if (cur !== WIN_HOST_MANIFEST) warn(`${name}: 已登记但指向 ${cur}，重装可修`);
-      else ok(`${name}: 注册表已登记`);
+      if (cur === null) bad(L(`${name}: 注册表未登记`, `${name}: registry key not registered`));
+      else if (cur !== WIN_HOST_MANIFEST)
+        warn(L(`${name}: 已登记但指向 ${cur}，重装可修`, `${name}: registered but points to ${cur}; reinstall to fix`));
+      else ok(L(`${name}: 注册表已登记`, `${name}: registry key registered`));
       continue;
     }
     if (MODE === "uninstall") {
       const delNew = regDeleteKey(key);
       const delOld = legacyKey ? regDeleteKey(legacyKey) : false;
-      if (delNew || delOld) ok(`${name}: 注册表键已删除${delOld ? "（含旧版兼容键）" : ""}`);
-      else skip(`${name}: 本来就没有`);
+      if (delNew || delOld)
+        ok(
+          L(
+            `${name}: 注册表键已删除${delOld ? "（含旧版兼容键）" : ""}`,
+            `${name}: removed registry key${delOld ? " (including legacy key)" : ""}`
+          )
+        );
+      else skip(L(`${name}: 本来就没有`, `${name}: not present`));
       continue;
     }
     regSetDefault(key, WIN_HOST_MANIFEST);
     ok(`${name}: ${key} → ${WIN_HOST_MANIFEST}`);
-    // D1 存量升级兼容：全新机器绝不写旧键；已有旧键时按扩展是否已支持 dev.stagefinch.host 决定保留更新还是清理
     if (legacyKey && regQueryDefault(legacyKey) !== null) {
       if (browserExtensionSupportsNewHost(userData)) {
         regDeleteKey(legacyKey);
-        ok(`${name}: 已清理旧版兼容注册表键 ${LEGACY_HOST_NAME}`);
+        ok(L(`${name}: 已清理旧版兼容注册表键 ${LEGACY_HOST_NAME}`, `${name}: cleaned legacy registry key ${LEGACY_HOST_NAME}`));
       } else {
         keepLegacyWinManifest = true;
         fs.writeFileSync(LEGACY_WIN_HOST_MANIFEST, JSON.stringify(hostManifest(LEGACY_HOST_NAME), null, 2) + "\n");
         regSetDefault(legacyKey, LEGACY_WIN_HOST_MANIFEST);
-        ok(`${name}: 保留并更新旧版兼容键 ${LEGACY_HOST_NAME}（待浏览器扩展升级到新版后自动清理）`);
+        ok(
+          L(
+            `${name}: 保留并更新旧版兼容键 ${LEGACY_HOST_NAME}（待浏览器扩展升级到新版后自动清理）`,
+            `${name}: retained and updated legacy key ${LEGACY_HOST_NAME} (will auto-clean after extension updates)`
+          )
+        );
       }
     }
   }
@@ -1474,71 +1645,96 @@ exec ${shq(RUNTIME.command)} ${shq(script)} "$@"
 async function doForegroundHelper() {
   const outDir = path.join(RUNTIME_DIR, "mac-foreground");
   const bin = path.join(outDir, "stagefinch-fg");
-  if (process.platform !== "darwin") return skip("前台归还 helper：只在 macOS 上有意义");
+  if (process.platform !== "darwin")
+    return skip(L("前台归还 helper：只在 macOS 上有意义", "Foreground guard helper: macOS only"));
   if (MODE === "uninstall") {
-    if (fs.existsSync(outDir)) removeAndReport("前台归还 helper", outDir);
-    else skip("前台归还 helper：本来就没有");
+    if (fs.existsSync(outDir)) removeAndReport(L("前台归还 helper", "foreground guard helper"), outDir);
+    else skip(L("前台归还 helper：本来就没有", "Foreground guard helper: not present"));
     return;
   }
   if (MODE === "check") {
-    if (fs.existsSync(bin)) ok(`前台归还 helper: ${bin}`);
-    else warn("前台归还 helper 没编出来（没装 Xcode CLT？）——自开新页抢前台时走 open -b 兜底，慢一点但能用");
+    if (fs.existsSync(bin)) ok(L(`前台归还 helper: ${bin}`, `Foreground guard helper: ${bin}`));
+    else
+      warn(
+        L(
+          "前台归还 helper 没编出来（没装 Xcode CLT？）——自开新页抢前台时走 open -b 兜底，慢一点但能用",
+          "Foreground guard helper not compiled (Xcode CLT missing?) — falling back to `open -b` (slightly slower but works)"
+        )
+      );
     return;
   }
   const { buildForegroundHelper } = await import(
     pathToFileURL(path.join(ROOT, "native-host", "mac-foreground", "build.mjs")).href
   );
   const r = buildForegroundHelper(outDir);
-  if (r.ok) ok(`前台归还 helper 已编译: ${r.out}`);
-  else warn(`前台归还 helper 未编译（${r.why}）——自开新页抢前台时走 open -b 兜底`);
+  if (r.ok) ok(L(`前台归还 helper 已编译: ${r.out}`, `Foreground guard helper compiled: ${r.out}`));
+  else
+    warn(
+      L(
+        `前台归还 helper 未编译（${r.why}）——自开新页抢前台时走 open -b 兜底`,
+        `Foreground guard helper not compiled (${r.why}) — falling back to \`open -b\``
+      )
+    );
 }
 
 function doHosts() {
   if (MODE === "install") {
     const swept = syncRuntime();
-    ok(`运行时已同步到 ${RUNTIME_DIR}（避开 ~/Documents 的 TCC 限制）`);
-    // 镜像语义的结果要说出来：删了用户机器上的文件，哪怕删的是我们自己上一版留下的，
-    // 也不该悄悄发生——重装时看见这一行，才知道旧模块是被清掉了而不是还躺在那儿。
-    if (swept.length) ok(`清掉运行时里已不在清单中的旧文件：${swept.join("、")}`);
+    ok(
+      L(
+        `运行时已同步到 ${RUNTIME_DIR}（避开 ~/Documents 的 TCC 限制）`,
+        `Runtime synced to ${RUNTIME_DIR}`
+      )
+    );
+    if (swept.length)
+      ok(
+        L(
+          `清掉运行时里已不在清单中的旧文件：${swept.join("、")}`,
+          `Cleaned stale runtime file(s): ${swept.join(", ")}`
+        )
+      );
     writeLauncher(
       LAUNCHER,
       HOST_PATH,
-      "Chrome 以 GUI 应用身份拉起 native host，PATH 里没有 nvm/homebrew，必须写绝对路径。"
+      "Chrome spawns native host as a GUI app without shell PATH; pin absolute node path."
     );
-    ok(`启动器: ${LAUNCHER} → ${RUNTIME.label}`);
+    ok(L(`启动器: ${LAUNCHER} → ${RUNTIME.label()}`, `Launcher: ${LAUNCHER} → ${RUNTIME.label()}`));
   } else if (MODE === "check") {
-    if (!fs.existsSync(LAUNCHER)) bad(`启动器 ${path.basename(LAUNCHER)} 不存在，请重新安装`);
-    // Windows 没有可执行位（libuv 按扩展名演一个），存在即可执行
-    else if (!WIN && !(fs.statSync(LAUNCHER).mode & 0o111)) bad("启动器没有可执行位");
+    if (!fs.existsSync(LAUNCHER))
+      bad(L(`启动器 ${path.basename(LAUNCHER)} 不存在，请重新安装`, `Launcher ${path.basename(LAUNCHER)} missing; please reinstall`));
+    else if (!WIN && !(fs.statSync(LAUNCHER).mode & 0o111))
+      bad(L("启动器没有可执行位", "Native host launcher is not executable"));
     else {
-      ok(`启动器: ${LAUNCHER}`);
-      // 内容和现在会生成的不一致 = 旧版本装的。0.47 之前的 .bat 没有 chcp 那一行，
-      // 中文路径下它会被 cmd 读坏（见 winLauncherBody），而这种失效在扩展那边
-      // 只表现为一句 "Native host has exited"——所以这里要主动点名。
+      ok(L(`启动器: ${LAUNCHER}`, `Launcher: ${LAUNCHER}`));
       if (WIN && fs.readFileSync(LAUNCHER, "utf8") !== winLauncherBody(HOST_PATH))
-        warn(`启动器是旧版本生成的（内容和现在会生成的不一致），跑一次 ${REINSTALL_CMD} 覆盖掉它`);
+        warn(
+          L(
+            `启动器是旧版本生成的（内容和现在会生成的不一致），跑一次 ${REINSTALL_CMD} 覆盖掉它`,
+            `Launcher was generated by an older version; run ${REINSTALL_CMD} to update it`
+          )
+        );
     }
   } else if (MODE === "uninstall") {
-    // 先收自己起的那个浏览器，再删它的 user-data-dir。
-    // cli-profile 就在 RUNTIME_DIR 里面（见 browser-launch.mjs 的 PROFILE_DIR），
-    // 浏览器还开着的时候 Windows 不让删——而且是先崩后清，后面的步骤全轮不到。
-    // stopBrowser 只认 profile 里那本账（aliveBrowser 会核对 profileDir），
-    // 不会碰用户自己的 Chrome。
-    step("收掉自启的浏览器", () => {
-      // force：卸载是用户明说要收场，「还有别的进程管着它」不是拦阻的理由——
-      // 留着它就等于 profile 删不掉，卸载走不完（见 stopBrowser 的头注释）
-      if (stopBrowser({ force: true })) ok("已收掉本工具自启的浏览器（好让它的 profile 能删）");
+    step(L("收掉自启的浏览器", "stop auto-launched browser"), () => {
+      if (stopBrowser({ force: true }))
+        ok(L("已收掉本工具自启的浏览器（好让它的 profile 能删）", "Stopped Stagefinch-launched browser so its profile can be removed"));
     });
     removeAndReport(
-      "运行时目录",
+      L("运行时目录", "runtime directory"),
       RUNTIME_DIR,
-      "多半是浏览器还开着锁住了文件：关掉它再跑一次卸载，或手动删这个目录。"
+      L(
+        "多半是浏览器还开着锁住了文件：关掉它再跑一次卸载，或手动删这个目录。",
+        "A browser may still hold a lock; close it and re-run uninstall, or remove this directory manually."
+      )
     );
     if (fs.existsSync(CLI_PROFILE_DIR)) {
       removeAndReport(
-        "CLI 模式浏览器 profile",
+        L("CLI 模式浏览器 profile", "CLI browser profile"),
         CLI_PROFILE_DIR,
-        "多半是浏览器还开着锁住了 cli-profile：关掉它再跑一次卸载，或手动删这个目录。"
+        L(
+          "多半是浏览器还开着锁住了 cli-profile：关掉它再跑一次卸载，或手动删这个目录。",
+          "A browser may still lock cli-profile; close it and re-run uninstall, or remove this directory manually."
+        )
       );
     }
   }
@@ -1547,13 +1743,15 @@ function doHosts() {
 
   const dirs = browserDirs();
   if (dirs.length === 0) {
-    // 这条以前是个死胡同：只说找不到，不说下一步。而它有一个**很常见且完全无害**的
-    // 成因——Chrome 装了但从没启动过，profile 目录要到第一次启动才建出来。
-    // 用户拿到一句没有出路的 ✗，只会以为装坏了。
     bad(
-      `没找到任何 Chromium 系浏览器的配置目录（找过：${browserCandidates().map(([n]) => n).join("、")}）\n` +
-        `    → 装了 Chrome 但从没打开过？先启动一次让它建出 profile，再重跑一遍安装器。\n` +
-        `    → 机器上确实没有桌面浏览器：插件模式用不上，改走 CLI 模式（STAGEFINCH_LAUNCH=1，见 docs/CLI.md）。`
+      L(
+        `没找到任何 Chromium 系浏览器的配置目录（找过：${browserCandidates().map(([n]) => n).join("、")}）\n` +
+          `    → 装了 Chrome 但从没打开过？先启动一次让它建出 profile，再重跑一遍安装器。\n` +
+          `    → 机器上确实没有桌面浏览器：插件模式用不上，改走 CLI 模式（STAGEFINCH_LAUNCH=1，见 docs/CLI.md）。`,
+        `No Chromium-based browser profile directory found (checked: ${browserCandidates().map(([n]) => n).join(", ")})\n` +
+          `    → Installed Chrome but never opened it? Launch Chrome once to create a profile, then re-run install.\n` +
+          `    → Headless / no desktop browser? Use CLI mode instead (STAGEFINCH_LAUNCH=1, see docs/CLI.md).`
+      )
     );
     return;
   }
@@ -1564,15 +1762,14 @@ function doHosts() {
     const legacyFile = path.join(dir, `${LEGACY_HOST_NAME}.json`);
     if (MODE === "check") {
       if (!fs.existsSync(file)) {
-        bad(`${name}: 未安装`);
+        bad(L(`${name}: 未安装`, `${name}: not installed`));
       } else {
         const cur = JSON.parse(fs.readFileSync(file, "utf8"));
-        if (cur.path !== LAUNCHER) warn(`${name}: 已安装但指向 ${cur.path}`);
+        if (cur.path !== LAUNCHER)
+          warn(L(`${name}: 已安装但指向 ${cur.path}`, `${name}: installed but points to ${cur.path}`));
         else if (!EXT_IDS.every((id) => cur.allowed_origins?.includes(`chrome-extension://${id}/`)))
-          // every 而不是 some：清单少一个 ID 就有一批用户（比如商店版）连不上，
-          // 「有一个能用」不等于「装好了」——旧版 npm 写的清单正是这种残缺状态
-          warn(`${name}: 已安装但扩展 ID 清单不全，重新安装可修`);
-        else ok(`${name}: 已安装`);
+          warn(L(`${name}: 已安装但扩展 ID 清单不全，重新安装可修`, `${name}: installed but missing extension IDs; reinstall to fix`));
+        else ok(L(`${name}: 已安装`, `${name}: installed`));
       }
       continue;
     }
@@ -1587,22 +1784,31 @@ function doHosts() {
         fs.unlinkSync(legacyFile);
         removedLegacy = true;
       }
-      if (removedAny || removedLegacy) ok(`${name}: 已移除${removedLegacy ? "（含旧版兼容清单）" : ""}`);
-      else skip(`${name}: 本来就没有`);
+      if (removedAny || removedLegacy)
+        ok(
+          L(
+            `${name}: 已移除${removedLegacy ? "（含旧版兼容清单）" : ""}`,
+            `${name}: removed${removedLegacy ? " (including legacy manifest)" : ""}`
+          )
+        );
+      else skip(L(`${name}: 本来就没有`, `${name}: not present`));
       continue;
     }
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(file, body);
     ok(`${name}: ${file}`);
-    // D1 存量升级兼容：全新机器不写旧清单（0 字节残留）；若旧清单本就存在，
-    // 仅当该浏览器已装扩展全部支持 dev.stagefinch.host 时删除，否则原地重指到新 launcher 保证不中断。
     if (fs.existsSync(legacyFile)) {
       if (browserExtensionSupportsNewHost(base)) {
         fs.unlinkSync(legacyFile);
-        ok(`${name}: 已清理旧版兼容清单 ${LEGACY_HOST_NAME}.json`);
+        ok(L(`${name}: 已清理旧版兼容清单 ${LEGACY_HOST_NAME}.json`, `${name}: cleaned legacy manifest ${LEGACY_HOST_NAME}.json`));
       } else {
         fs.writeFileSync(legacyFile, legacyBody);
-        ok(`${name}: 保留并更新旧版兼容清单 ${LEGACY_HOST_NAME}.json（待浏览器扩展更新后自动清理）`);
+        ok(
+          L(
+            `${name}: 保留并更新旧版兼容清单 ${LEGACY_HOST_NAME}.json（待浏览器扩展更新后自动清理）`,
+            `${name}: retained and updated legacy manifest ${LEGACY_HOST_NAME}.json (auto-cleans after extension updates)`
+          )
+        );
       }
     }
   }
@@ -1668,8 +1874,8 @@ export function extensionLoadedIn(chromeBase = CHROME_BASE) {
     // 明晃晃挂在工具栏上的商店版扩展报「尚未装载」
     for (const id of EXT_IDS) {
       if (hasRealVersionDir(path.join(dir, "Extensions", id))) {
-        if (id === STORE_ID) pStore ||= { profile: p, how: "Chrome 应用商店", store: true, id };
-        else pDev ||= { profile: p, how: "打包安装", store: false, id };
+        if (id === STORE_ID) pStore ||= { profile: p, how: L("Chrome 应用商店", "Chrome Web Store"), howCode: "store", store: true, id };
+        else pDev ||= { profile: p, how: L("打包安装", "packed CRX"), howCode: "packed", store: false, id };
       }
     }
     for (const f of ["Secure Preferences", "Preferences"]) {
@@ -1681,8 +1887,15 @@ export function extensionLoadedIn(chromeBase = CHROME_BASE) {
           const s = settings?.[id];
           // Chrome 卸载扩展后有时会在 Secure Preferences 里留一个空对象 {} 残壳，不算已装载
           if (!s || (s.location == null && !s.path && !s.manifest)) continue;
-          if (id === STORE_ID) pStore ||= { profile: p, how: "Chrome 应用商店", store: true, id };
-          else pDev ||= { profile: p, how: s.location === 4 ? "加载已解压" : `location=${s.location}`, store: false, id };
+          if (id === STORE_ID) pStore ||= { profile: p, how: L("Chrome 应用商店", "Chrome Web Store"), howCode: "store", store: true, id };
+          else
+            pDev ||= {
+              profile: p,
+              how: s.location === 4 ? L("加载已解压", "loaded unpacked") : `location=${s.location}`,
+              howCode: s.location === 4 ? "unpacked" : "other",
+              store: false,
+              id,
+            };
         }
       } catch {}
     }
@@ -1719,24 +1932,41 @@ export function extensionLoadedIn(chromeBase = CHROME_BASE) {
 }
 
 function formatLoadedProfiles(list) {
-  return list.map((x) => `${x.profile} [${x.how}]`).join("、");
+  return list.map((x) => `${x.profile} [${x.how}]`).join(SEP());
 }
 
 function doCrx() {
   if (!fs.existsSync(CHROME_BASE)) {
-    skip("没找到 Chrome，跳过扩展自动安装");
+    skip(L("没找到 Chrome，跳过扩展自动安装", "Chrome not found; skipped automatic CRX install"));
     return;
   }
 
   if (MODE === "check") {
-    if (!fs.existsSync(CRX_JSON)) return bad("External Extensions 清单未安装");
-    if (!fs.existsSync(CRX_DST)) return bad("CRX 文件不在位");
+    if (!fs.existsSync(CRX_JSON)) return bad(L("External Extensions 清单未安装", "External Extensions manifest missing"));
+    if (!fs.existsSync(CRX_DST)) return bad(L("CRX 文件不在位", "CRX file missing"));
     const cur = JSON.parse(fs.readFileSync(CRX_JSON, "utf8"));
     if (cur.external_version !== extVersion())
-      return warn(`已安装 v${cur.external_version}，但源码是 v${extVersion()}，重装以更新`);
+      return warn(
+        L(
+          `已安装 v${cur.external_version}，但源码是 v${extVersion()}，重装以更新`,
+          `Installed CRX is v${cur.external_version}, source is v${extVersion()}; reinstall to update`
+        )
+      );
     const hit = extensionLoadedIn();
-    if (hit) ok(`扩展已被 Chrome 装载（${hit.profile}，${hit.how}）`);
-    else warn("清单就位但 Chrome 尚未装载 —— 自动装载走的是 External Extensions 目录，Chrome 只在启动时扫它，得重开一次 Chrome");
+    if (hit)
+      ok(
+        L(
+          `扩展已被 Chrome 装载（${hit.profile}，${hit.how}）`,
+          `Extension loaded in Chrome (${hit.profile}, ${hit.how})`
+        )
+      );
+    else
+      warn(
+        L(
+          "清单就位但 Chrome 尚未装载 —— 自动装载走的是 External Extensions 目录，Chrome 只在启动时扫它，得重开一次 Chrome",
+          "CRX manifest present but Chrome has not loaded it yet — restart Chrome once for External Extensions to load"
+        )
+      );
     return;
   }
 
@@ -1744,19 +1974,17 @@ function doCrx() {
     for (const f of [CRX_JSON, CRX_DST, LEGACY_CRX_DST]) {
       if (fs.existsSync(f)) {
         fs.unlinkSync(f);
-        ok(`已移除 ${path.basename(f)}`);
+        ok(L(`已移除 ${path.basename(f)}`, `Removed ${path.basename(f)}`));
       }
     }
     return;
   }
 
   if (!fs.existsSync(CRX_SRC)) {
-    bad(`还没打包 CRX，先跑 node scripts/pack-crx.mjs`);
+    bad(L(`还没打包 CRX，先跑 node scripts/pack-crx.mjs`, `CRX not built yet; run \`node scripts/pack-crx.mjs\` first`));
     return;
   }
   fs.mkdirSync(EXT_EXT_DIR, { recursive: true });
-  // Chrome 启动时扫这个目录，且是**先读清单 JSON 再读 CRX**：原地覆盖会给它一个
-  // 「文件在、内容是半截」的窗口，表现为「已损坏的扩展程序」。原子替换没有这个窗口。
   replaceAtomically(CRX_SRC, CRX_DST, 0o644);
   if (fs.existsSync(LEGACY_CRX_DST)) {
     try {
@@ -1768,14 +1996,8 @@ function doCrx() {
     JSON.stringify({ external_crx: CRX_DST, external_version: extVersion() }, null, 2) + "\n"
   );
   ok(`CRX: ${CRX_DST}`);
-  ok(`清单: ${CRX_JSON} (v${extVersion()})`);
+  ok(L(`清单: ${CRX_JSON} (v${extVersion()})`, `Manifest: ${CRX_JSON} (v${extVersion()})`));
 }
-
-// --------------------------------------------------------- agent MCP 注册
-//
-// MCP launcher 在这里生成（GUI 版 agent 桌面端没有终端 PATH，node 绝对路径必须
-// 固化进 wrapper）；往各个 agent 的配置里登记这件事在 scripts/agents.mjs——
-// 探测、逐个确认、备份、只动我们自己的键，都在那边。
 
 function isManagedCliFile(cliPath) {
   try {
@@ -1794,7 +2016,7 @@ function doManagedCli() {
     for (const cliPath of [MANAGED_CLI_PATH, LEGACY_MANAGED_CLI_PATH]) {
       if (isManagedCliFile(cliPath)) {
         fs.unlinkSync(cliPath);
-        ok(`已移除 CLI 入口 ${cliPath}`);
+        ok(L(`已移除 CLI 入口 ${cliPath}`, `Removed CLI wrapper ${cliPath}`));
       }
     }
     return;
@@ -1802,15 +2024,15 @@ function doManagedCli() {
   if (MODE === "check") {
     if (isManagedCliFile(MANAGED_CLI_PATH)) {
       const st = fs.lstatSync(MANAGED_CLI_PATH);
-      if (!(st.mode & 0o111)) bad(`CLI 入口没有可执行位: ${MANAGED_CLI_PATH}`);
-      else ok(`CLI 入口: ${MANAGED_CLI_PATH}`);
+      if (!(st.mode & 0o111))
+        bad(L(`CLI 入口没有可执行位: ${MANAGED_CLI_PATH}`, `CLI wrapper is not executable: ${MANAGED_CLI_PATH}`));
+      else ok(L(`CLI 入口: ${MANAGED_CLI_PATH}`, `CLI wrapper: ${MANAGED_CLI_PATH}`));
     }
     return;
   }
-  // 升级清理：移除旧安装器写入的受管 ~/.local/bin/agent-in-chrome（非本安装器托管的绝不碰）
   if (isManagedCliFile(LEGACY_MANAGED_CLI_PATH)) {
     fs.unlinkSync(LEGACY_MANAGED_CLI_PATH);
-    ok(`已清理旧版 CLI 入口 ${LEGACY_MANAGED_CLI_PATH}`);
+    ok(L(`已清理旧版 CLI 入口 ${LEGACY_MANAGED_CLI_PATH}`, `Cleaned legacy CLI wrapper ${LEGACY_MANAGED_CLI_PATH}`));
   }
   if (!fs.existsSync(LOCAL_BIN_DIR)) return;
   let execLine;
@@ -1831,12 +2053,17 @@ ${execLine}
     existing = fs.lstatSync(MANAGED_CLI_PATH);
   } catch {}
   if (existing && !isManagedCliFile(MANAGED_CLI_PATH)) {
-    skip(`CLI 入口 ${MANAGED_CLI_PATH} 已存在（非本安装器托管，跳过）`);
+    skip(
+      L(
+        `CLI 入口 ${MANAGED_CLI_PATH} 已存在（非本安装器托管，跳过）`,
+        `CLI wrapper ${MANAGED_CLI_PATH} already exists (user-managed, skipped)`
+      )
+    );
     return;
   }
   fs.writeFileSync(MANAGED_CLI_PATH, body);
   fs.chmodSync(MANAGED_CLI_PATH, 0o755);
-  ok(`CLI 入口: ${MANAGED_CLI_PATH}`);
+  ok(L(`CLI 入口: ${MANAGED_CLI_PATH}`, `CLI wrapper: ${MANAGED_CLI_PATH}`));
 }
 
 function doMcp() {
@@ -1844,47 +2071,60 @@ function doMcp() {
     writeLauncher(
       MCP_LAUNCHER,
       SERVER_PATH,
-      "agent 桌面端不一定把 env 传给 MCP 进程；node 路径和环境都固化在这个 wrapper 里，跟调用方无关。"
+      "GUI agent clients may not inherit shell PATH; pin absolute node path in this wrapper."
     );
-    ok(`启动器: ${MCP_LAUNCHER}`);
+    ok(L(`启动器: ${MCP_LAUNCHER}`, `MCP launcher: ${MCP_LAUNCHER}`));
     doManagedCli();
   } else if (MODE === "check") {
-    if (!fs.existsSync(MCP_LAUNCHER)) bad("MCP 启动器不存在，请重新安装");
-    else if (!WIN && !(fs.statSync(MCP_LAUNCHER).mode & 0o111)) bad("MCP 启动器没有可执行位");
-    else ok(`启动器: ${MCP_LAUNCHER}`);
+    if (!fs.existsSync(MCP_LAUNCHER)) bad(L("MCP 启动器不存在，请重新安装", "MCP launcher missing; please reinstall"));
+    else if (!WIN && !(fs.statSync(MCP_LAUNCHER).mode & 0o111))
+      bad(L("MCP 启动器没有可执行位", "MCP launcher is not executable"));
+    else ok(L(`启动器: ${MCP_LAUNCHER}`, `MCP launcher: ${MCP_LAUNCHER}`));
     doManagedCli();
-    // 少一个被 import 的模块，server.mjs 会在 import 阶段就死，
-    // agent 那边只报一句 Connection closed，查起来很费劲——这里替它说清楚
     const missing = SERVER_DEPS.filter((d) => !fs.existsSync(path.join(RUNTIME_DIR, d)));
     if (missing.length) {
-      bad(`运行时缺少 server.mjs 依赖的模块：${missing.join(", ")}，跑 ${REINSTALL_CMD} 重装`);
+      bad(
+        L(
+          `运行时缺少 server.mjs 依赖的模块：${missing.join(", ")}，跑 ${REINSTALL_CMD} 重装`,
+          `Runtime missing server.mjs dependencies: ${missing.join(", ")}; run ${REINSTALL_CMD} to reinstall`
+        )
+      );
     } else {
-      ok(`server 依赖模块齐全（${SERVER_DEPS.join(", ")}）`);
-      // 齐全还可能是**旧的**：半截拷贝、手工改动、或包升了运行时没跟——server 照样
-      // 起得来、版本照样报新，跑的却是两套拼出来的代码。判据只用内容（mtime 在
-      // Windows 上是源文件的拷贝遗留物，什么都证明不了，见 runtimeDrift 的注释）。
-      // extension/ 的两件不掺和：CLI 工具层的新旧由上面那条版本比对专门管，口径是 warn。
+      ok(L(`server 依赖模块齐全（${SERVER_DEPS.join(", ")}）`, `Server modules complete (${SERVER_DEPS.length} modules)`));
       const drift = runtimeDrift(runtimeManifest().filter(([rel]) => !String(rel).startsWith("extension")));
       if (drift.length)
         bad(
-          `运行时与源码不一致：${drift
-            .map((d) => `${d.rel}（${d.why === "missing" ? "缺" : "内容不同"}）`)
-            .join("、")}，跑 ${REINSTALL_CMD} 同步`
+          L(
+            `运行时与源码不一致：${drift
+              .map((d) => `${d.rel}（${d.why === "missing" ? "缺" : "内容不同"}）`)
+              .join("、")}，跑 ${REINSTALL_CMD} 同步`,
+            `Runtime drifted from source: ${drift
+              .map((d) => `${d.rel} (${d.why})`)
+              .join(", ")}; run ${REINSTALL_CMD} to sync`
+          )
         );
     }
-    // 文件齐全**不等于**起得来。0.29.0 的教训：清单漏了一个模块，于是「清单里的都在」
-    // 这条检查报绿，而真跑起来在 import 阶段就崩。所以这里真的把它启动一次。
     smokeTestRuntime();
     checkStrayBrowsers();
-    // CLI/headless 模式要 import 这份 sw.js 当工具层；缺了只有开 STAGEFINCH_LAUNCH 的人会撞上
     const extMissing = EXT_FILES.filter((f) => !fs.existsSync(path.join(RUNTIME_DIR, "extension", f)));
     if (extMissing.length)
-      warn(`运行时没有 extension/${extMissing.join("、")}：CLI/headless 模式（STAGEFINCH_LAUNCH=1）起不来，重装即可（桌面模式不受影响）`);
+      warn(
+        L(
+          `运行时没有 extension/${extMissing.join("、")}：CLI/headless 模式（STAGEFINCH_LAUNCH=1）起不来，重装即可（桌面模式不受影响）`,
+          `Runtime missing extension/${extMissing.join(", ")}: CLI/headless mode (STAGEFINCH_LAUNCH=1) requires reinstall (desktop mode unaffected)`
+        )
+      );
     else {
       const a = JSON.parse(fs.readFileSync(path.join(ROOT, "extension", "manifest.json"), "utf8")).version;
       const b = JSON.parse(fs.readFileSync(path.join(RUNTIME_DIR, "extension", "manifest.json"), "utf8")).version;
-      if (a !== b) warn(`运行时里的工具层是 v${b}，源码是 v${a} —— CLI 模式跑的是旧代码，重装以更新`);
-      else ok(`CLI 模式的工具层就位（extension v${b}）`);
+      if (a !== b)
+        warn(
+          L(
+            `运行时里的工具层是 v${b}，源码是 v${a} —— CLI 模式跑的是旧代码，重装以更新`,
+            `Runtime CLI tool layer is v${b}, source is v${a} — reinstall to update CLI mode`
+          )
+        );
+      else ok(L(`CLI 模式的工具层就位（extension v${b}）`, `CLI mode tool layer ready (extension v${b})`));
     }
   }
 }
@@ -1950,15 +2190,15 @@ const LEGACY_SKILL_COPY_MARKER = ".aic-managed-skill";
  */
 export function agentSkillTargets(home = HOME) {
   return [
-    { name: "全局 Agent Skills", detectDir: path.join(home, ".agents"), dst: path.join(home, ".agents", "skills", "stagefinch"), legacyDst: path.join(home, ".agents", "skills", "agent-in-chrome") },
-    { name: "Claude Code", detectDir: path.join(home, ".claude"), dst: path.join(home, ".claude", "skills", "stagefinch"), legacyDst: path.join(home, ".claude", "skills", "agent-in-chrome") },
-    { name: "Codex CLI", detectDir: path.join(home, ".codex"), dst: path.join(home, ".codex", "skills", "stagefinch"), legacyDst: path.join(home, ".codex", "skills", "agent-in-chrome") },
-    { name: "Cursor", detectDir: path.join(home, ".cursor"), dst: path.join(home, ".cursor", "skills", "stagefinch"), legacyDst: path.join(home, ".cursor", "skills", "agent-in-chrome") },
-    { name: "Antigravity", detectDir: path.join(home, ".gemini", "config"), dst: path.join(home, ".gemini", "config", "skills", "stagefinch"), legacyDst: path.join(home, ".gemini", "config", "skills", "agent-in-chrome") },
-    { name: "Gemini CLI", detectDir: path.join(home, ".gemini"), dst: path.join(home, ".gemini", "skills", "stagefinch"), legacyDst: path.join(home, ".gemini", "skills", "agent-in-chrome") },
-    { name: "opencode", detectDir: path.join(home, ".config", "opencode"), dst: path.join(home, ".config", "opencode", "skills", "stagefinch"), legacyDst: path.join(home, ".config", "opencode", "skills", "agent-in-chrome") },
-    { name: "WorkBuddy", detectDir: path.join(home, ".workbuddy"), dst: path.join(home, ".workbuddy", "skills", "stagefinch"), legacyDst: path.join(home, ".workbuddy", "skills", "agent-in-chrome") },
-    { name: "WorkBuddy AI", detectDir: path.join(home, ".workbuddy-ai"), dst: path.join(home, ".workbuddy-ai", "skills", "stagefinch"), legacyDst: path.join(home, ".workbuddy-ai", "skills", "agent-in-chrome") },
+    { agentId: null, name: L("全局 Agent Skills", "Global Agent Skills"), detectDir: path.join(home, ".agents"), dst: path.join(home, ".agents", "skills", "stagefinch"), legacyDst: path.join(home, ".agents", "skills", "agent-in-chrome") },
+    { agentId: "claude-code", name: "Claude Code", detectDir: path.join(home, ".claude"), dst: path.join(home, ".claude", "skills", "stagefinch"), legacyDst: path.join(home, ".claude", "skills", "agent-in-chrome") },
+    { agentId: "codex", name: "Codex CLI", detectDir: path.join(home, ".codex"), dst: path.join(home, ".codex", "skills", "stagefinch"), legacyDst: path.join(home, ".codex", "skills", "agent-in-chrome") },
+    { agentId: "cursor", name: "Cursor", detectDir: path.join(home, ".cursor"), dst: path.join(home, ".cursor", "skills", "stagefinch"), legacyDst: path.join(home, ".cursor", "skills", "agent-in-chrome") },
+    { agentId: "antigravity", name: "Antigravity", detectDir: path.join(home, ".gemini", "config"), dst: path.join(home, ".gemini", "config", "skills", "stagefinch"), legacyDst: path.join(home, ".gemini", "config", "skills", "agent-in-chrome") },
+    { agentId: "gemini", name: "Gemini CLI", detectDir: path.join(home, ".gemini"), dst: path.join(home, ".gemini", "skills", "stagefinch"), legacyDst: path.join(home, ".gemini", "skills", "agent-in-chrome") },
+    { agentId: "opencode", name: "opencode", detectDir: path.join(home, ".config", "opencode"), dst: path.join(home, ".config", "opencode", "skills", "stagefinch"), legacyDst: path.join(home, ".config", "opencode", "skills", "agent-in-chrome") },
+    { agentId: "workbuddy", name: "WorkBuddy", detectDir: path.join(home, ".workbuddy"), dst: path.join(home, ".workbuddy", "skills", "stagefinch"), legacyDst: path.join(home, ".workbuddy", "skills", "agent-in-chrome") },
+    { agentId: "workbuddy-ai", name: "WorkBuddy AI", detectDir: path.join(home, ".workbuddy-ai"), dst: path.join(home, ".workbuddy-ai", "skills", "stagefinch"), legacyDst: path.join(home, ".workbuddy-ai", "skills", "agent-in-chrome") },
   ];
 }
 
@@ -1994,32 +2234,54 @@ function cleanupManagedSkillPath(targetPath, label) {
   const kind = isManagedSkillLink(targetPath, [DATA_DIR, LEGACY_DATA_DIR]);
   if (kind === "symlink") {
     fs.unlinkSync(targetPath);
-    ok(`已移除${label}: ${targetPath}`);
+    ok(L(`已移除${label}: ${targetPath}`, `Removed ${label}: ${targetPath}`));
   } else if (kind === "copy") {
     removeAndReport(label, targetPath);
   }
 }
 
-function doAgentSkills() {
+function doAgentSkills(opts = {}, agentResult = null) {
   const skillSrc = path.join(DATA_DIR, "skills", "stagefinch");
+  const onlyAgents = Array.isArray(opts.agents) ? new Set(opts.agents) : null;
+  const skippedAgents = Array.isArray(agentResult?.skipped) ? new Set(agentResult.skipped) : null;
+  let skippedByNoAgents = false;
   for (const t of agentSkillTargets(HOME)) {
     const kind = isManagedSkillLink(t.dst, [DATA_DIR, LEGACY_DATA_DIR]);
     if (MODE === "uninstall") {
-      cleanupManagedSkillPath(t.dst, ` ${t.name} skill 链接`);
-      cleanupManagedSkillPath(t.legacyDst, `旧版 ${t.name} skill 链接`);
+      cleanupManagedSkillPath(t.dst, L(` ${t.name} skill 链接`, `${t.name} skill link`));
+      cleanupManagedSkillPath(t.legacyDst, L(`旧版 ${t.name} skill 链接`, `legacy ${t.name} skill link`));
       continue;
     }
     if (!fs.existsSync(t.detectDir)) continue;
     if (MODE === "check") {
       if (kind === "symlink" || kind === "copy") ok(`${t.name} skill: ${t.dst}`);
-      else if (kind === "foreign") skip(`${t.name} skill: ${t.dst}（已有非本安装器托管的版本，保留）`);
-      else warn(`${t.name} skill 未链接到 ${t.dst}，重跑 ${REINSTALL_CMD} 可自动同步`);
+      else if (kind === "foreign")
+        skip(L(`${t.name} skill: ${t.dst}（已有非本安装器托管的版本，保留）`, `${t.name} skill: ${t.dst} (user-managed, preserved)`));
+      else
+        warn(
+          L(
+            `${t.name} skill 未链接到 ${t.dst}，重跑 ${REINSTALL_CMD} 可自动同步`,
+            `${t.name} skill not linked at ${t.dst}; re-run ${REINSTALL_CMD} to sync`
+          )
+        );
       continue;
     }
-    // 升级迁移：清理本安装器曾写入的旧名 agent-in-chrome 软链/副本（非本安装器托管的绝不碰）
-    cleanupManagedSkillPath(t.legacyDst, `旧版 ${t.name} skill 链接`);
+    cleanupManagedSkillPath(t.legacyDst, L(`旧版 ${t.name} skill 链接`, `legacy ${t.name} skill link`));
     if (kind === "foreign") {
-      skip(`${t.name} skill: ${t.dst} 已存在（非本安装器托管，跳过）`);
+      skip(L(`${t.name} skill: ${t.dst} 已存在（非本安装器托管，跳过）`, `${t.name} skill: ${t.dst} already exists (user-managed, skipped)`));
+      continue;
+    }
+    // Honor --no-agents, --agents=<ids>, and interactive skips when creating NEW links,
+    // while still refreshing already-existing managed symlinks/copies (e.g. auto-update or legacy migration).
+    const allowCreate = opts.noAgents
+      ? false
+      : onlyAgents
+        ? !!t.agentId && onlyAgents.has(t.agentId)
+        : agentResult?.cancelled
+          ? false
+          : !(t.agentId && skippedAgents?.has(t.agentId));
+    if (kind === null && !allowCreate) {
+      if (opts.noAgents) skippedByNoAgents = true;
       continue;
     }
     fs.mkdirSync(path.dirname(t.dst), { recursive: true });
@@ -2041,20 +2303,28 @@ function doAgentSkills() {
     } catch {
       fs.cpSync(skillSrc, t.dst, { recursive: true, force: true });
       fs.writeFileSync(path.join(t.dst, SKILL_COPY_MARKER), "managed by stagefinch installer\n");
-      ok(`${t.name} skill: ${t.dst}（副本）`);
+      ok(L(`${t.name} skill: ${t.dst}（副本）`, `${t.name} skill: ${t.dst} (copy)`));
     }
+  }
+  if (MODE === "install" && skippedByNoAgents) {
+    skip(
+      L(
+        `按 --no-agents 跳过各客户端 skill 目录链接（技能文件已装在 ${skillSrc}）`,
+        `Skipped client skill directory linking (--no-agents; skill installed at ${skillSrc})`
+      )
+    );
   }
 }
 
-function doAssets() {
+function doAssets(opts = {}, agentResult = null) {
   for (const a of ASSETS) {
     if (MODE === "check") {
-      fs.existsSync(a.to) ? ok(`${a.label}: ${a.to}`) : bad(`${a.label}: 未安装`);
+      fs.existsSync(a.to) ? ok(`${a.label}: ${a.to}`) : bad(L(`${a.label}: 未安装`, `${a.label}: not installed`));
       continue;
     }
     if (MODE === "uninstall") {
       if (fs.existsSync(a.to)) removeAndReport(a.label, a.removeWith || a.to);
-      else skip(`${a.label}: 本来就没有`);
+      else skip(L(`${a.label}: 本来就没有`, `${a.label}: not present`));
       continue;
     }
     copyAsset(a.from, a.to);
@@ -2062,31 +2332,13 @@ function doAssets() {
   }
   if (MODE !== "check") {
     for (const oldPath of LEGACY_ASSETS) {
-      if (fs.existsSync(oldPath)) removeAndReport("旧版资产", oldPath);
+      if (fs.existsSync(oldPath)) removeAndReport(L("旧版资产", "legacy asset"), oldPath);
     }
   }
-  doAgentSkills();
+  doAgentSkills(opts, agentResult);
 }
 
-// --------------------------------------------------------- 桥接令牌与权限
-//
-// 那条 unix socket 能驱动用户登录着的浏览器，而 socket 认不出对端是谁。
-// 所以有两道：目录 0700 + socket 0600（挡同机器上的别的用户），令牌（挡同一个用户下的
-// 别的进程）。这里只做三件事：把令牌建出来、把目录收紧、把现状如实报出来。
-//
-// 令牌的**内容**任何时候都不打印：安装日志会被贴进 issue、粘进聊天窗口。
-// 打路径就够了——要排查的人自己去看，不用它经过第三只眼睛。
-/**
- * 数据目录里所有桥接 socket。
- *
- * 不能写死那两条：CLI 模式的 sock 名是**按 profile 派生**的
- *（`defaultSockName()`，见 mcp/server.mjs——默认 profile 用不带 hash 的老名字，
- * 其余是 `agent-in-chrome-cli-<profileDir 的 sha1 前 8 位>.sock`）。
- * 写死的话，任何用了 AGENT_IN_CHROME_PROFILE 的人 `--check` 都看不到自己那条，
- * 而这一项检查的正是「它是不是 600」——漏检等于把这道权限体检悄悄跳过。
- * 按前缀枚举目录，新加的命名规则也自动罩得住。
- */
-export function listSocks(dir) {
+export function listSocks(dir, lang = ACTIVE_LANG) {
   let names = [];
   try {
     names = fs.readdirSync(dir);
@@ -2096,50 +2348,71 @@ export function listSocks(dir) {
   return names
     .filter((n) => /^(?:bridge|cli(?:-[0-9a-f]{8})?)\.sock$/.test(n))
     .sort()
-    .map((n) => [n === "bridge.sock" ? "桌面" : `CLI（${n}）`, path.join(dir, n)]);
+    .map((n) => [n === "bridge.sock" ? L("桌面", "Desktop", lang) : `CLI (${n})`, path.join(dir, n)]);
 }
 
 function doToken() {
   const file = tokenPath(DATA_DIR);
 
   if (MODE === "uninstall") {
-    if (fs.existsSync(file)) step("删除桥接令牌", () => (fs.unlinkSync(file), ok(`桥接令牌已删除 ${file}`)));
-    else skip("桥接令牌: 本来就没有");
+    if (fs.existsSync(file))
+      step(L("删除桥接令牌", "remove bridge token"), () => (fs.unlinkSync(file), ok(L(`桥接令牌已删除 ${file}`, `Removed bridge token: ${file}`))));
+    else skip(L("桥接令牌: 本来就没有", "Bridge token: not present"));
     return;
   }
 
   if (MODE === "install") {
-    getToken(DATA_DIR); // 有就用，没有就现建（0600，open 时就带上，不是先写再 chmod）
+    getToken(DATA_DIR);
     const st = permStatus(DATA_DIR);
-    ok(`桥接令牌: ${file}（权限 ${(st.tokenMode ?? 0).toString(8).padStart(4, "0")}，内容不打印也不上传）`);
-    ok(`数据目录已收到 0700: ${DATA_DIR}`);
+    ok(
+      L(
+        `桥接令牌: ${file}（权限 ${(st.tokenMode ?? 0).toString(8).padStart(4, "0")}，内容不打印也不上传）`,
+        `Bridge token: ${file} (mode ${(st.tokenMode ?? 0).toString(8).padStart(4, "0")}, never printed or uploaded)`
+      )
+    );
+    ok(L(`数据目录已收到 0700: ${DATA_DIR}`, `Data directory locked to 0700: ${DATA_DIR}`));
     return;
   }
 
-  // check：如实报，不偷偷改——唯一的例外是目录权限，那是这次要修的洞本身
   const before = permStatus(DATA_DIR);
-  if (!before.tokenExists) bad(`没有桥接令牌 ${file}，跑 ${REINSTALL_CMD} 生成`);
-  else if (WIN) ok(`桥接令牌就位（隔离交给 NTFS ACL，%USERPROFILE% 默认仅本人可读）`);
+  if (!before.tokenExists)
+    bad(L(`没有桥接令牌 ${file}，跑 ${REINSTALL_CMD} 生成`, `Bridge token missing (${file}); run ${REINSTALL_CMD} to generate`));
+  else if (WIN)
+    ok(L(`桥接令牌就位（隔离交给 NTFS ACL，%USERPROFILE% 默认仅本人可读）`, `Bridge token present (protected by NTFS ACL under %USERPROFILE%)`));
   else if (before.tokenMode !== 0o600)
-    warn(`桥接令牌权限是 ${before.tokenMode.toString(8)}，应为 600：chmod 600 ${file}`);
-  else ok(`桥接令牌就位（600）`);
+    warn(
+      L(
+        `桥接令牌权限是 ${before.tokenMode.toString(8)}，应为 600：chmod 600 ${file}`,
+        `Bridge token mode is ${before.tokenMode.toString(8)}, expected 600: chmod 600 ${file}`
+      )
+    );
+  else ok(L(`桥接令牌就位（600）`, `Bridge token present (0600)`));
 
-  if (WIN) return; // POSIX mode 在 NTFS 上是演的（恒 666/777），按它报警只会误导
+  if (WIN) return;
 
   if (before.dirMode === null) {
-    skip(`数据目录还不存在 ${DATA_DIR}（装一次就有了）`);
+    skip(L(`数据目录还不存在 ${DATA_DIR}（装一次就有了）`, `Data directory does not exist yet: ${DATA_DIR}`));
   } else if (before.dirMode !== 0o700) {
     ensureDataDir(DATA_DIR);
-    warn(`数据目录原本是 ${before.dirMode.toString(8)}（别的用户能进来），已收紧为 700`);
-  } else if (before.dirMode === 0o700) ok("数据目录 700");
+    warn(
+      L(
+        `数据目录原本是 ${before.dirMode.toString(8)}（别的用户能进来），已收紧为 700`,
+        `Data directory was ${before.dirMode.toString(8)} (world/group accessible); tightened to 0700`
+      )
+    );
+  } else if (before.dirMode === 0o700) ok(L("数据目录 700", "Data directory mode 0700"));
 
   for (const [label, sock] of listSocks(DATA_DIR)) {
     if (!fs.existsSync(sock)) continue;
     const m = fs.statSync(sock).mode & 0o777;
-    // socket 是活的连接端点，不去动它：改权限对已建立的连接没用，
-    // 而重启一次 MCP server 就会按新逻辑建成 0600
-    if (m !== 0o600) warn(`${label} socket 权限是 ${m.toString(8)}（应为 600），重启 MCP server 即可修正`);
-    else ok(`${label} socket 600`);
+    if (m !== 0o600)
+      warn(
+        L(
+          `${label} socket 权限是 ${m.toString(8)}（应为 600），重启 MCP server 即可修正`,
+          `${label} socket mode is ${m.toString(8)} (expected 0600); restart MCP server to fix`
+        )
+      );
+    else ok(`${label} socket 0600`);
   }
 }
 
@@ -2194,67 +2467,67 @@ const insideDataDir = (p) => {
 function doLeftovers() {
   if (MODE !== "uninstall") return;
 
-  // npx 用户「加载已解压」指的就是这个副本，卸载当然要连它一起走
   if (fs.existsSync(EXT_STABLE_DIR))
-    removeAndReport(`扩展副本（${countFiles(EXT_STABLE_DIR)} 个文件）`, EXT_STABLE_DIR);
-  else skip("扩展副本: 本来就没有（git 检出的用户直接从仓库加载）");
+    removeAndReport(L(`扩展副本（${countFiles(EXT_STABLE_DIR)} 个文件）`, `extension copy (${countFiles(EXT_STABLE_DIR)} files)`), EXT_STABLE_DIR);
+  else
+    skip(
+      L(
+        "扩展副本: 本来就没有（git 检出的用户直接从仓库加载）",
+        "Extension copy: not present (git checkouts load directly from repo)"
+      )
+    );
 
   for (const f of LOG_FILES) {
     if (!fs.existsSync(f)) continue;
-    step(`删除日志 ${path.basename(f)}`, () => (fs.unlinkSync(f), ok(`日志已删除 ${f}`)));
+    step(L(`删除日志 ${path.basename(f)}`, `remove log ${path.basename(f)}`), () => (fs.unlinkSync(f), ok(L(`日志已删除 ${f}`, `Removed log: ${f}`))));
   }
 
   doManagedCli();
 
   const cookies = countFiles(COOKIE_DIR);
   if (cookies && insideDataDir(COOKIE_DIR))
-    removeAndReport(`导出的 cookie（${cookies} 个文件，完整会话凭据的明文，不能留在盘上）`, COOKIE_DIR);
+    removeAndReport(
+      L(
+        `导出的 cookie（${cookies} 个文件，完整会话凭据的明文，不能留在盘上）`,
+        `exported cookies (${cookies} files, plaintext session credentials)`
+      ),
+      COOKIE_DIR
+    );
   else if (cookies)
-    warn(`导出的 cookie 还在 ${COOKIE_DIR}（${cookies} 个文件，**完整会话凭据的明文**）：\n    这个位置是你自己用 STAGEFINCH_COOKIE_DIR 指定的，不替你删，请自己处理。`);
+    warn(
+      L(
+        `导出的 cookie 还在 ${COOKIE_DIR}（${cookies} 个文件，**完整会话凭据的明文**）：\n    这个位置是你自己用 STAGEFINCH_COOKIE_DIR 指定的，不替你删，请自己处理。`,
+        `Exported cookies remain in ${COOKIE_DIR} (${cookies} files, plaintext session credentials; custom STAGEFINCH_COOKIE_DIR left untouched — remove manually).`
+      )
+    );
 
-  // 用户产出的东西：不替他删，但要让他知道还在
   for (const [label, dir] of [
-    ["操作留痕 trace", TRACE_DIR],
-    ["截图", SHOT_DIR],
+    [L("操作留痕 trace", "audit traces"), TRACE_DIR],
+    [L("截图", "screenshots"), SHOT_DIR],
   ]) {
     const n = countFiles(dir);
-    if (n) warn(`${label}还留在 ${dir}（${n} 个文件）：那是你让工具产出的东西，卸载不替你删。不要了自己删掉即可。`);
+    if (n)
+      warn(
+        L(
+          `${label}还留在 ${dir}（${n} 个文件）：那是你让工具产出的东西，卸载不替你删。不要了自己删掉即可。`,
+          `User-generated ${label} remain in ${dir} (${n} files); left untouched — delete manually if no longer needed.`
+        )
+      );
   }
 
-  // 上面都清完之后数据目录常常就空了（只剩它自己）。空了就顺手收掉，
-  // 免得家目录里留一个空的点目录；没空说明还有东西，那更不该删。
-  step("移除空的数据目录", () => {
+  step(L("移除空的数据目录", "remove empty data directory"), () => {
     if (fs.existsSync(DATA_DIR) && fs.readdirSync(DATA_DIR).length === 0) {
       fs.rmdirSync(DATA_DIR);
-      ok(`数据目录已移除 ${DATA_DIR}`);
+      ok(L(`数据目录已移除 ${DATA_DIR}`, `Removed data directory: ${DATA_DIR}`));
     }
   });
 }
 
-// --------------------------------------------------- --print-config 纯输出
-//
-// 谁在用这条：
-//   · 安装 skill（skills/install-stagefinch/）——碰上安装器没收录的客户端时，
-//     agent 拿 `--print-config=json` 的字段去照着那家客户端自己的 schema 改写，
-//     而不是靠猜路径。猜出来的配置指向一个不存在的文件，客户端只报一句
-//     Connection closed，用户完全无从下手。
-//   · 管道：`npx @liang-hz/agent-in-chrome check --print-config | jq -r .mcp.launcher.command`。
-//
-// 所以铁律是 **stdout 只有配置本身，别的一个字都不许有**（提示走 stderr），
-// 而且这条路径**一个字节都不写盘**：它是「给我看配置」，不是「给我装一遍」。
-//
-// 另一条纪律：这里的每个字段都从安装器自己的常量/探测里取，不许现编一份。
-// 现编的那份迟早和真实安装行为漂移，而漂移的表现正是上面那句 Connection closed。
-
-/*
- * agent 清单里的 target 是**给人看的一句话**，不一定是单个路径：
- * DeepSeek Harness 是多个 profile 用「、」连起来的，Claude Code 有 CLI 时还带一句
- * 「（经 claude mcp add，scope: user）」。要拿去读文件就得先还原成路径。
- */
 export function configPathsOf(target) {
   return String(target || "")
-    .split("、")
-    .map((s) => s.replace(/（.*$/, "").trim())
+    .replace(/\s*(?:（[^）]*）|\(via [^)]*\))\s*$/i, "")
+    .split(/[、,]/)
+    .map((s) => s.replace(/[（(].*$/, "").trim())
     .filter(Boolean);
 }
 
@@ -2269,14 +2542,7 @@ function hasKeyDeep(node, name) {
 }
 
 /**
- * 这份配置文件里有没有我们这条登记。
- *
- * 只答「在不在」，**不校验形状**——形状对不对是 `check` 的活，它会一条条说清楚
- * 「已注册但指向 X」。这里要是也去判形状，两处判据迟早说法不一致。
- *
- * JSON 走键名精确匹配；Codex 的 TOML 和 dsh 的 YAML 没有零依赖解析器可用，
- * 退回全文找我们的名字（`[mcp_servers.agent-in-chrome]`、`serverName: agent-in-chrome`、
- * 以及指向运行时目录的那条 command 路径都会命中）。
+ * 这份配置文件里有没有我们这条登记（忽略注释行）。
  */
 export function configHasOurEntry(file, name = MCP_NAME) {
   let text;
@@ -2288,60 +2554,166 @@ export function configHasOurEntry(file, name = MCP_NAME) {
   try {
     return hasKeyDeep(JSON.parse(text), name);
   } catch {}
-  return text.includes(name);
+  const esc = String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const activeLines = text
+    .split("\n")
+    .filter((l) => !/^\s*#/.test(l))
+    .join("\n");
+  const tomlRe = new RegExp(`^\\s*\\[mcp_servers\\.(?:"${esc}"|${esc})\\]\\s*$`, "m");
+  const yamlServerRe = new RegExp(`^\\s*serverName:\\s*['"]?${esc}['"]?\\s*$`, "m");
+  const yamlIdRe = new RegExp(`^\\s*-\\s+id:\\s*['"]?mcp-${esc}['"]?\\s*$`, "m");
+  return tomlRe.test(activeLines) || yamlServerRe.test(activeLines) || yamlIdRe.test(activeLines);
 }
 
 /** GUI 客户端拉起启动器的那对 command/args —— 形状与 agents.mjs 的 guiEntry 一致（测试钉死） */
 function launcherEntry() {
   return WIN ? { command: "cmd", args: ["/c", MCP_LAUNCHER], env: {} } : { command: MCP_LAUNCHER, args: [], env: {} };
 }
+/** 绝对路径 node + server.mjs —— CLI 客户端或无法使用启动器时的确定性入口 */
+function nodeEntry() {
+  return { command: process.execPath, args: [SERVER_PATH], env: {} };
+}
 /** 不依赖安装路径的那条（机器上没装过、或不想固定路径时用） */
 function npxEntry() {
-  // 注意用的是 PKG_NAME 而不是 MCP_NAME：npx 认包名。包只有一个 bin 时 npx 会跑它，
-  // 哪怕 bin 名（agent-in-chrome）和包名（@liang-hz/agent-in-chrome）不同名——
-  // 2026-09-09 用 @vscode/vsce（bin 叫 vsce）实测过，npm 11.6.2 正常跑通。
   return { command: "npx", args: ["-y", PKG_NAME, "serve"], env: {} };
 }
 
 /** 浏览器名当 JSON 键：`Chrome Beta` → `chrome-beta` */
 const browserKey = (n) => n.toLowerCase().replace(/\s+/g, "-");
 
-/* 机器可读的安装事实。纯读，不改任何东西。 */
-export function configFacts() {
-  const version = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
-  const nativeHost = { name: HOST_NAME, manifestPaths: {} };
+function collectNativeHostDetails() {
+  const manifestPaths = {};
+  const registryKeys = WIN ? {} : undefined;
+  const browsers = [];
+  let installedCount = 0;
   if (WIN) {
-    // Windows 上清单只有一份文件，各浏览器的注册表键都指向它（见 doHostsWin）
-    nativeHost.registryKeys = {};
+    const manifestExists = fs.existsSync(WIN_HOST_MANIFEST);
+    let manifestObj = null;
+    if (manifestExists) {
+      try {
+        manifestObj = JSON.parse(fs.readFileSync(WIN_HOST_MANIFEST, "utf8"));
+      } catch {}
+    }
     for (const [name, key] of winBrowserKeys()) {
-      nativeHost.manifestPaths[browserKey(name)] = WIN_HOST_MANIFEST;
-      nativeHost.registryKeys[browserKey(name)] = key;
+      const k = browserKey(name);
+      manifestPaths[k] = WIN_HOST_MANIFEST;
+      registryKeys[k] = key;
+      const regVal = regQueryDefault(key);
+      const installed = manifestExists && regVal === WIN_HOST_MANIFEST;
+      if (installed) installedCount++;
+      browsers.push({
+        name,
+        key: k,
+        manifestPath: WIN_HOST_MANIFEST,
+        registryKey: key,
+        installed,
+        launcherMatch: manifestObj?.path === LAUNCHER,
+        allowedOriginsOk: !!manifestObj && EXT_IDS.every((id) => manifestObj.allowed_origins?.includes(`chrome-extension://${id}/`)),
+      });
     }
   } else {
-    for (const [name, dir] of browserDirs()) nativeHost.manifestPaths[browserKey(name)] = path.join(dir, `${HOST_NAME}.json`);
+    for (const [name, dir] of browserDirs()) {
+      const k = browserKey(name);
+      const file = path.join(dir, `${HOST_NAME}.json`);
+      manifestPaths[k] = file;
+      const exists = fs.existsSync(file);
+      let obj = null;
+      if (exists) {
+        try {
+          obj = JSON.parse(fs.readFileSync(file, "utf8"));
+        } catch {}
+      }
+      if (exists) installedCount++;
+      browsers.push({
+        name,
+        key: k,
+        manifestPath: file,
+        installed: exists,
+        launcherMatch: obj?.path === LAUNCHER,
+        allowedOriginsOk: !!obj && EXT_IDS.every((id) => obj.allowed_origins?.includes(`chrome-extension://${id}/`)),
+      });
+    }
   }
   return {
+    name: HOST_NAME,
+    manifestPaths,
+    ...(registryKeys ? { registryKeys } : {}),
+    installedCount,
+    browsers,
+  };
+}
+
+function collectSkillsFacts() {
+  const skillDir = path.join(DATA_DIR, "skills", "stagefinch");
+  const skillFile = path.join(skillDir, "SKILL.md");
+  const referencesDir = path.join(skillDir, "references");
+  const installSkillFile = path.join(DATA_DIR, "skills", "install-stagefinch", "SKILL.md");
+  const linkedTargets = agentSkillTargets(HOME)
+    .filter((t) => fs.existsSync(t.detectDir))
+    .map((t) => {
+      const kind = isManagedSkillLink(t.dst, [DATA_DIR, LEGACY_DATA_DIR]);
+      return {
+        name: t.name,
+        path: t.dst,
+        linked: kind === "symlink" || kind === "copy",
+        kind: kind || "missing",
+      };
+    });
+  return {
+    dir: skillDir,
+    skillFile,
+    installed: fs.existsSync(skillFile),
+    referencesDir,
+    installSkillFile,
+    linkedTargets,
+  };
+}
+
+/* 机器可读的安装事实。纯读，不改任何东西。 */
+export function configFacts({ lang = ACTIVE_LANG } = {}) {
+  const version = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
+  const nh = collectNativeHostDetails();
+  const nativeHost = {
+    name: nh.name,
+    manifestPaths: nh.manifestPaths,
+    ...(nh.registryKeys ? { registryKeys: nh.registryKeys } : {}),
+    installedCount: nh.installedCount,
+  };
+  const extHit = extensionLoadedIn();
+  const agents = buildAgents({ serverPath: SERVER_PATH, mcpLauncher: MCP_LAUNCHER, lang }).map((a) => {
+    const cleanPaths = Array.isArray(a.configPaths) && a.configPaths.length ? a.configPaths : configPathsOf(a.target);
+    return {
+      id: a.id,
+      name: a.name,
+      kind: a.kind,
+      detected: !!a.detected,
+      configPath: a.target,
+      configPaths: cleanPaths,
+      registered: cleanPaths.some((f) => configHasOurEntry(f)),
+    };
+  });
+  return {
     version,
+    platform: process.platform,
+    arch: process.arch,
+    nodePath: process.execPath,
     runtimeDir: RUNTIME_DIR,
     serverPath: SERVER_PATH,
-    // 装没装过的判据用启动器：它是 install 才会生成的东西，且正是配置里要写进去的那个路径
     installed: fs.existsSync(MCP_LAUNCHER),
-    mcp: { name: MCP_NAME, launcher: launcherEntry(), npx: npxEntry() },
+    mcp: { name: MCP_NAME, launcher: launcherEntry(), node: nodeEntry(), npx: npxEntry() },
     extension: {
-      // git 检出的用户直接从仓库加载，npx 用户加载安装器复制出来的稳定副本（见 EXT_STABLE_DIR）
       dir: IS_GIT_CHECKOUT ? path.join(ROOT, "extension") : EXT_STABLE_DIR,
       id: EXT_ID,
       ids: EXT_IDS,
       storeUrl: STORE_URL,
+      loaded: !!extHit,
+      storeInstalled: !!extHit?.store,
+      unpackedInstalled: !!(extHit && (!extHit.store || extHit.unpackedAlso)),
+      profiles: extHit?.profiles || [],
     },
     nativeHost,
-    agents: buildAgents({ serverPath: SERVER_PATH, mcpLauncher: MCP_LAUNCHER }).map((a) => ({
-      id: a.id,
-      name: a.name,
-      detected: !!a.detected,
-      configPath: a.target,
-      registered: configPathsOf(a.target).some((f) => configHasOurEntry(f)),
-    })),
+    skills: collectSkillsFacts(),
+    agents,
   };
 }
 
@@ -2354,55 +2726,196 @@ export function renderConfig(fmt, facts = configFacts()) {
   if (fmt === "json") return JSON.stringify(facts, null, 2) + "\n";
   const { launcher, npx } = facts.mcp;
   if (fmt === "toml") {
-    // Codex 风格（~/.codex/config.toml）。两段是二选一，所以 npx 那段注释掉——
-    // 同名的表在 TOML 里重复定义是**语法错误**，两段都放开会让整份配置解析失败。
     return (
-      `# Stagefinch v${facts.version} — Codex 风格的 MCP 配置\n` +
-      `# 本机 launcher 版：路径在安装后稳定，且固化了 node 绝对路径（GUI 客户端没有终端 PATH）\n` +
+      L(
+        `# Stagefinch v${facts.version} — Codex 风格的 MCP 配置\n` +
+          `# 本机 launcher 版：路径在安装后稳定，且固化了 node 绝对路径（GUI 客户端没有终端 PATH）\n`,
+        `# Stagefinch v${facts.version} — Codex-style MCP config\n` +
+          `# Local launcher (stable path + pinned absolute node path for GUI clients without shell PATH)\n`
+      ) +
       `[mcp_servers.${MCP_NAME}]\n` +
       `command = ${tomlStr(launcher.command)}\n` +
       `args = [${launcher.args.map(tomlStr).join(", ")}]\n` +
-      `\n# 不依赖安装路径的版本（和上面二选一，同名表不能同时存在）：\n` +
+      L(
+        `\n# 不依赖安装路径的版本（和上面二选一，同名表不能同时存在）：\n`,
+        `\n# Path-independent npx alternative (choose one; duplicate TOML tables are a syntax error):\n`
+      ) +
       `# [mcp_servers.${MCP_NAME}]\n` +
       `# command = ${tomlStr(npx.command)}\n` +
       `# args = [${npx.args.map(tomlStr).join(", ")}]\n`
     );
   }
   if (fmt === "claude-cli") {
-    // Claude Code 自己的注册就是这一条（见 agents.mjs 的 claude-code 分支）：
-    // CLI 拿得到终端 PATH，所以直接 node + server.mjs，不用绕启动器。
     return (
       `claude mcp add --scope user ${MCP_NAME} -- node ${facts.serverPath}\n` +
-      `\n# 不依赖安装路径的版本（和上面二选一）：\n` +
+      L(
+        `\n# 不依赖安装路径的版本（和上面二选一）：\n`,
+        `\n# Path-independent npx alternative (choose one):\n`
+      ) +
       `# claude mcp add --scope user ${MCP_NAME} -- ${npx.command} ${npx.args.join(" ")}\n`
     );
   }
-  throw new Error(`未知格式 ${fmt}`);
+  throw new Error(L(`未知格式 ${fmt}`, `Unknown format ${fmt}`));
 }
 
 /**
  * `--print-config` 的整条路径。返回退出码。
- *
- * 无论调用方给的是哪个 mode 都**只读不写**：把它误加在 `install` 后面的人，
- * 拿到的应该是配置，不是一次真实安装。
  */
 function doPrintConfig(fmt, mode) {
   if (!PRINT_FORMATS.includes(fmt)) {
-    console.error(`--print-config 的格式只认 ${PRINT_FORMATS.join(" / ")}，收到的是 ${JSON.stringify(fmt)}`);
+    console.error(
+      L(
+        `--print-config 的格式只认 ${PRINT_FORMATS.join(" / ")}，收到的是 ${JSON.stringify(fmt)}`,
+        `--print-config format must be one of ${PRINT_FORMATS.join(" / ")}, got ${JSON.stringify(fmt)}`
+      )
+    );
     return 2;
   }
   let text;
   try {
     text = renderConfig(fmt);
   } catch (e) {
-    console.error(`生成配置失败：${String(e?.message || e)}`);
+    console.error(L(`生成配置失败：${String(e?.message || e)}`, `Failed to generate config: ${String(e?.message || e)}`));
     return 1;
   }
-  // 提示一律 stderr：stdout 要能直接进 jq / 重定向成配置文件
-  console.error(`# stagefinch --print-config=${fmt}（只读：没有检查、也没有改动任何文件）`);
-  if (mode !== "check") console.error(`# 注意：--print-config 忽略了 ${mode} 这个动作，什么都没装/没卸。`);
+  console.error(
+    L(
+      `# stagefinch --print-config=${fmt}（只读：没有检查、也没有改动任何文件）`,
+      `# stagefinch --print-config=${fmt} (read-only: no checks run, no files modified)`
+    )
+  );
+  if (mode !== "check")
+    console.error(
+      L(
+        `# 注意：--print-config 忽略了 ${mode} 这个动作，什么都没装/没卸。`,
+        `# Note: --print-config ignored "${mode}" — nothing was installed or uninstalled.`
+      )
+    );
   process.stdout.write(text);
   return 0;
+}
+
+/**
+ * `stagefinch check --json` — 纯只读机器可读完整诊断与配置事实 JSON。
+ * stdout 只有 JSON（零 ANSI、零人话），退出码 0（就绪）或 1（有问题）。
+ */
+async function runCheckJson() {
+  const facts = configFacts({ lang: ACTIVE_LANG });
+  const nh = collectNativeHostDetails();
+  const launcherExists = fs.existsSync(LAUNCHER);
+  const launcherExecOk = launcherExists && (WIN || !!(fs.statSync(LAUNCHER).mode & 0o111));
+  const mcpLauncherExists = fs.existsSync(MCP_LAUNCHER);
+  const mcpLauncherExecOk = mcpLauncherExists && (WIN || !!(fs.statSync(MCP_LAUNCHER).mode & 0o111));
+  const missingDeps = SERVER_DEPS.filter((d) => !fs.existsSync(path.join(RUNTIME_DIR, d)));
+  const drift = missingDeps.length
+    ? missingDeps.map((rel) => ({ rel, why: "missing" }))
+    : runtimeDrift(runtimeManifest().filter(([rel]) => !String(rel).startsWith("extension")));
+  const smokeTest = smokeTestRuntimeData();
+  const perm = permStatus(DATA_DIR);
+  const tokenModeOk = perm.tokenExists && (WIN || perm.tokenMode === 0o600);
+  const dirModeOk = perm.dirMode !== null && (WIN || perm.dirMode === 0o700);
+  const cfgInfo = readConfigInfo();
+  const cfgValid = cfgInfo.loaded.source !== "error" && cfgInfo.loaded.value !== null;
+  const br = await bridgeState({ inspectCluster: true });
+  const stray = strayStatus(procSnapshot());
+  const registeredAgentCount = facts.agents.filter((a) => a.registered).length;
+  const detectedAgents = facts.agents.filter((a) => a.detected);
+  const claudeUserRegistered = facts.agents.some((a) => a.id === "claude-code" && a.registered);
+
+  const jsonProblems = [];
+  const jsonWarnings = [];
+
+  if (!launcherExists || !launcherExecOk) jsonProblems.push("native_host_launcher_missing_or_not_executable");
+  if (nh.browsers.length === 0) jsonProblems.push("no_chromium_browser_detected");
+  else if (nh.installedCount === 0) jsonProblems.push("native_host_manifest_missing");
+  else if (nh.browsers.some((b) => b.installed && (!b.launcherMatch || !b.allowedOriginsOk)))
+    jsonWarnings.push("native_host_manifest_outdated");
+
+  if (!facts.extension.loaded) jsonProblems.push("chrome_extension_not_loaded");
+  if (!mcpLauncherExists || !mcpLauncherExecOk) jsonProblems.push("mcp_launcher_missing_or_not_executable");
+  if (drift.length > 0) jsonProblems.push("runtime_drift");
+  if (!smokeTest.ok) jsonProblems.push("mcp_server_smoke_test_failed");
+  else if (!smokeTest.versionMatch) jsonWarnings.push("mcp_server_version_mismatch");
+
+  for (const a of detectedAgents) {
+    if (a.id === "claude-desktop" && claudeUserRegistered) continue;
+    if (!a.registered) jsonProblems.push(`agent_not_registered:${a.id}`);
+  }
+  if (registeredAgentCount === 0) {
+    jsonWarnings.push("no_builtin_agent_registered");
+  }
+
+  if (!facts.skills.installed) jsonProblems.push("skill_not_installed");
+  if (!perm.tokenExists) jsonProblems.push("bridge_token_missing");
+  else if (!tokenModeOk) jsonWarnings.push("bridge_token_permissions");
+  if (!cfgValid) jsonProblems.push("config_invalid");
+  if (br.owner === "legacy") (WIN ? jsonProblems : jsonWarnings).push("bridge_owner_legacy");
+  if (br.cluster?.reason === "impostor") jsonProblems.push("bridge_impostor");
+  if (stray.kind === "stray") jsonWarnings.push("stray_browser_processes");
+
+  const clusterState = br.cluster?.ok ? br.cluster.state : null;
+  const report = {
+    ok: jsonProblems.length === 0,
+    version: facts.version,
+    platform: facts.platform,
+    arch: facts.arch,
+    nodePath: facts.nodePath,
+    nodeVersion: process.version,
+    installed: facts.installed,
+    runtimeDir: facts.runtimeDir,
+    serverPath: facts.serverPath,
+    smokeTest,
+    runtimeDrift: drift,
+    nativeHost: {
+      name: nh.name,
+      installed: nh.installedCount > 0 && launcherExists && launcherExecOk,
+      installedCount: nh.installedCount,
+      launcherExists,
+      launcherExecOk,
+      manifestPaths: nh.manifestPaths,
+      ...(nh.registryKeys ? { registryKeys: nh.registryKeys } : {}),
+      browsers: nh.browsers,
+    },
+    extension: facts.extension,
+    token: {
+      path: tokenPath(DATA_DIR),
+      exists: perm.tokenExists,
+      mode: perm.tokenMode !== null ? perm.tokenMode.toString(8).padStart(4, "0") : null,
+      modeOk: tokenModeOk,
+      dirMode: perm.dirMode !== null ? perm.dirMode.toString(8).padStart(4, "0") : null,
+      dirModeOk,
+    },
+    config: {
+      path: cfgInfo.cfgPath,
+      source: cfgInfo.loaded.source,
+      valid: cfgValid,
+      profile: cfgInfo.loaded.value?.tools?.profile || null,
+      defaultProfileId: cfgInfo.loaded.value?.chromeProfiles?.defaultId || null,
+      shareHostHints: cfgInfo.loaded.value?.chromeProfiles ? cfgInfo.loaded.value.chromeProfiles.shareHostHints !== false : true,
+      problems: cfgInfo.loaded.problems || [],
+    },
+    bridge: {
+      owner: br.owner,
+      endpoint: br.endpoint,
+      clusterOnline: !!clusterState,
+      ownerPid: clusterState?.ownerPid ?? null,
+      ownerVersion: clusterState?.ownerVersion ?? null,
+      defaultProfileId: clusterState?.defaultProfileId ?? null,
+      defaultOnline: clusterState?.defaultOnline ?? null,
+      profiles: Array.isArray(clusterState?.profiles) ? clusterState.profiles : [],
+      error: br.cluster && !br.cluster.ok ? br.cluster.reason : null,
+    },
+    strayBrowsers: stray,
+    mcp: facts.mcp,
+    skills: facts.skills,
+    agents: facts.agents,
+    registeredAgentCount,
+    problems: jsonProblems,
+    warnings: jsonWarnings,
+  };
+
+  process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+  return report.ok ? 0 : 1;
 }
 
 // ------------------------------------------------- 旧目录（~/.agent-in-chrome）安全迁移
@@ -2526,7 +3039,7 @@ function migrateLegacyDataDir() {
         migrated.push("token");
       }
     } catch (e) {
-      warn(`迁移旧桥接令牌失败：${e.message}`);
+      warn(L(`迁移旧桥接令牌失败：${e.message}`, `Failed to migrate legacy bridge token: ${e.message}`));
     }
   }
 
@@ -2553,9 +3066,19 @@ function migrateLegacyDataDir() {
   if (cliProfRes.copied) migrated.push(`cli-profile(${cliProfRes.copied})`);
 
   if (migrated.length) {
-    ok(`已从 ${LEGACY_DATA_DIR} 迁移状态到 ${DATA_DIR}：${migrated.join("、")}`);
+    ok(
+      L(
+        `已从 ${LEGACY_DATA_DIR} 迁移状态到 ${DATA_DIR}：${migrated.join("、")}`,
+        `Migrated state from ${LEGACY_DATA_DIR} to ${DATA_DIR}: ${migrated.join(", ")}`
+      )
+    );
   } else {
-    skip(`检测到旧目录 ${LEGACY_DATA_DIR}（新目录状态已齐，跳过覆盖）`);
+    skip(
+      L(
+        `检测到旧目录 ${LEGACY_DATA_DIR}（新目录状态已齐，跳过覆盖）`,
+        `Legacy directory ${LEGACY_DATA_DIR} detected (new data directory already complete, skipped overwrite)`
+      )
+    );
   }
 
   return {
@@ -2616,8 +3139,11 @@ function cleanupLegacyDataDir(mig) {
   if (fs.existsSync(legacyExtDir)) {
     if (chromeLoadsUnpackedFrom(legacyExtDir)) {
       warn(
-        `Chrome 当前仍从 ${legacyExtDir} 加载已解压扩展，已暂留该目录避免扩展损坏；` +
-          `建议改用 Chrome 应用商店版或重新加载 ${EXT_STABLE_DIR} 后删除旧目录`
+        L(
+          `Chrome 当前仍从 ${legacyExtDir} 加载已解压扩展，已暂留该目录避免扩展损坏；` +
+            `建议改用 Chrome 应用商店版或重新加载 ${EXT_STABLE_DIR} 后删除旧目录`,
+          `Chrome still loads unpacked extension from ${legacyExtDir}; kept temporarily to avoid breaking it — switch to Chrome Web Store or reload from ${EXT_STABLE_DIR} before deleting`
+        )
       );
     } else {
       rmQuiet(legacyExtDir);
@@ -2663,10 +3189,13 @@ function cleanupLegacyDataDir(mig) {
     const left = fs.readdirSync(LEGACY_DATA_DIR);
     if (left.length === 0) {
       fs.rmdirSync(LEGACY_DATA_DIR);
-      ok(`旧数据目录已迁空并移除 ${LEGACY_DATA_DIR}`);
+      ok(L(`旧数据目录已迁空并移除 ${LEGACY_DATA_DIR}`, `Removed emptied legacy data directory ${LEGACY_DATA_DIR}`));
     } else {
       warn(
-        `旧数据目录 ${LEGACY_DATA_DIR} 中保留了非 Stagefinch 托管或正在使用的条目（${left.join("、")}），未自动删除；确认无用后可手动清理。`
+        L(
+          `旧数据目录 ${LEGACY_DATA_DIR} 中保留了非 Stagefinch 托管或正在使用的条目（${left.join("、")}），未自动删除；确认无用后可手动清理。`,
+          `Legacy directory ${LEGACY_DATA_DIR} retains non-Stagefinch or active item(s) (${left.join(", ")}); left untouched — remove manually if no longer needed.`
+        )
       );
     }
   } catch {}
@@ -2676,186 +3205,242 @@ function cleanupLegacyDataDir(mig) {
 
 function chmod() {
   if (MODE !== "install") return;
-  ok(`运行时: ${RUNTIME.label}`);
+  ok(L(`运行时: ${RUNTIME.label()}`, `Runtime: ${RUNTIME.label()}`));
 }
 
-/*
- * 主流程。mode: "install" | "check" | "uninstall"。
- * opts: { withCrx, yes, agents（agent id 数组或 null）, noAgents }
- *
- * bin/agent-in-chrome.mjs 和文件末尾的主守卫都走这里，git 克隆用户和 npx 用户
- * 拿到的是同一套行为。
- *
- * **返回退出码**（0 = 一条 ✗ 都没有，1 = 有）。两个入口都 process.exit 它：
- * `npm run check` 和 CI 里的 `&&` 才有可能看出失败。同一个进程里连着跑两次的
- * （测试就是这么用的）也对：计数每次进来清零。
- */
 export async function run(mode, opts = {}) {
   MODE = mode;
+  ACTIVE_LANG = opts.lang ?? null;
   problems = 0;
-  // --print-config 抢在所有步骤之前：它是纯输出，一个字节都不写盘，也不打任何
-  // 检查输出到 stdout（stdout 归配置本身）。放在这里而不是 check 分支里，是为了
-  // 让 `install --print-config` 这种误用也只是打印，不会真的装一遍。
+  LEFTOVERS.length = 0;
   if (opts.printConfig) return doPrintConfig(opts.printConfig, mode);
+  if (mode === "check" && opts.json) return runCheckJson();
   WITH_CRX = !!opts.withCrx;
-  // --with-crx 要现打 CRX，签名私钥 ext-key.pem 不随 npm 包分发，按
-  // STAGEFINCH_EXT_KEY → ~/.config/stagefinch/ext-key.pem → 仓库根目录 ext-key.pem 顺序查找。
   if (WITH_CRX && !IS_GIT_CHECKOUT) {
-    console.log("\n  \x1b[33m!\x1b[0m --with-crx 只对克隆了仓库的开发者可用（需要本地签名私钥 ext-key.pem，npm 包里不含）。");
-    console.log("    私钥查找顺序：STAGEFINCH_EXT_KEY → ~/.config/stagefinch/ext-key.pem → 仓库根目录 ext-key.pem。");
-    console.log("    已改走默认的手动加载模式（效果一样，只是要你自己在 chrome://extensions 加载一次）。");
+    console.log(
+      L(
+        "\n  \x1b[33m!\x1b[0m --with-crx 只对克隆了仓库的开发者可用（需要本地签名私钥 ext-key.pem，npm 包里不含）。\n" +
+          "    私钥查找顺序：STAGEFINCH_EXT_KEY → ~/.config/stagefinch/ext-key.pem → 仓库根目录 ext-key.pem。\n" +
+          "    已改走默认的手动加载模式（效果一样，只是要你自己在 chrome://extensions 加载一次）。",
+        "\n  \x1b[33m!\x1b[0m --with-crx is only available in a git checkout with a local ext-key.pem signing key.\n" +
+          "    Falling back to standard Chrome Web Store / unpacked extension setup."
+      )
+    );
     WITH_CRX = false;
   }
   if (WITH_CRX && MODE === "install" && !WIN && !resolveExtKey({ env: process.env, home: HOME, root: ROOT })) {
-    console.log("\n  \x1b[33m!\x1b[0m 未找到签名私钥 ext-key.pem（已依次检查 STAGEFINCH_EXT_KEY、~/.config/stagefinch/ext-key.pem、仓库根目录 ext-key.pem）。");
-    console.log("    已改走默认的手动加载模式（效果一样，只是要你自己在 chrome://extensions 加载一次）。");
+    console.log(
+      L(
+        "\n  \x1b[33m!\x1b[0m 未找到签名私钥 ext-key.pem（已依次检查 STAGEFINCH_EXT_KEY、~/.config/stagefinch/ext-key.pem、仓库根目录 ext-key.pem）。\n" +
+          "    已改走默认的手动加载模式（效果一样，只是要你自己在 chrome://extensions 加载一次）。",
+        "\n  \x1b[33m!\x1b[0m Signing key ext-key.pem not found (checked STAGEFINCH_EXT_KEY, ~/.config/stagefinch/ext-key.pem, repo root).\n" +
+          "    Falling back to standard Chrome Web Store / unpacked extension setup."
+      )
+    );
     WITH_CRX = false;
   }
   if (WITH_CRX && WIN) {
-    // Windows 的 Chrome 从 33 起只装商店托管的扩展，External Extensions 目录里的
-    // 本地 CRX 会被静默拒绝——这条自动装载的路在 Windows 上根本不存在。
-    console.log("\n  \x1b[33m!\x1b[0m Windows 上 Chrome 不接受商店外的本地 CRX 自动装载，--with-crx 无效。");
-    console.log("    已改走手动加载模式（chrome://extensions 加载已解压）。");
+    console.log(
+      L(
+        "\n  \x1b[33m!\x1b[0m Windows 上 Chrome 不接受商店外的本地 CRX 自动装载，--with-crx 无效。\n" +
+          "    已改走手动加载模式（chrome://extensions 加载已解压）。",
+        "\n  \x1b[33m!\x1b[0m Chrome on Windows blocks non-store local CRX auto-install; ignoring --with-crx.\n" +
+          "    Falling back to Chrome Web Store / Load unpacked."
+      )
+    );
     WITH_CRX = false;
   }
 
-  const TITLE = { install: "安装", uninstall: "卸载", check: "自检" }[MODE];
+  const TITLE = {
+    install: L("安装", "Install"),
+    uninstall: L("卸载", "Uninstall"),
+    check: L("自检", "Self-Check"),
+  }[MODE];
   console.log(`\n\x1b[1mStagefinch — ${TITLE}\x1b[0m`);
-  console.log(`  插件目录  ${ROOT}`);
-  console.log(`  扩展 ID   ${EXT_IDS.join("、")}\n`);
+  console.log(L(`  插件目录  ${ROOT}`, `  Package dir  ${ROOT}`));
+  console.log(L(`  扩展 ID   ${EXT_IDS.join("、")}\n`, `  Extension IDs  ${EXT_IDS.join(", ")}\n`));
 
-  // 存量用户迁移：先拷后装，确保新目录、MCP 配置与 skill 软链全部落位后再清理旧目录托管项
   let legacyMigration = { hadLegacy: false };
   if (MODE === "install" && fs.existsSync(LEGACY_DATA_DIR)) {
-    console.log("\x1b[1m0. 迁移旧数据目录（~/.agent-in-chrome → ~/.stagefinch）\x1b[0m");
-    legacyMigration = step("迁移旧数据目录", migrateLegacyDataDir) || { hadLegacy: true };
+    console.log(
+      L(
+        "\x1b[1m0. 迁移旧数据目录（~/.agent-in-chrome → ~/.stagefinch）\x1b[0m",
+        "\x1b[1m0. Migrate legacy data directory (~/.agent-in-chrome → ~/.stagefinch)\x1b[0m"
+      )
+    );
+    legacyMigration = step(L("迁移旧数据目录", "migrate legacy data directory"), migrateLegacyDataDir) || { hadLegacy: true };
     console.log("");
   }
 
-  // 每一段都用 step 兜住。卸载尤其要紧：一段抛出来就把后面的全带走了
-  // （实测 Windows 上 rmSync 撞 EPERM，注册表键和 agent 配置全都轮不到清理），
-  // 而 run() 的两个调用方（bin/stagefinch.mjs 和文件末尾的主守卫）都没有 try/catch。
-  console.log("\x1b[1m1. 浏览器 native host\x1b[0m");
-  step("浏览器 native host", doHosts);
-  await stepAsync("前台归还 helper", doForegroundHelper);
-  console.log("\n\x1b[1m2. Chrome 扩展\x1b[0m");
+  console.log(L("\x1b[1m1. 浏览器 native host\x1b[0m", "\x1b[1m1. Browser Native Messaging Host\x1b[0m"));
+  step(L("浏览器 native host", "browser native host"), doHosts);
+  await stepAsync(L("前台归还 helper", "foreground guard helper"), doForegroundHelper);
+  console.log(L("\n\x1b[1m2. Chrome 扩展\x1b[0m", "\n\x1b[1m2. Chrome Extension\x1b[0m"));
   if (!WITH_CRX && MODE === "install") {
     const hit = extensionLoadedIn();
     if (hit?.store) {
       const where =
         hit.profiles.length > 1
-          ? `${hit.profiles.length} 个配置目录：${formatLoadedProfiles(hit.profiles)}`
+          ? L(`${hit.profiles.length} 个配置目录：${formatLoadedProfiles(hit.profiles)}`, `${hit.profiles.length} profiles: ${formatLoadedProfiles(hit.profiles)}`)
           : hit.profile;
-      ok(`Chrome 已装载商店版扩展（${where}）`);
+      ok(L(`Chrome 已装载商店版扩展（${where}）`, `Chrome Web Store extension loaded (${where})`));
       if (hit.unpackedAlso)
         warn(
-          `检测到本地开发版扩展同时存在（${hit.unpackedProfiles.join("、")}），建议去 chrome://extensions 移除本地开发版避免重复`
+          L(
+            `检测到本地开发版扩展同时存在（${hit.unpackedProfiles.join("、")}），建议去 chrome://extensions 移除本地开发版避免重复`,
+            `Local unpacked extension also detected (${hit.unpackedProfiles.join(", ")}); consider removing it in chrome://extensions to avoid duplicates`
+          )
         );
     } else if (hit) {
       const where =
         hit.profiles.length > 1
-          ? `${hit.profiles.length} 个配置目录：${formatLoadedProfiles(hit.profiles)}`
-          : `${hit.profile}，${hit.how}`;
-      STORE_URL
-        ? warn(`Chrome 当前装载的是本地版（${where}），建议改用 Chrome 应用商店版（自动更新）：${STORE_URL}`)
-        : ok(`Chrome 已装载（${where}）`);
+          ? L(`${hit.profiles.length} 个配置目录：${formatLoadedProfiles(hit.profiles)}`, `${hit.profiles.length} profiles: ${formatLoadedProfiles(hit.profiles)}`)
+          : `${hit.profile}, ${hit.how}`;
+      // Unpacked local extension is a first-class offline / CN path — report ok cleanly, not scary warn
+      ok(
+        L(
+          `Chrome 已装载本地版扩展（${where}；离线/无法访问商店时可用，升级后去 chrome://extensions 点刷新）`,
+          `Chrome unpacked extension loaded (${where}; valid offline build — click Reload in chrome://extensions after upgrading)`
+        )
+      );
+      if (STORE_URL) {
+        skip(
+          L(
+            `如需自动更新，也可改用 Chrome 应用商店版：${STORE_URL}`,
+            `For automatic updates, the Chrome Web Store build is also available at: ${STORE_URL}`
+          )
+        );
+      }
     } else if (STORE_URL) {
-      skip(`Chrome 尚未装载扩展 — 打开 Chrome 应用商店一键添加：${STORE_URL}`);
+      skip(
+        L(
+          `Chrome 尚未装载扩展 — 打开 Chrome 应用商店一键添加：${STORE_URL}`,
+          `Chrome extension not loaded yet — install 1-click from Chrome Web Store: ${STORE_URL}`
+        )
+      );
     } else {
-      skip("手动加载模式（加 --with-crx 可改为自动装载）");
+      skip(L("手动加载模式（加 --with-crx 可改为自动装载）", "Manual load mode (pass --with-crx to auto-load signed CRX)"));
     }
   } else if (!WITH_CRX && MODE === "check") {
     const hit = extensionLoadedIn();
     if (hit) {
       const where =
         hit.profiles.length > 1
-          ? `${hit.profiles.length} 个配置目录：${formatLoadedProfiles(hit.profiles)}`
-          : `${hit.profile}，${hit.how}`;
-      ok(`Chrome 已装载（${where}）`);
+          ? L(`${hit.profiles.length} 个配置目录：${formatLoadedProfiles(hit.profiles)}`, `${hit.profiles.length} profiles: ${formatLoadedProfiles(hit.profiles)}`)
+          : `${hit.profile}${isZh(ACTIVE_LANG) ? "，" : ", "}${hit.how}`;
+      ok(L(`Chrome 已装载（${where}）`, `Chrome extension loaded (${where})`));
       if (hit.unpackedAlso)
         warn(
-          `检测到本地开发版扩展同时存在（${hit.unpackedProfiles.join("、")}），建议去 chrome://extensions 移除本地开发版避免重复`
+          L(
+            `检测到本地开发版扩展同时存在（${hit.unpackedProfiles.join("、")}），建议去 chrome://extensions 移除本地开发版避免重复`,
+            `Local unpacked extension also detected (${hit.unpackedProfiles.join(", ")}); consider removing it in chrome://extensions to avoid duplicates`
+          )
         );
     } else {
       bad(
         STORE_URL
-          ? `Chrome 尚未装载扩展 — 打开 Chrome 应用商店一键添加：${STORE_URL}`
-          : "Chrome 尚未装载扩展（去 chrome://extensions 加载已解压）"
+          ? L(
+              `Chrome 尚未装载扩展 — 打开 Chrome 应用商店一键添加：${STORE_URL}（无法访问商店可在 chrome://extensions 加载已解压：${IS_GIT_CHECKOUT ? path.join(ROOT, "extension") : EXT_STABLE_DIR}）`,
+              `Chrome extension not loaded — install from Chrome Web Store: ${STORE_URL} (or offline fallback: Load unpacked from ${IS_GIT_CHECKOUT ? path.join(ROOT, "extension") : EXT_STABLE_DIR})`
+            )
+          : L("Chrome 尚未装载扩展（去 chrome://extensions 加载已解压）", "Chrome extension not loaded (Load unpacked in chrome://extensions)")
       );
     }
   } else {
     if (MODE === "install") {
       try {
         execFileSync(process.execPath, [path.join(ROOT, "scripts", "pack-crx.mjs")], { stdio: "pipe" });
-        ok(`CRX 已打包 (v${extVersion()})`);
+        ok(L(`CRX 已打包 (v${extVersion()})`, `CRX built (v${extVersion()})`));
       } catch (e) {
-        bad(`打包 CRX 失败: ${String(e.stderr || e.message).slice(0, 200)}`);
+        bad(L(`打包 CRX 失败: ${String(e.stderr || e.message).slice(0, 200)}`, `Failed to build CRX: ${String(e.stderr || e.message).slice(0, 200)}`));
       }
     }
-    step("Chrome 扩展", doCrx);
+    step(L("Chrome 扩展", "Chrome extension"), doCrx);
   }
-  console.log("\n\x1b[1m3. agent MCP 注册\x1b[0m");
-  step("MCP 启动器", doMcp);
+  console.log(L("\n\x1b[1m3. agent MCP 注册\x1b[0m", "\n\x1b[1m3. AI Client MCP Registration\x1b[0m"));
+  step(L("MCP 启动器", "MCP launcher"), doMcp);
   const agentResult =
-    (await stepAsync("agent 注册", () =>
+    (await stepAsync(L("agent 注册", "agent registration"), () =>
       runAgents(MODE, {
         serverPath: SERVER_PATH,
         mcpLauncher: MCP_LAUNCHER,
         yes: !!opts.yes,
         agents: opts.agents || null,
         noAgents: !!opts.noAgents,
+        lang: ACTIVE_LANG,
       })
     )) || null;
-  // D2：后台自动更新或手工 --no-agents 叠加旧目录迁移时，绝不新增未注册客户端，
-  // 但把已经指向 ~/.agent-in-chrome/agent-in-chrome 的既有条目原地重指到 ~/.stagefinch/runtime
+  if (MODE === "check" && !opts.noAgents) {
+    const checkAgents = buildAgents({ serverPath: SERVER_PATH, mcpLauncher: MCP_LAUNCHER, lang: ACTIVE_LANG });
+    const regCount = checkAgents.filter((a) =>
+      (Array.isArray(a.configPaths) && a.configPaths.length ? a.configPaths : configPathsOf(a.target)).some((f) =>
+        configHasOurEntry(f)
+      )
+    ).length;
+    if (regCount === 0) {
+      warn(
+        L(
+          `当前未检测到任何已注册的内置 AI 客户端 —— 若使用未收录客户端，运行 \`npx -y ${PKG_NAME}@latest check --json --offline\` 获取 mcp.launcher / mcp.node 配置，或查看 \`npx -y ${PKG_NAME}@latest guide\``,
+          `No built-in AI client is currently registered — if using an unlisted client, run \`npx -y ${PKG_NAME}@latest check --json --offline\` for exact mcp.launcher / mcp.node paths, or see \`npx -y ${PKG_NAME}@latest guide\``
+        )
+      );
+    }
+  }
   if (MODE === "install" && opts.noAgents && legacyMigration.hadLegacy) {
-    step("迁移重指既有客户端 MCP 配置", () => {
+    step(L("迁移重指既有客户端 MCP 配置", "repoint existing legacy client configs"), () => {
       const r = repointLegacyAgents({
         serverPath: SERVER_PATH,
         mcpLauncher: MCP_LAUNCHER,
         legacyRuntimeDir: LEGACY_RUNTIME_DIR,
+        lang: ACTIVE_LANG,
       });
       if (r.repointed.length) {
-        ok(`已将 ${r.repointed.length} 个指向旧运行时的既有客户端配置原地重指到 ${RUNTIME_DIR}（${r.repointed.join("、")}）`);
+        ok(
+          L(
+            `已将 ${r.repointed.length} 个指向旧运行时的既有客户端配置原地重指到 ${RUNTIME_DIR}（${r.repointed.join("、")}）`,
+            `Repointed ${r.repointed.length} existing legacy client config(s) to ${RUNTIME_DIR} (${r.repointed.join(", ")})`
+          )
+        );
       }
     });
   }
-  // agents.mjs 有自己的 ✗ 计数（它不共享这里的 bad），在这里并进来——
-  // 不并的话「N 项没过」和屏幕上的 ✗ 条数对不上，退出码也漏掉「客户端没注册」这一整类。
   problems += agentProblemCount();
-  console.log("\n\x1b[1m4. skill / command\x1b[0m");
-  step("skill / command", doAssets);
-  console.log("\n\x1b[1m5. 桥接令牌与权限\x1b[0m");
-  step("桥接令牌", doToken);
+  console.log(L("\n\x1b[1m4. skill / command\x1b[0m", "\n\x1b[1m4. Skills & Commands\x1b[0m"));
+  step(L("skill / command", "skills & commands"), () => doAssets(opts, agentResult));
+  console.log(L("\n\x1b[1m5. 桥接令牌与权限\x1b[0m", "\n\x1b[1m5. Bridge Token & Permissions\x1b[0m"));
+  step(L("桥接令牌", "bridge token"), doToken);
   if (MODE === "install" && legacyMigration.hadLegacy) {
-    console.log("\n\x1b[1m6. 清理旧目录托管残留\x1b[0m");
-    step("清理旧目录托管残留", () => cleanupLegacyDataDir(legacyMigration));
+    console.log(L("\n\x1b[1m6. 清理旧目录托管残留\x1b[0m", "\n\x1b[1m6. Clean Legacy Managed Artifacts\x1b[0m"));
+    step(L("清理旧目录托管残留", "clean legacy managed artifacts"), () => cleanupLegacyDataDir(legacyMigration));
     const oldProcs = legacyServerProcs(procSnapshot());
     if (oldProcs.length) {
       warn(
-        `检测到 ${oldProcs.length} 个仍在运行旧路径（~/.agent-in-chrome/agent-in-chrome/server.mjs）的 MCP 进程（pid ${oldProcs
-          .map((p) => p.pid)
-          .join("、")}）。\n` +
-          `    请在已打开的 AI 客户端里重连一次 MCP（如 Claude Code / WorkBuddy 跑 /mcp），让其切换到 ~/.stagefinch/runtime/server.mjs 与 ~/.stagefinch/bridge.sock。`
+        L(
+          `检测到 ${oldProcs.length} 个仍在运行旧路径（~/.agent-in-chrome/agent-in-chrome/server.mjs）的 MCP 进程（pid ${oldProcs
+            .map((p) => p.pid)
+            .join("、")}）。\n` +
+            `    请在已打开的 AI 客户端里重连一次 MCP（如 Claude Code / WorkBuddy 跑 /mcp），让其切换到 ~/.stagefinch/runtime/server.mjs 与 ~/.stagefinch/bridge.sock。`,
+          `Detected ${oldProcs.length} MCP process(es) still running from the legacy path (~/.agent-in-chrome/agent-in-chrome/server.mjs, pid ${oldProcs
+            .map((p) => p.pid)
+            .join(", ")}).\n` +
+            `    Reconnect MCP in open AI clients (e.g. /mcp in Claude Code / WorkBuddy) to switch to ~/.stagefinch/runtime/server.mjs.`
+        )
       );
     }
   }
   if (MODE === "uninstall") {
-    console.log("\n\x1b[1m6. 其余产物\x1b[0m");
+    console.log(L("\n\x1b[1m6. 其余产物\x1b[0m", "\n\x1b[1m6. Remaining Artifacts\x1b[0m"));
     doLeftovers();
   }
   if (MODE === "check") {
-    console.log("\n\x1b[1m6. 桥接通道与多配置状态\x1b[0m");
-    const cfgInfo = step("配置文件", checkConfig);
+    console.log(L("\n\x1b[1m6. 桥接通道与多配置状态\x1b[0m", "\n\x1b[1m6. Bridge Channel & Online Profiles\x1b[0m"));
+    const cfgInfo = step(L("配置文件", "config file"), checkConfig);
     reportBridge(await bridgeState({ inspectCluster: true }), cfgInfo);
   }
   if (MODE === "install") {
-    // 装完探一眼端点。「装的时候恰好有旧版 server 占着主」是这次升级最容易踩的坑，
-    // 它的表现是「装完一路报绿、用起来死活不通」——必须在这里就说出来。
-    // 没问题就一个字都不多说。
     const st = await bridgeState();
     if (st.owner === "legacy") {
-      console.log("\n\x1b[1m桥接通道\x1b[0m");
+      console.log(L("\n\x1b[1m桥接通道\x1b[0m", "\n\x1b[1mBridge Channel\x1b[0m"));
       reportBridge(st);
     }
   }
@@ -2865,27 +3450,36 @@ export async function run(mode, opts = {}) {
   }
 
   printOutro(agentResult);
-  if (problems) console.log(`\x1b[31m${problems} 项没过\x1b[0m（往上翻看 ✗ 那几行），退出码 1\n`);
+  if (problems)
+    console.log(
+      L(
+        `\x1b[31m${problems} 项没过\x1b[0m（往上翻看 ✗ 那几行），退出码 1\n`,
+        `\x1b[31m${problems} check(s) failed\x1b[0m (see ✗ lines above), exit code 1\n`
+      )
+    );
   return problems ? 1 : 0;
 }
 
-/**
- * 装完要交代「注册了哪几家、怎么单独摘掉」。
- *
- * agent 代跑时是**默认全装**的（非 TTY 不弹清单），用户没有在那一刻做过任何选择——
- * 所以这句话是他事后知情和反悔的唯一入口。它不是锦上添花的日志，是那个默认的正当性来源。
- */
 function printRegistered(res) {
   if (MODE !== "install" || !res) return;
   const { installed = [], skipped = [] } = res;
   if (!installed.length) return;
-  console.log(`
-\x1b[1m已注册进这 ${installed.length} 个客户端：\x1b[0m ${installed.join("、")}${
-    skipped.length ? `\n（跳过：${skipped.join("、")}）` : ""
-  }
-  不想要其中某一家：\x1b[36mnpx ${PKG_NAME} uninstall --agents=${installed[0]}\x1b[0m
-  全部摘掉：        \x1b[36mnpx ${PKG_NAME} uninstall\x1b[0m
-  只会删掉配置里 "${MCP_NAME}" 这一个键，改前自动备份，文件其余内容不动。`);
+  console.log(
+    L(
+      `\n\x1b[1m已注册进这 ${installed.length} 个客户端：\x1b[0m ${installed.join("、")}${
+        skipped.length ? `\n（跳过：${skipped.join("、")}）` : ""
+      }\n` +
+        `  不想要其中某一家：\x1b[36mnpx -y ${PKG_NAME}@latest uninstall --agents=${installed[0]}\x1b[0m\n` +
+        `  全部摘掉：        \x1b[36mnpx -y ${PKG_NAME}@latest uninstall\x1b[0m\n` +
+        `  只会删掉配置里 "${MCP_NAME}" 这一个键，改前自动备份，文件其余内容不动。`,
+      `\n\x1b[1mRegistered in ${installed.length} client(s):\x1b[0m ${installed.join(", ")}${
+        skipped.length ? `\n(Skipped: ${skipped.join(", ")})` : ""
+      }\n` +
+        `  Remove one client: \x1b[36mnpx -y ${PKG_NAME}@latest uninstall --agents=${installed[0]}\x1b[0m\n` +
+        `  Remove everything: \x1b[36mnpx -y ${PKG_NAME}@latest uninstall\x1b[0m\n` +
+        `  Only removes the "${MCP_NAME}" key (backs up each config file first; unrelated settings untouched).`
+    )
+  );
 }
 
 function printOutro(agentResult) {
@@ -2895,91 +3489,149 @@ function printOutro(agentResult) {
     const extDir = IS_GIT_CHECKOUT ? path.join(ROOT, "extension") : EXT_STABLE_DIR;
     let steps;
     if (WITH_CRX) {
-      steps = `  \x1b[33m完全退出 Chrome 再重开\x1b[0m（⌘Q，不是关窗口）——只有\x1b[1m自动装扩展\x1b[0m
-  这条路要重启（Chrome 只在启动时扫 External Extensions 目录）。
-  Chrome 可能弹一个「已添加新扩展程序」的气泡，点启用即可。`;
+      steps = L(
+        `  \x1b[33m完全退出 Chrome 再重开\x1b[0m（⌘Q，不是关窗口）——只有\x1b[1m自动装扩展\x1b[0m\n` +
+          `  这条路要重启（Chrome 只在启动时扫 External Extensions 目录）。\n` +
+          `  Chrome 可能弹一个「已添加新扩展程序」的气泡，点启用即可。`,
+        `  \x1b[33mFully quit and reopen Chrome\x1b[0m (⌘Q) — only CRX auto-install requires a Chrome restart.\n` +
+          `  Click Enable if Chrome prompts that a new extension was added.`
+      );
     } else if (STORE_URL && loaded?.store) {
       const where =
         loaded.profiles.length > 1
-          ? `${loaded.profiles.length} 个配置目录：${formatLoadedProfiles(loaded.profiles)}`
+          ? L(`${loaded.profiles.length} 个配置目录：${formatLoadedProfiles(loaded.profiles)}`, `${loaded.profiles.length} profiles: ${formatLoadedProfiles(loaded.profiles)}`)
           : loaded.profile;
-      steps = `  \x1b[32m✓ Chrome 应用商店版扩展已就位\x1b[0m（${where}），不用重启 Chrome。${
-        loaded.unpackedAlso
-          ? `\n  \x1b[33m!\x1b[0m 检测到本地加载版仍在（${loaded.unpackedProfiles.join("、")}），建议到 chrome://extensions 移除旧的本地版。`
-          : ""
-      }`;
+      steps = L(
+        `  \x1b[32m✓ Chrome 应用商店版扩展已就位\x1b[0m（${where}），不用重启 Chrome。${
+          loaded.unpackedAlso
+            ? `\n  \x1b[33m!\x1b[0m 检测到本地加载版仍在（${loaded.unpackedProfiles.join("、")}），建议到 chrome://extensions 移除旧的本地版。`
+            : ""
+        }`,
+        `  \x1b[32m✓ Chrome Web Store extension is ready\x1b[0m (${where}) — no Chrome restart needed.${
+          loaded.unpackedAlso
+            ? `\n  \x1b[33m!\x1b[0m Local unpacked build is also loaded (${loaded.unpackedProfiles.join(", ")}); consider removing it in chrome://extensions.`
+            : ""
+        }`
+      );
+    } else if (loaded) {
+      const where =
+        loaded.profiles.length > 1
+          ? L(`${loaded.profiles.length} 个配置目录：${formatLoadedProfiles(loaded.profiles)}`, `${loaded.profiles.length} profiles: ${formatLoadedProfiles(loaded.profiles)}`)
+          : `${loaded.profile}${isZh(ACTIVE_LANG) ? "，" : ", "}${loaded.how}`;
+      steps = L(
+        `  \x1b[32m✓ 本地扩展已就位\x1b[0m（${where}），不用重启 Chrome。`,
+        `  \x1b[32m✓ Local extension is ready\x1b[0m (${where}) — no Chrome restart needed.`
+      );
     } else if (STORE_URL) {
-      steps = `  \x1b[1m1. 从 Chrome 应用商店一键安装扩展\x1b[0m（不用开开发者模式、自动更新）：
-     \x1b[36m${STORE_URL}\x1b[0m
-  \x1b[1m2. 把扩展钉到工具栏\x1b[0m：地址栏右边的拼图图标 🧩 → Stagefinch → 点图钉。
-  \x1b[1m不用重启 Chrome。\x1b[0m扩展装好后 30 秒内自动连上；等不及就点扩展图标 →「立即重连」。
-  （无法访问 Chrome 应用商店？离线兜底：chrome://extensions 开开发者模式 →「加载已解压」选 ${extDir}）`;
+      steps = L(
+        `  \x1b[1m1. 从 Chrome 应用商店一键安装扩展\x1b[0m（不用开开发者模式、自动更新）：\n` +
+          `     \x1b[36m${STORE_URL}\x1b[0m\n` +
+          `  \x1b[1m2. 把扩展钉到工具栏\x1b[0m：地址栏右边的拼图图标 🧩 → Stagefinch → 点图钉。\n` +
+          `  \x1b[1m不用重启 Chrome。\x1b[0m扩展装好后自动连上；等不及就点扩展图标 →「立即重连」。\n` +
+          `  （无法访问 Chrome 应用商店？离线兜底：chrome://extensions 开开发者模式 →「加载已解压」选 ${extDir}，确认 ID 为 ${EXT_ID}）`,
+        `  \x1b[1m1. Install the Chrome Web Store extension (1 click, auto-updates)\x1b[0m:\n` +
+          `     \x1b[36m${STORE_URL}\x1b[0m\n` +
+          `  \x1b[1m2. Pin to toolbar\x1b[0m: click the puzzle icon 🧩 next to the address bar → pin Stagefinch.\n` +
+          `  \x1b[1mNo Chrome restart needed.\x1b[0m The extension connects automatically (or click the toolbar icon → Reconnect).\n` +
+          `  (Can't access Chrome Web Store? Offline fallback: chrome://extensions → Developer mode → Load unpacked → ${extDir}, verify ID ${EXT_ID})`
+      );
     } else {
-      steps = `  chrome://extensions → 右上角开「开发者模式」→「加载已解压的扩展程序」→ 选：
-       ${extDir}${
-         IS_GIT_CHECKOUT
-           ? ""
-           : `
-       （这是安装器复制出来的稳定副本。npx 的缓存目录会被清理，不能从那里加载；
-        以后升级重跑一次 npx ${PKG_NAME}@latest install，这份副本会跟着更新。）`
-       }
-       macOS 的文件选择器默认不显示 . 开头的目录：按 ⌘⇧G 粘上面这条路径，或 ⌘⇧. 显示隐藏文件。
-       装上后核对卡片上的扩展 ID = ${EXT_ID}，对不上就是选错目录了。
-
-  \x1b[1m把扩展钉到工具栏\x1b[0m：地址栏右边的拼图图标 🧩 → Stagefinch → 点图钉。
-  下面每一句「点扩展图标」都是指它，不钉住就得每次翻拼图菜单。
-
-  \x1b[1m不用重启 Chrome。\x1b[0m扩展每 30 秒会自己重连一次，装完等一下就通了；
-  等不及就点一下扩展图标 →「重连」，立即生效。
-  （Chrome 是在每次 connectNative 时现读 native host 配置的，不是只在启动时读——
-   这一条 0.31.0 实测推翻了旧说法。）`;
+      steps = L(
+        `  chrome://extensions → 右上角开「开发者模式」→「加载已解压的扩展程序」→ 选：\n` +
+          `       ${extDir}\n` +
+          `       装上后核对扩展 ID = ${EXT_ID}，并把扩展钉到工具栏。\n` +
+          `  \x1b[1m不用重启 Chrome。\x1b[0m扩展会自动重连，或点扩展图标 →「立即重连」。`,
+        `  chrome://extensions → enable Developer mode → Load unpacked → select:\n` +
+          `       ${extDir}\n` +
+          `       Confirm extension ID = ${EXT_ID}, then pin Stagefinch to the toolbar.\n` +
+          `  \x1b[1mNo Chrome restart needed.\x1b[0m The extension connects automatically, or click the toolbar icon → Reconnect.`
+      );
     }
 
-    console.log(`
-\x1b[1m还差这些：\x1b[0m
-
-${steps}
-
-  然后在 agent 里让 MCP 生效——\x1b[1m同样不用重启\x1b[0m：
-  Claude Code / WorkBuddy 跑 \x1b[36m/mcp\x1b[0m 重连即可；别的客户端在 Settings → MCP 里
-  重连一下 "${MCP_NAME}"。只有完全没有重连入口的客户端才需要重开。
-
-\x1b[1m然后直接在 agent 里验：\x1b[0m说「列一下我打开的标签页」，或跑 /stagefinch。
-能列出你真实的标签页，就说明整条链路通了。
-
-要是不通，随时跑这条逐项自检看卡在哪（agent 运行中也可直接查桥接主节点与在线配置文件）：
-  npx ${PKG_NAME}@latest check
-
-（装不上、连不通的完整排查步骤在 /install-stagefinch 里。）
-`);
+    console.log(
+      L(
+        `\n\x1b[1m还差这些：\x1b[0m\n\n${steps}\n\n` +
+          `  然后在 agent 里让 MCP 生效——\x1b[1m同样不用重启 Chrome\x1b[0m：\n` +
+          `  Claude Code / WorkBuddy 跑 \x1b[36m/mcp\x1b[0m 重连即可；别的客户端在 Settings → MCP 里\n` +
+          `  重连一下 "${MCP_NAME}"（部分客户端如 WorkBuddy AI 需先点「信任/授权」）。只有没有重连入口的客户端才需要重开。\n\n` +
+          `\x1b[1m然后直接在 agent 里验：\x1b[0m说「列一下我打开的标签页」，或跑 /stagefinch。\n` +
+          `能列出你真实的标签页，就说明整条链路通了。\n\n` +
+          `要是不通，随时跑这条逐项自检看卡在哪（agent 运行中也可直接查桥接主节点与在线配置文件）：\n` +
+          `  npx -y ${PKG_NAME}@latest check\n\n` +
+          `（装不上、连不通或未收录客户端指引：npx -y ${PKG_NAME}@latest guide 或 /install-stagefinch）\n`,
+        `\n\x1b[1mNext steps:\x1b[0m\n\n${steps}\n\n` +
+          `  Then reload MCP in your AI client — \x1b[1mno Chrome restart needed\x1b[0m:\n` +
+          `  Run \x1b[36m/mcp\x1b[0m in Claude Code / WorkBuddy, or reconnect "${MCP_NAME}" in Settings → MCP\n` +
+          `  (approve any client trust prompt if shown; only restart the client if it has no reload button).\n\n` +
+          `\x1b[1mVerify in your agent:\x1b[0m ask "List my open Chrome tabs" (or run /stagefinch).\n\n` +
+          `Run a self-check anytime (works even while an agent is connected):\n` +
+          `  npx -y ${PKG_NAME}@latest check\n\n` +
+          `(Unlisted client setup & troubleshooting: npx -y ${PKG_NAME}@latest guide or /install-stagefinch)\n`
+      )
+    );
   } else if (MODE === "check") {
-    console.log("\n上面有 ✗ 的项就是没装好的地方。全绿仍连不上：点扩展图标看弹窗里的断开原因，或点「重连」（不用重启 Chrome）。\n");
+    console.log(
+      L(
+        "\n上面有 ✗ 的项就是没装好的地方。全绿仍连不上：点扩展图标看弹窗里的断开原因，或点「立即重连」（不用重启 Chrome）。\n",
+        "\nFix any ✗ item(s) above. All green but still disconnected? Click the toolbar icon to view the disconnect reason or click Reconnect (no Chrome restart needed).\n"
+      )
+    );
   } else {
-    // 有没清干净的就如实说，别用一句「卸载完成」盖过去——用户得知道盘上还剩什么、
-    // 为什么剩、以及怎么收尾。以前这里连崩都是一段堆栈，更谈不上交代。
     if (LEFTOVERS.length) {
-      console.log(`\n\x1b[33m卸载没能全部完成\x1b[0m，这 ${LEFTOVERS.length} 项没收干净：`);
-      for (const l of LEFTOVERS) console.log(`  · ${l.what}：${l.why}${l.hint ? `\n    ${l.hint}` : ""}`);
-      console.log(`  其余步骤都已经跑完了。把上面挡路的东西（多半是还开着的浏览器）处理掉，再跑一次卸载即可。`);
+      console.log(
+        L(
+          `\n\x1b[33m卸载没能全部完成\x1b[0m，这 ${LEFTOVERS.length} 项没收干净：`,
+          `\n\x1b[33mUninstall partially completed\x1b[0m — ${LEFTOVERS.length} item(s) could not be removed:`
+        )
+      );
+      for (const l of LEFTOVERS) console.log(`  · ${l.what}: ${l.why}${l.hint ? `\n    ${l.hint}` : ""}`);
+      console.log(
+        L(
+          `  其余步骤都已经跑完了。把上面挡路的东西（多半是还开着的浏览器）处理掉，再跑一次卸载即可。`,
+          `  All other steps completed. Close any locking browser process and re-run uninstall.`
+        )
+      );
     }
-    console.log(`
-卸载${LEFTOVERS.length ? "（部分）" : ""}完成。还剩两件事需要你手动做：
-  1. 到 chrome://extensions 里移除「Stagefinch」扩展
-  2. 在 agent 里刷新 MCP 列表（Claude Code / WorkBuddy 跑 /mcp），不用重启
-`);
+    console.log(
+      L(
+        `\n卸载${LEFTOVERS.length ? "（部分）" : ""}完成。还剩两件事需要你手动做：\n` +
+          `  1. 到 chrome://extensions 里移除「Stagefinch」扩展\n` +
+          `  2. 在 agent 里刷新 MCP 列表（Claude Code / WorkBuddy 跑 /mcp），不用重启\n`,
+        `\nUninstall${LEFTOVERS.length ? " (partial)" : ""} complete. Two manual steps remain:\n` +
+          `  1. Remove the "Stagefinch" extension in chrome://extensions\n` +
+          `  2. Reload MCP in your AI client (e.g. /mcp in Claude Code / WorkBuddy)\n`
+      )
+    );
   }
 }
 
 // --------------------------------------------------------------- 命令行入口
 
-/* bin/agent-in-chrome.mjs 也用它解析旗标，两个入口认同一套写法 */
+/* bin/stagefinch.mjs 也用它解析旗标，两个入口认同一套写法 */
 export function parseFlags(argv) {
   const agentsArg = argv.find((a) => a.startsWith("--agents="));
-  // `--print-config` 不带值时按 json 算（管道里最常要的就是它）。
-  // 值不合法**不在这里报错**：交给 run()（doPrintConfig）统一说一句「只认这几种」，
-  // 免得它掉进「不认识的旗标」那条通用错误里——那句话会让人以为整个旗标不存在。
   const printArg = argv.find((a) => a === "--print-config" || a.startsWith("--print-config="));
-  const KNOWN = new Set(["--uninstall", "--check", "--with-crx", "--yes", "-y", "--no-agents", "--help", "-h", "--print-config"]);
+  const langArg = argv.find((a) => a.startsWith("--lang="));
+  let lang = null;
+  let invalidLang = null;
+  if (langArg) {
+    const v = langArg.slice("--lang=".length).trim().toLowerCase();
+    if (v === "en" || v === "zh") lang = v;
+    else invalidLang = langArg;
+  }
+  const KNOWN = new Set([
+    "--uninstall",
+    "--check",
+    "--with-crx",
+    "--yes",
+    "-y",
+    "--no-agents",
+    "--help",
+    "-h",
+    "--print-config",
+    "--json",
+    "--offline",
+  ]);
   return {
     printConfig: printArg ? printArg.slice("--print-config=".length) || "json" : null,
     mode: argv.includes("--uninstall") ? "uninstall" : argv.includes("--check") ? "check" : "install",
@@ -2987,6 +3639,10 @@ export function parseFlags(argv) {
     withCrx: argv.includes("--with-crx"),
     yes: argv.includes("--yes") || argv.includes("-y"),
     noAgents: argv.includes("--no-agents"),
+    json: argv.includes("--json"),
+    offline: argv.includes("--offline"),
+    lang,
+    invalidLang,
     agents: agentsArg
       ? agentsArg
           .slice("--agents=".length)
@@ -2994,19 +3650,15 @@ export function parseFlags(argv) {
           .map((s) => s.trim())
           .filter(Boolean)
       : null,
-    // 认不出的旗标必须报出来而不是当没看见：默认模式是 install（会写盘、改配置），
-    // `--help` 或拼错的 `--agent=kimi` 静默落进「完整安装 / 注册全部」是最糟的意外。
-    //
-    // **裸位置参数同样算认不出**。以前只过滤 `-` 开头的，于是
-    // `node scripts/install.mjs check`（把子命令写法用到脚本上）会被当成一次
-    // 无旗标调用 —— 也就是**完整安装**：想自检的人得到的是一次写盘。
-    // 同理 `--agents kimi`（该用等号却写了空格）里的 `kimi` 也会被吞掉，
-    // 结果是「注册全部客户端」。宁可报错让人重打一次。
-    unknown: argv.filter((a) => !KNOWN.has(a) && !a.startsWith("--agents=") && !a.startsWith("--print-config=")),
+    unknown: argv.filter(
+      (a) => !KNOWN.has(a) && !a.startsWith("--agents=") && !a.startsWith("--print-config=") && !a.startsWith("--lang=")
+    ),
   };
 }
 
-export const FLAGS_USAGE = `用法：node scripts/install.mjs [--check | --uninstall] [旗标]
+export function flagsUsage(lang = ACTIVE_LANG) {
+  return L(
+    `用法：node scripts/install.mjs [--check | --uninstall] [旗标]
 
 不带模式旗标就是安装。旗标：
   --check          自检：逐项检查装好没有，不改任何东西
@@ -3017,13 +3669,40 @@ export const FLAGS_USAGE = `用法：node scripts/install.mjs [--check | --unins
                    opencode、kimi、gemini、antigravity、cursor、windsurf、
                    qoder-cli、qoder-cli-cn、qoder-ide-cn、trae-cn、qoder-ide、
                    trae、deepseek-harness、codex
-  --no-agents      跳过 agent 注册
+  --no-agents      跳过 agent 注册（未收录客户端推荐先跑此项）
+  --json           配合 --check 使用：输出完整机器可读诊断与配置事实 JSON（stdout 纯 JSON）
+  --offline        配合 --check 使用：跳过联网查 npm 最新版本
   --print-config[=json|toml|claude-cli]
-                   只把安装事实（路径、启动方式、扩展目录、各 agent 状态）打到 stdout，
+                   只把安装事实（路径、启动方式、扩展目录、skill 路径、各 agent 状态）打到 stdout，
                    一个字节都不写盘。其余提示走 stderr，便于管道接 jq。
                    给安装器没收录的客户端手动登记时用这个，不要凭记忆猜路径。
+  --lang=zh|en     指定输出语言（默认跟随 STAGEFINCH_LANG / LANG）
   --with-crx       自动装载扩展（需本地 ext-key.pem：STAGEFINCH_EXT_KEY → ~/.config/stagefinch/ext-key.pem → 仓库根）
-  --help / -h      显示本帮助`;
+  --help / -h      显示本帮助`,
+    `Usage: node scripts/install.mjs [--check | --uninstall] [flags]
+
+Runs install when no mode flag is provided. Flags:
+  --check          Self-check without modifying any files
+  --uninstall      Uninstall everything installed by Stagefinch (backs up and removes only our MCP key)
+  --yes / -y       Skip interactive confirmation
+  --agents=a,b     Register only specified client IDs:
+                   claude-code, claude-desktop, workbuddy, workbuddy-ai, zcode,
+                   opencode, kimi, gemini, antigravity, cursor, windsurf,
+                   qoder-cli, qoder-cli-cn, qoder-ide-cn, trae-cn, qoder-ide,
+                   trae, deepseek-harness, codex
+  --no-agents      Skip client registration (recommended for unlisted clients)
+  --json           With --check: print full machine-readable diagnostics + config facts JSON to stdout
+  --offline        With --check: skip npm registry check
+  --print-config[=json|toml|claude-cli]
+                   Print machine-readable MCP config facts to stdout without touching disk (notes go to stderr)
+  --lang=en|zh     Force output language (defaults to STAGEFINCH_LANG / LANG)
+  --with-crx       Auto-load signed CRX (requires local ext-key.pem)
+  --help / -h      Show this help`,
+    lang
+  );
+}
+
+export const FLAGS_USAGE = flagsUsage("zh");
 
 // 直接 `node scripts/install.mjs` 跑本文件时才执行；被 bin 入口 import 时不执行
 const isMain = (() => {
@@ -3035,15 +3714,35 @@ const isMain = (() => {
 })();
 if (isMain) {
   const flags = parseFlags(process.argv.slice(2));
+  ACTIVE_LANG = flags.lang ?? null;
   if (flags.help) {
-    console.log(FLAGS_USAGE);
+    console.log(flagsUsage(ACTIVE_LANG));
+  } else if (flags.invalidLang) {
+    console.error(
+      L(
+        `无效的语言参数：${flags.invalidLang}（只支持 --lang=zh 或 --lang=en）\n\n${flagsUsage(ACTIVE_LANG)}`,
+        `Invalid language flag: ${flags.invalidLang} (supported: --lang=en or --lang=zh)\n\n${flagsUsage(ACTIVE_LANG)}`
+      )
+    );
+    process.exit(2);
   } else if (flags.unknown.length) {
-    console.error(`不认识的旗标：${flags.unknown.join(" ")}\n\n${FLAGS_USAGE}`);
+    console.error(
+      L(
+        `不认识的旗标：${flags.unknown.join(" ")}\n\n${flagsUsage(ACTIVE_LANG)}`,
+        `Unknown flag(s): ${flags.unknown.join(" ")}\n\n${flagsUsage(ACTIVE_LANG)}`
+      )
+    );
+    process.exit(2);
+  } else if (flags.mode !== "check" && (flags.json || flags.offline)) {
+    const badF = [flags.json && "--json", flags.offline && "--offline"].filter(Boolean).join(" ");
+    console.error(
+      L(
+        `旗标 ${badF} 仅用于 --check 模式\n\n${flagsUsage(ACTIVE_LANG)}`,
+        `Flag(s) ${badF} are only supported with --check\n\n${flagsUsage(ACTIVE_LANG)}`
+      )
+    );
     process.exit(2);
   } else {
-    // 退出码就是「有没有 ✗」：`npm run check`、CI、以及任何 `&&` 串起来的命令
-    // 才看得出失败（以前一律 0，红字只有人眼看得见）
-    // exitCode 而不是 process.exit()：立刻退会截断还在管道里的 stdout
     process.exitCode = await run(flags.mode, flags);
   }
 }

@@ -1,15 +1,15 @@
 {
   "name": "stagefinch",
-  "version": "0.64.0",
-  "description": "Stagefinch：纯本地 AI 浏览器自动化与 Chrome MCP 插件，让 AI Agent 直接操作已登录的真实 Chrome 标签页，复用现有登录态。",
+  "version": "0.65.0",
+  "description": "Stagefinch: Local AI browser automation & Chrome MCP plugin — drive your real signed-in Chrome tabs with zero cloud relay and zero telemetry.",
   "author": {
     "name": "Liang",
     "email": "liang@liangai.org",
     "url": "https://liangai.org"
   },
   "license": "Apache-2.0",
-  "skills": "skills",
-  "commands": "commands",
+  "skills": "./skills",
+  "commands": "./commands",
   "mcpServers": {
     "stagefinch": {
       "command": "node",
@@ -25,8 +25,9 @@
   "userConfig": {
     "timeout_ms": {
       "type": "string",
+      "title": "Action timeout (ms)",
       "default": "60000",
-      "description": "单次浏览器操作的等待上限（毫秒）。页面重、加载慢时可调大。注意：插件清单里那个 timeoutMs 是写死的 60000，且不支持 ${user_config.*} 插值（插件清单只对 command/args/env 做替换），所以调到 60000 以上时 agent 侧仍会在 60s 掐断这次工具调用。真要更长，改用非插件方式注册（npx stagefinch install）并设 STAGEFINCH_TIMEOUT_MS。"
+      "description": "Maximum wait time in milliseconds for a single browser action. Note: the plugin manifest timeoutMs is fixed at 60000 and does not support ${user_config.*} interpolation, so values above 60000 may still be cancelled at 60s by the host client; for longer timeouts, register via `npx -y stagefinch@latest install` and set STAGEFINCH_TIMEOUT_MS."
     }
   }
 }

@@ -81,6 +81,19 @@
   .status.off #state { color: var(--bad); font-weight: 600; }
   #summary:not(:empty)::before { content: "· "; }
   #version { flex: none; font-size: 11px; color: var(--mut); background: var(--sunk); border-radius: 99px; padding: 2px 8px; }
+  .lang-pill {
+    flex: none;
+    border: 1px solid var(--bd);
+    background: var(--sunk);
+    color: var(--mut);
+    border-radius: 99px;
+    padding: 2px 7px;
+    font: inherit;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .lang-pill:hover { color: var(--fg); border-color: var(--acc); }
 
   /* ---- 多配置文件状态条与抽屉：单配置时 [hidden]，零视觉占用 ---- */
   .prof-strip {
@@ -237,9 +250,11 @@
   .empty { margin: 0 0 8px; padding: 16px 10px; border-radius: 12px; border: 1px dashed var(--bd); text-align: center; color: var(--mut); font-size: 12px; }
   .drag-hint { margin: 11px 2px 0; font-size: 11px; line-height: 1.5; color: var(--mut); }
 
-  /* ---- 断开诊断 ---- */
+  /* ---- 断开诊断 / 本机就绪提示 ---- */
   .diag { margin: 0 0 8px; padding: 11px 12px; border-radius: 12px; background: var(--bad-bg); border: 1px solid var(--bd); font-size: 12px; }
+  .diag.info { background: var(--chipbg); }
   .diag b { display: block; margin-bottom: 2px; color: var(--bad); }
+  .diag.info b { color: var(--chipfg); }
   .diag code { display: block; margin-top: 5px; font-size: 11px; color: var(--mut); word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .diag-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .diag-acts button, .diag-acts a {
@@ -351,12 +366,17 @@
   <div class="htext">
     <h1>Stagefinch</h1>
     <div id="status" class="status off">
-      <span class="dot"></span><span id="state">检查中…</span><span id="summary"></span>
+      <span class="dot"></span><span id="state" data-zh="检查中…" data-en="Checking…">检查中…</span><span id="summary"></span>
       <!-- 情境按钮：连接正常时不存在。修理动作该在坏的地方、坏的时候出现，
            而不是常驻在某个菜单里等人想起来 -->
-      <button id="reconnect" hidden title="断开再重建扩展和本机 agent 之间的通道，不用等 30 秒自动重连">立即重连</button>
+      <button id="reconnect" hidden data-zh="立即重连" data-en="Reconnect"
+        data-title-zh="断开再重建扩展和本机 agent 之间的通道，不用等 30 秒自动重连"
+        data-title-en="Reconnect the extension to your local native host right away"
+        title="断开再重建扩展和本机 agent 之间的通道，不用等 30 秒自动重连">立即重连</button>
     </div>
   </div>
+  <button id="langToggle" class="lang-pill" type="button" data-zh="EN" data-en="中文"
+    data-title-zh="Switch to English" data-title-en="切换为中文" title="Switch to English">EN</button>
   <span id="version"></span>
 </header>
 
@@ -364,8 +384,8 @@
 <div id="prof-drawer" class="prof-drawer group" hidden></div>
 
 <div class="seg" role="tablist">
-  <button id="tab-tasks" role="tab" aria-selected="true" aria-controls="pane-tasks">接管中 <span class="badge" id="tabcount"></span></button>
-  <button id="tab-prefs" role="tab" aria-selected="false" aria-controls="pane-prefs">偏好</button>
+  <button id="tab-tasks" role="tab" aria-selected="true" aria-controls="pane-tasks"><span data-zh="接管中" data-en="Active">接管中</span> <span class="badge" id="tabcount"></span></button>
+  <button id="tab-prefs" role="tab" aria-selected="false" aria-controls="pane-prefs" data-zh="偏好" data-en="Settings">偏好</button>
 </div>
 
 <main>
@@ -377,69 +397,77 @@
     <div class="group">
       <label class="opt">
         <span class="opt-text">
-          <span class="opt-name">显示操作光标与接管光晕</span>
-          <span class="hint">在页面上画出 agent 正在点/输入的位置，给被接管的页面四边加一圈会话同色的光晕，并在接管期间拦下你的直接输入（提示先「手动接管」）。截图里不会出现它们。开了 Chrome 同步时，此偏好随你的账号在设备间漫游。</span>
+          <span class="opt-name" data-zh="显示操作光标与接管光晕" data-en="Show agent cursor &amp; tab glow">显示操作光标与接管光晕</span>
+          <span class="hint" data-zh="在页面上画出 agent 正在点/输入的位置，给被接管的页面四边加一圈会话同色的光晕，并在接管期间拦下你的直接输入（提示先「手动接管」）。截图里不会出现它们。开了 Chrome 同步时，此偏好随你的账号在设备间漫游。" data-en="Displays the AI cursor and colored edge glow on controlled tabs while blocking accidental manual input (hidden in screenshots). Syncs across devices when Chrome Sync is enabled.">在页面上画出 agent 正在点/输入的位置，给被接管的页面四边加一圈会话同色的光晕，并在接管期间拦下你的直接输入（提示先「手动接管」）。截图里不会出现它们。开了 Chrome 同步时，此偏好随你的账号在设备间漫游。</span>
         </span>
         <span class="switch"><input type="checkbox" id="cursor" /><span class="track"></span></span>
       </label>
       <label class="opt">
         <span class="opt-text">
-          <span class="opt-name">agent 标签页开在独立窗口</span>
-          <span class="hint">之后新开的 agent 页都去一个专属窗口，这边的标签条不再被挤占。已开着的页不搬家，全程不会把你从当前画面上切走。开了 Chrome 同步时，此偏好随你的账号在设备间漫游。</span>
+          <span class="opt-name" data-zh="agent 标签页开在独立窗口" data-en="Open agent tabs in a dedicated window">agent 标签页开在独立窗口</span>
+          <span class="hint" data-zh="之后新开的 agent 页都去一个专属窗口，这边的标签条不再被挤占。已开着的页不搬家，全程不会把你从当前画面上切走。开了 Chrome 同步时，此偏好随你的账号在设备间漫游。" data-en="New agent tabs open in a separate dedicated window without crowding your main tab bar or stealing focus. Existing tabs stay put.">之后新开的 agent 页都去一个专属窗口，这边的标签条不再被挤占。已开着的页不搬家，全程不会把你从当前画面上切走。开了 Chrome 同步时，此偏好随你的账号在设备间漫游。</span>
         </span>
         <span class="switch"><input type="checkbox" id="sepwin" /><span class="track"></span></span>
       </label>
     </div>
 
-    <div class="sec-title">工具档位</div>
+    <div class="sec-title" data-zh="工具档位" data-en="Tool permission tier">工具档位</div>
     <div class="group">
       <div id="profile" class="tiers">
         <label>
           <input type="radio" name="tier" value="observe" />
           <span class="tcol">
-            <span class="tname">观察</span>
-            <span class="thint">只读页面、截图、看网络、开自己的页并导航。不点、不填、不碰凭据。注意：导航也会以你的身份发 GET 请求，个别站点的退订/注销就是 GET。</span>
+            <span class="tname" data-zh="观察" data-en="Observe">观察</span>
+            <span class="thint" data-zh="只读页面、截图、看网络、开自己的页并导航。不点、不填、不碰凭据。注意：导航也会以你的身份发 GET 请求，个别站点的退订/注销就是 GET。" data-en="Read pages, capture screenshots, inspect network, open/navigate tabs. No clicking, typing, or credential access. Note: navigation sends signed-in GET requests.">只读页面、截图、看网络、开自己的页并导航。不点、不填、不碰凭据。注意：导航也会以你的身份发 GET 请求，个别站点的退订/注销就是 GET。</span>
           </span>
         </label>
         <label>
           <input type="radio" name="tier" value="full" />
           <span class="tcol">
-            <span class="tname">完全 <span class="def">· 默认</span></span>
-            <span class="thint">全部工具：点击/输入、执行代码、导出 Cookie、上传文件。</span>
+            <span class="tname"><span data-zh="完全" data-en="Full">完全</span> <span class="def" data-zh="· 默认" data-en="· Default">· 默认</span></span>
+            <span class="thint" data-zh="全部工具：点击/输入、执行代码、导出 Cookie、上传文件。" data-en="All tools: click/type, run page JS, export cookies (with per-domain approval), upload files.">全部工具：点击/输入、执行代码、导出 Cookie、上传文件。</span>
           </span>
         </label>
       </div>
     </div>
     <span id="cfghint"></span>
-    <div class="drag-hint">写入 <code class="path">~/.stagefinch/config.json</code>，即时生效。</div>
+    <div class="drag-hint"><span data-zh="写入 " data-en="Saved to ">写入 </span><code class="path">~/.stagefinch/config.json</code><span data-zh="，即时生效。" data-en=" — takes effect immediately.">，即时生效。</span></div>
 
     <!-- 凭据借出：cookie 导出的按域授权。默认拒绝，名单只能从这里进（见 sw.js 的
          cookieLoanGate）。有待授权时 #cgask 才出现，平时这一块只剩已授权列表 -->
-    <div class="sec-title" id="cgtitle">凭据借出</div>
+    <div class="sec-title" id="cgtitle" data-zh="凭据借出" data-en="Cookie sharing approvals">凭据借出</div>
     <div class="group" id="cgask" hidden></div>
     <div class="group" id="cggrants" hidden></div>
     <span id="cghint"></span>
 
-    <div class="sec-title">当前配置文件</div>
+    <div class="sec-title" data-zh="当前配置文件" data-en="This Chrome profile">当前配置文件</div>
     <div class="group" id="prof-prefs">
       <div class="prof-prefs-row">
         <div class="prof-prefs-head">
-          <span class="prof-prefs-title" id="prof-prefs-name">未命名</span>
+          <span class="prof-prefs-title" id="prof-prefs-name" data-zh="未命名" data-en="Unnamed">未命名</span>
           <code class="path" id="prof-prefs-id"></code>
         </div>
         <div class="prof-prefs-form">
-          <input type="text" id="prof-prefs-label" class="prof-input" maxlength="40" placeholder="配置文件名称（如：工作 / 个人，建议 ≤24 字）" aria-label="配置文件名称" />
-          <input type="text" id="prof-prefs-note" class="prof-input" maxlength="120" placeholder="用途备注（如：公司内网、Jira、企业邮箱，建议 ≤80 字）" aria-label="用途备注" />
+          <input type="text" id="prof-prefs-label" class="prof-input" maxlength="40"
+            data-ph-zh="配置文件名称（如：工作 / 个人，建议 ≤24 字）"
+            data-ph-en="Profile name (e.g. Work / Personal)"
+            data-aria-zh="配置文件名称" data-aria-en="Profile name"
+            placeholder="配置文件名称（如：工作 / 个人，建议 ≤24 字）" aria-label="配置文件名称" />
+          <input type="text" id="prof-prefs-note" class="prof-input" maxlength="120"
+            data-ph-zh="用途备注（如：公司内网、Jira、企业邮箱，建议 ≤80 字）"
+            data-ph-en="Purpose note (e.g. Corporate intranet, Jira, work email)"
+            data-aria-zh="用途备注" data-aria-en="Profile note"
+            placeholder="用途备注（如：公司内网、Jira、企业邮箱，建议 ≤80 字）" aria-label="用途备注" />
           <div class="prof-prefs-foot">
             <span id="prof-prefs-hint" class="prof-prefs-hint"></span>
-            <button type="button" id="prof-prefs-save" class="prof-btn pri">保存</button>
+            <button type="button" id="prof-prefs-save" class="prof-btn pri" data-zh="保存" data-en="Save">保存</button>
           </div>
         </div>
       </div>
       <label class="opt">
         <span class="opt-text">
-          <span class="opt-name">多配置文件时提供已开域名线索</span>
-          <span class="hint">仅在同时连接 2 个及以上配置文件时，向 AI 提供各配置文件前 6 个已开页面的域名计数（不含路径、参数与页面标题），帮助分辨未命名的窗口。</span>
+          <span class="opt-name" data-zh="多配置文件时提供已开域名线索" data-en="Share open-domain hints across profiles">多配置文件时提供已开域名线索</span>
+          <span class="hint" data-zh="仅在同时连接 2 个及以上配置文件时，向 AI 提供各配置文件前 6 个已开页面的域名计数（不含路径、参数与页面标题），帮助分辨未命名的窗口。" data-en="When 2+ profiles are online, shares top 6 open domain counts per profile (hostnames only, no URLs or titles) so AI can distinguish unnamed profiles.">仅在同时连接 2 个及以上配置文件时，向 AI 提供各配置文件前 6 个已开页面的域名计数（不含路径、参数与页面标题），帮助分辨未命名的窗口。</span>
         </span>
         <span class="switch"><input type="checkbox" id="prof-share-hosts" checked /><span class="track"></span></span>
       </label>
@@ -451,9 +479,15 @@
   <div class="bar-row">
     <!-- 「独占一个全屏空间」只能在用户主动要去看它的时候兑现：把窗口变成全屏 = 新建一个
          macOS Space，系统必然动画过去。所以它是一个按钮，不是自动行为 -->
-    <button id="openwin" hidden title="切过去看 agent 在干什么、或者直接接管。它是个铺满屏幕的普通窗口，Cmd+` 也能来回切">打开 agent 窗口</button>
+    <button id="openwin" hidden data-zh="打开 agent 窗口" data-en="Open agent window"
+      data-title-zh="切过去看 agent 在干什么、或者直接接管。它是个铺满屏幕的普通窗口，Cmd+` 也能来回切"
+      data-title-en="Switch to the dedicated agent window to watch progress or take over"
+      title="切过去看 agent 在干什么、或者直接接管。它是个铺满屏幕的普通窗口，Cmd+` 也能来回切">打开 agent 窗口</button>
     <!-- 常用维护动作做成图标常驻，悬浮出说明；「解除全部托管」影响面大，要点两次确认 -->
     <button id="release" class="icon-btn" aria-label="解除全部托管"
+      data-aria-zh="解除全部托管" data-aria-en="Release all controlled tabs"
+      data-title-zh="解除全部托管：所有页面从所有会话解除接管，页面全保留；agent 需要重新接管才能继续"
+      data-title-en="Release all controlled tabs across sessions (tabs stay open; agents must reclaim them)"
       title="解除全部托管：所有页面从所有会话解除接管，页面全保留；agent 需要重新接管才能继续">
       <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
         <rect x="3" y="7.2" width="10" height="6.3" rx="1.5"/>
@@ -461,6 +495,9 @@
       </svg>
     </button>
     <button id="reload" class="icon-btn" aria-label="重载扩展"
+      data-aria-zh="重载扩展" data-aria-en="Reload extension"
+      data-title-zh="重载扩展：改完代码点一下就生效；重载完看顶部版本号变没变"
+      data-title-en="Reload the Stagefinch extension"
       title="重载扩展：改完代码点一下就生效；重载完看顶部版本号变没变">
       <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
         <path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.75"/>
@@ -468,15 +505,19 @@
       </svg>
     </button>
   </div>
-  <button id="closeall" class="danger" title="关掉所有 agent 自己开的标签页；你拖进标签组的页面只会归还给你，不会被关">关闭 agent 开的所有标签页</button>
+  <button id="closeall" class="danger" data-zh="关闭 agent 开的所有标签页" data-en="Close all agent-opened tabs"
+    data-title-zh="关掉所有 agent 自己开的标签页；你拖进标签组的页面只会归还给你，不会被关"
+    data-title-en="Close all tabs opened by agents; tabs you dragged in are ungrouped and kept open"
+    title="关掉所有 agent 自己开的标签页；你拖进标签组的页面只会归还给你，不会被关">关闭 agent 开的所有标签页</button>
   <div id="toast" hidden></div>
   <footer>
-    <a id="about" href="about.html" target="_blank">属性与本机位置</a>
+    <a id="about" href="about.html" target="_blank" data-zh="属性与本机位置" data-en="Local files &amp; privacy">属性与本机位置</a>
     <span id="update"></span>
     <a class="sig" href="https://liangai.org" target="_blank">by Liang · liangai.org</a>
   </footer>
 </div>
 
+<script src="i18n.js"></script>
 <script src="update-check.js"></script>
 <script src="popup.js"></script>
 <script src="popup-ui.js"></script>

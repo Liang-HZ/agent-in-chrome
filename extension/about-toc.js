@@ -21,8 +21,14 @@ for (const s of sections) spy.observe(s);
 const state = document.getElementById("state");
 const pill = state.closest(".pill");
 const paint = () => {
-  const t = state.textContent || "";
-  pill.classList.toggle("state", t.includes("已连接"));
+  const dc = state.getAttribute("data-connected");
+  pill.classList.toggle("state", dc === "1");
 };
-new MutationObserver(paint).observe(state, { childList: true, characterData: true, subtree: true });
+new MutationObserver(paint).observe(state, {
+  attributes: true,
+  attributeFilter: ["data-connected"],
+  childList: true,
+  characterData: true,
+  subtree: true,
+});
 paint();

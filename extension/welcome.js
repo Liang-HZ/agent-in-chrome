@@ -1,8 +1,14 @@
 // 欢迎页交互向导：3 步渐进引导 + 真实状态自动推进（固定工具栏 → 连通本机桥接 → 执行首个指令）。
 // MV3 严格合规：无内联脚本，全部文案经 textContent 写入，不触碰 innerHTML。
 
-const AGENT_INSTALL_URL = "https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md";
-const INSTALL_CMD = "npx stagefinch@latest install";
+const SF_I18N = window.stagefinchI18n;
+const INSTALL_CMD = SF_I18N?.INSTALL_CMD || "npx -y stagefinch@latest install";
+const AGENT_PROMPT_ZH =
+  SF_I18N?.AGENT_PROMPT?.zh ||
+  "帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。";
+const AGENT_PROMPT_EN =
+  SF_I18N?.AGENT_PROMPT?.en ||
+  "Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it.";
 
 const I18N = {
   zh: {
@@ -29,7 +35,7 @@ const I18N = {
     tabAgent: "交给 AI Agent 自动装",
     tabRec: "推荐",
     tabCli: "终端一行命令",
-    agentCmd: `帮我安装 Stagefinch，按 ${AGENT_INSTALL_URL} 执行`,
+    agentCmd: AGENT_PROMPT_ZH,
     agentHint:
       "直接发给 Claude Code、Cursor、Windsurf、Codex、Antigravity、Gemini CLI、Trae、WorkBuddy 等任意客户端，它会自动跑完安装、注册 MCP 并配置 Skill。",
     cliHint:
@@ -90,7 +96,7 @@ const I18N = {
     tabAgent: "Let your AI agent install it",
     tabRec: "Recommended",
     tabCli: "1-line terminal command",
-    agentCmd: `Install Stagefinch for me by following ${AGENT_INSTALL_URL}`,
+    agentCmd: AGENT_PROMPT_EN,
     agentHint:
       "Paste into Claude Code, Cursor, Windsurf, Codex, Antigravity, Gemini CLI, Trae, or any MCP agent. It installs the bridge, registers MCP, and links the skill automatically.",
     cliHint:
@@ -130,7 +136,7 @@ const I18N = {
 };
 
 const state = {
-  lang: /^zh\b/i.test(navigator.language || "") ? "zh" : "en",
+  lang: SF_I18N ? SF_I18N.getLang() : /^zh\b/i.test(navigator.language || "") ? "zh" : "en",
   step: 1,
   mode: "agent", // "agent" | "cli"
   pinned: false,
@@ -307,7 +313,11 @@ bindCopy("copyP2", "p2");
 bindCopy("copyP3", "p3");
 
 $("langToggle").addEventListener("click", () => {
-  state.lang = state.lang === "zh" ? "en" : "zh";
+  if (SF_I18N) {
+    state.lang = SF_I18N.toggleLang();
+  } else {
+    state.lang = state.lang === "zh" ? "en" : "zh";
+  }
   render();
 });
 $("nav1").addEventListener("click", () => goStep(1));
@@ -348,12 +358,19 @@ async function checkPinned() {
 
 function pollBridge() {
   if (!chrome?.runtime?.sendMessage) return;
-  chrome.runtime.sendMessage({ type: "popup-status" }, (s) => {
+  const shouldDial = state.step === 2 && !state.connected && !state.nativeInstalled;
+  chrome.runtime.sendMessage(shouldDial ? { type: "popup-status", dial: true } : { type: "popup-status" }, (s) => {
     if (chrome.runtime.lastError || !s) return;
     const prevConnected = state.connected;
     state.connected = !!s.connected;
     state.nativeInstalled = !!s.nativeInstalled || state.connected;
     state.sawCall = state.sawCall || !!s.sawCall;
+
+    // 取消任何仍在排队的误跳定时器（例如瞬时连接波动）
+    if (!state.connected && advanceTimer && state.step === 2) {
+      clearTimeout(advanceTimer);
+      advanceTimer = null;
+    }
 
     // 首次打开引导页：如果用户已连接或已固定，自动落到最合适的当前步骤
     if (!state.initializedStep && !state.userNavigated) {
@@ -388,6 +405,12 @@ if (chrome?.action?.onUserSettingsChanged?.addListener) {
   });
 }
 
+if (SF_I18N) {
+  SF_I18N.init((lang) => {
+    state.lang = lang;
+    render();
+  });
+}
 render();
 checkPinned().then(pollBridge);
 setInterval(checkPinned, 1000);

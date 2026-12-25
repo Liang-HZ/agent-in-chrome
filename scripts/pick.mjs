@@ -13,6 +13,7 @@
 // 一份「装之前先下载别人的代码」。而它要的功能只有光标、空格、回车三件事。
 
 import readline from "node:readline";
+import { t } from "../mcp/i18n.mjs";
 
 /** 旧版 Windows 终端画不出 ◉/◯，退回纯 ASCII —— 豁牙的方框比朴素的方括号糟 */
 function glyphs(platform) {
@@ -32,7 +33,7 @@ const RESET = `${ESC}[0m`;
 export async function pickMulti(items, opts = {}) {
   const {
     title = "",
-    hint = "↑↓ 移动　空格 选/不选　a 全选　回车 确认",
+    hint = t("↑↓ 移动　空格 选/不选　a 全选　回车 确认", "↑↓ move  space toggle  a toggle all  enter confirm", opts.lang),
     input = process.stdin,
     output = process.stdout,
     platform = process.platform,

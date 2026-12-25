@@ -25,6 +25,8 @@ if (process.platform === "win32" && !process.env.STAGEFINCH_REG_ROOT && !process
   process.env.STAGEFINCH_REG_ROOT = `HKCU\\Software\\sf-e2e-${process.pid}`;
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+// 既有断言面向中文输出；L 段另设 EN 专项断言显式验证 STAGEFINCH_LANG=en / LANG=en_US.UTF-8
+process.env.STAGEFINCH_LANG = "zh";
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "stagefinch-e2e-"));
 const SOCK = path.join(TMP, "t.sock");
 /**
@@ -253,13 +255,29 @@ check(
   tools.every((t) => t.inputSchema.type === "object" && typeof t.inputSchema.properties === "object")
 );
 
-// 没有桥接时应给出可操作的报错，而不是挂住
+// 没有桥接时：browser_status 返回结构化离线诊断 JSON（isError:false, connected:false），非 status 工具返回 isError:true 且带排查提示
 const noBridge = await rpc("tools/call", { name: "browser_status", arguments: {} });
-check("浏览器未连接时返回 isError", noBridge.result?.isError === true);
+const noBridgeObj = (() => {
+  try {
+    return JSON.parse(noBridge.result?.content?.[0]?.text || "{}");
+  } catch {
+    return {};
+  }
+})();
+check(
+  "browser_status 离线时返回结构化诊断 JSON（connected:false + reason + nextSteps）",
+  noBridge.result?.isError === false &&
+    noBridgeObj.connected === false &&
+    typeof noBridgeObj.reason === "string" &&
+    Array.isArray(noBridgeObj.nextSteps),
+  noBridge.result?.content?.[0]?.text?.slice(0, 220)
+);
+const noBridgeTabs = await rpc("tools/call", { name: "browser_tabs_list", arguments: {} });
+check("非 status 工具在浏览器未连接时返回 isError", noBridgeTabs.result?.isError === true);
 check(
   "报错文案提示了怎么排查",
-  /扩展|Chrome/.test(noBridge.result?.content?.[0]?.text || ""),
-  noBridge.result?.content?.[0]?.text
+  /扩展|Chrome|install|native/i.test(noBridgeTabs.result?.content?.[0]?.text || ""),
+  noBridgeTabs.result?.content?.[0]?.text
 );
 
 // 假扮 native host 连上去
@@ -384,36 +402,37 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
 
 // --- 操作留痕：走完整 MCP 协议看这一路都被记下来了没有
 //
-// 到这里本会话依次调过：browser_status（桥接没起来，失败）、browser_tabs_list（成）、
-// browser_screenshot ×3（默认落盘 / inline / outFile，都成）、browser_click（扩展侧报错，失败）。
+// 到这里本会话依次调过：browser_status（离线结构化诊断，成）、browser_tabs_list（离线，失败）、
+// browser_tabs_list（在线带 _meta，成）、browser_screenshot ×3（默认落盘 / inline / outFile，都成）、
+// browser_click（扩展侧报错，失败）。
 // browser_nonexistent 不是工具，走的是 JSON-RPC error，不该进 trace。
 {
   const tr = await rpc("tools/call", { name: "browser_trace", arguments: {} });
   const t = JSON.parse(tr.result?.content?.[0]?.text || "{}");
   check("browser_trace 能调通且不报错", tr.result?.isError === false, JSON.stringify(tr.result).slice(0, 160));
-  check("trace 记满了这一路的调用", t.totalSteps === 6, `${t.totalSteps} 步: ${JSON.stringify((t.steps || []).map((s) => s.tool))}`);
-  check("步号从 1 递增", (t.steps || []).map((s) => s.n).join() === "1,2,3,4,5,6", JSON.stringify((t.steps || []).map((s) => s.n)));
-  check("记的是 MCP 工具名而不是扩展侧名", (t.steps || [])[1]?.tool === "browser_tabs_list", (t.steps || [])[1]?.tool);
-  check("失败的两步都被点名", (t.failedSteps || []).join() === "1,6", JSON.stringify(t.failedSteps));
-  check("失败步带错误原文", /还没接管/.test((t.steps || [])[5]?.error || ""), (t.steps || [])[5]?.error);
-  check("失败步带 FAILED 标记", (t.steps || [])[5]?.FAILED === true);
-  check("成功步带结果摘要", !!(t.steps || [])[1]?.result, JSON.stringify((t.steps || [])[1]?.result));
-  check("摘要自报是摘要不是全文", /这是结果摘要/.test((t.steps || [])[1]?.resultNote || ""));
+  check("trace 记满了这一路的调用", t.totalSteps === 7, `${t.totalSteps} 步: ${JSON.stringify((t.steps || []).map((s) => s.tool))}`);
+  check("步号从 1 递增", (t.steps || []).map((s) => s.n).join() === "1,2,3,4,5,6,7", JSON.stringify((t.steps || []).map((s) => s.n)));
+  check("记的是 MCP 工具名而不是扩展侧名", (t.steps || [])[2]?.tool === "browser_tabs_list", (t.steps || [])[2]?.tool);
+  check("失败的两步都被点名", (t.failedSteps || []).join() === "2,7", JSON.stringify(t.failedSteps));
+  check("失败步带错误原文", /还没接管/.test((t.steps || [])[6]?.error || ""), (t.steps || [])[6]?.error);
+  check("失败步带 FAILED 标记", (t.steps || [])[6]?.FAILED === true);
+  check("成功步带结果摘要", !!(t.steps || [])[2]?.result, JSON.stringify((t.steps || [])[2]?.result));
+  check("摘要自报是摘要不是全文", /这是结果摘要/.test((t.steps || [])[2]?.resultNote || ""));
   check("截图的 base64 没进 trace", !JSON.stringify(t).includes(PNG_1PX.slice(0, 24)), "截图内容进 trace 了");
-  check("落盘那次 trace 里记的是路径不是图", /\.png/.test(JSON.stringify((t.steps || [])[2]?.result || "")), JSON.stringify((t.steps || [])[2]?.result).slice(0, 160));
+  check("落盘那次 trace 里记的是路径不是图", /\.png/.test(JSON.stringify((t.steps || [])[3]?.result || "")), JSON.stringify((t.steps || [])[3]?.result).slice(0, 160));
   check("trace 明确警告不要盲目重放", /不是重放脚本/.test(t.caution || ""), t.caution);
   check("browser_trace 自己不记进 trace", !(t.steps || []).some((s) => s.tool === "browser_trace"));
   check("探针调用不记进 trace", !(t.steps || []).some((s) => s.tool === "status" || s.tool === "browser_status" && s.n > 1));
   check("未知工具不进 trace", !(t.steps || []).some((s) => /nonexistent/.test(s.tool || "")));
 
-  // params._meta 一路记到 trace（第 2 步那次 tabs_list 带了，其余几步没带）
-  const withMeta = (t.steps || [])[1];
+  // params._meta 一路记到 trace（第 3 步那次 tabs_list 带了，其余几步没带）
+  const withMeta = (t.steps || [])[2];
   check("params._meta 记进了 trace", withMeta?.rpcMeta?.["agent/agentId"] === "agent_e2e_0001", JSON.stringify(withMeta?.rpcMeta));
   check("没带 _meta 的步骤不写空字段", !("rpcMeta" in ((t.steps || [])[0] || {})), JSON.stringify((t.steps || [])[0]));
 
-  const one = await rpc("tools/call", { name: "browser_trace", arguments: { step: 6 } });
+  const one = await rpc("tools/call", { name: "browser_trace", arguments: { step: 7 } });
   const d = JSON.parse(one.result?.content?.[0]?.text || "{}");
-  check("step:N 给出该步详情", d.step?.n === 6 && d.step?.tool === "browser_click", JSON.stringify(d.step).slice(0, 120));
+  check("step:N 给出该步详情", d.step?.n === 7 && d.step?.tool === "browser_click", JSON.stringify(d.step).slice(0, 120));
   check("详情带完整入参", d.step?.args?.ref === "ref_1", JSON.stringify(d.step?.args));
 
   const failedOnly = await rpc("tools/call", { name: "browser_trace", arguments: { onlyFailed: true } });
@@ -427,7 +446,7 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
 
   const byName = await rpc("tools/call", { name: "browser_trace", arguments: { session: "e2e-trace-A" } });
   const S = JSON.parse(byName.result?.content?.[0]?.text || "{}");
-  check("按会话名能把磁盘上那份读回来", S.totalSteps === 6, `${S.totalSteps} 步`);
+  check("按会话名能把磁盘上那份读回来", S.totalSteps === 7, `${S.totalSteps} 步`);
   const missing = await rpc("tools/call", { name: "browser_trace", arguments: { session: "根本没有这个会话" } });
   const missText = missing.result?.content?.[0]?.text || "";
   check("读不到的会话报错而不是装作空的", missing.result?.isError === true, missText.slice(0, 80));
@@ -3194,6 +3213,7 @@ if (process.platform === "win32") {
     LOCALAPPDATA: K_LOCAL,
     APPDATA: path.join(K_HOME, "AppData", "Roaming"),
     STAGEFINCH_REG_ROOT: REG_ROOT,
+    STAGEFINCH_LANG: "zh",
   };
   const runInstaller = (args) => {
     try {
@@ -3526,7 +3546,7 @@ if (process.platform === "win32") {
     )
   );
 
-  const kEnv = { PATH: "/usr/bin:/bin", HOME: K_HOME };
+  const kEnv = { PATH: "/usr/bin:/bin", HOME: K_HOME, STAGEFINCH_LANG: "zh" };
   /**
    * 退出码现在是有意义的：0 = 一条 ✗ 都没有，1 = 有，2 = 旗标不认识。
    * 本节大量用例故意跑在一个残缺的受控 HOME 上（比如扩展当然没装载），`--check`
@@ -3904,11 +3924,15 @@ if (process.platform === "win32") {
 console.log("\n\x1b[1mL. bin 分发器\x1b[0m");
 {
   const BIN = path.join(ROOT, "bin", "stagefinch.mjs");
-  const runBin = (args) => {
+  const runBin = (args, extraEnv = {}) => {
     try {
       return {
         code: 0,
-        stdout: execFileSync(process.execPath, [BIN, ...args], { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }),
+        stdout: execFileSync(process.execPath, [BIN, ...args], {
+          encoding: "utf8",
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { ...process.env, STAGEFINCH_LANG: "zh", ...extraEnv },
+        }),
       };
     } catch (e) {
       return { code: e.status, stdout: String(e.stdout || ""), stderr: String(e.stderr || "") };
@@ -3920,44 +3944,52 @@ console.log("\n\x1b[1mL. bin 分发器\x1b[0m");
   check("help 打印用法（含子命令表）", /用法/.test(help.stdout) && /install/.test(help.stdout) && /serve/.test(help.stdout), help.stdout.slice(0, 200));
   const noArgs = runBin([]);
   check("裸跑（无参数）给帮助并退出 0，不是挂着等 stdin", noArgs.code === 0 && /用法/.test(noArgs.stdout));
+  const helpEn = runBin(["help"], { STAGEFINCH_LANG: "en", LANG: "en_US.UTF-8" });
+  check("STAGEFINCH_LANG=en 时 help 打印英文 Usage 且零中文", helpEn.code === 0 && /Usage:/.test(helpEn.stdout) && !/[\u4e00-\u9fff]/.test(helpEn.stdout), helpEn.stdout.slice(0, 200));
+  const noArgsEn = runBin([], { STAGEFINCH_LANG: "en", LANG: "en_US.UTF-8" });
+  check("STAGEFINCH_LANG=en 时裸跑给英文帮助并退出 0", noArgsEn.code === 0 && /Usage:/.test(noArgsEn.stdout) && !/[\u4e00-\u9fff]/.test(noArgsEn.stdout));
   const pkgVer = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
   check("--version 和 package.json 一致", runBin(["--version"]).stdout.trim() === pkgVer);
   const badCmd = runBin(["frobnicate"]);
   check("未知子命令退出码 2（用法错误，与 install.mjs 同级）并给出帮助", badCmd.code === 2 && /用法/.test(badCmd.stderr));
+  const badCmdEn = runBin(["frobnicate"], { STAGEFINCH_LANG: "en", LANG: "en_US.UTF-8" });
+  check("EN 未知子命令退出码 2 且英文报错零中文", badCmdEn.code === 2 && /Unknown subcommand/.test(badCmdEn.stderr) && !/[\u4e00-\u9fff]/.test(badCmdEn.stderr));
   const badFlag = runBin(["check", "--bogus"]);
   check("未知旗标退出码 2 并给出帮助", badFlag.code === 2 && /用法/.test(badFlag.stderr));
 
-  // serve 起的必须是真 MCP server（stdio JSON-RPC 能握手）
-  const SOCKL = path.join(TMP, "tl.sock");
-  const sp = spawn(process.execPath, [BIN, "serve"], {
-    env: { ...process.env, AGENT_IN_CHROME_SOCK: SOCKL, AGENT_IN_CHROME_TRACE: "off" },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  let sBuf = "";
-  let sInit = null;
-  sp.stdout.setEncoding("utf8");
-  sp.stdout.on("data", (c) => {
-    sBuf += c;
-    let i;
-    while ((i = sBuf.indexOf("\n")) >= 0) {
-      const line = sBuf.slice(0, i).trim();
-      sBuf = sBuf.slice(i + 1);
-      if (!line) continue;
-      try {
-        const m = JSON.parse(line);
-        if (m.id === 1) sInit = m;
-      } catch {}
-    }
-  });
-  sp.stdin.write(
-    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {} } }) + "\n"
-  );
-  check(
-    "serve 起的是真 MCP server（initialize 能握手）",
-    await waitFor(() => sInit?.result?.serverInfo?.name === "stagefinch", 8000),
-    JSON.stringify(sInit).slice(0, 160)
-  );
-  sp.kill();
+  // serve 与 mcp 别名起的都必须是真 MCP server（stdio JSON-RPC 能握手）
+  for (const sub of ["serve", "mcp"]) {
+    const SOCKL = path.join(TMP, `tl-${sub}.sock`);
+    const sp = spawn(process.execPath, [BIN, sub], {
+      env: { ...process.env, AGENT_IN_CHROME_SOCK: SOCKL, AGENT_IN_CHROME_TRACE: "off" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let sBuf = "";
+    let sInit = null;
+    sp.stdout.setEncoding("utf8");
+    sp.stdout.on("data", (c) => {
+      sBuf += c;
+      let i;
+      while ((i = sBuf.indexOf("\n")) >= 0) {
+        const line = sBuf.slice(0, i).trim();
+        sBuf = sBuf.slice(i + 1);
+        if (!line) continue;
+        try {
+          const m = JSON.parse(line);
+          if (m.id === 1) sInit = m;
+        } catch {}
+      }
+    });
+    sp.stdin.write(
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {} } }) + "\n"
+    );
+    check(
+      `${sub} 起的是真 MCP server（initialize 能握手）`,
+      await waitFor(() => sInit?.result?.serverInfo?.name === "stagefinch", 8000),
+      JSON.stringify(sInit).slice(0, 160)
+    );
+    sp.kill();
+  }
 
   // borrow-login / cli-browser 这两个子命令得真的在分发表里（L3 验它们跑得起来）
   const bl = runBin(["borrow-login", "--help"]);

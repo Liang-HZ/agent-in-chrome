@@ -266,12 +266,12 @@ console.log("\n\x1b[1m引导轮询（fs.watch 建流窗口）\x1b[0m");
 // ------------------------------------------------------------------ 跑 server
 
 /** 起一个 server，配置目录指到临时目录，说 JSON-RPC */
-function startServer(dir) {
+function startServer(dir, extraEnv = {}) {
   const p = spawn(process.execPath, [SERVER], {
     stdio: ["pipe", "pipe", "ignore"],
     // 配置目录跟着 socket 走（同令牌的口径），所以重定向 socket 就重定向了一切，
     // 测试不会去碰用户真实的 ~/.stagefinch
-    env: { ...process.env, STAGEFINCH_SOCK: path.join(dir, "bridge.sock"), STAGEFINCH_TRACE: "0" },
+    env: { ...process.env, STAGEFINCH_SOCK: path.join(dir, "bridge.sock"), STAGEFINCH_TRACE: "0", ...extraEnv },
   });
   let buf = "";
   let nextId = 1;
@@ -330,10 +330,10 @@ function startServer(dir) {
 }
 
 /** 用给定配置起一个 server，拿到它的 tools/list，然后收摊 */
-async function withConfig(config, fn) {
+async function withConfig(config, fn, extraEnv = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aic-cfg-"));
   if (Object.keys(config).length) cfg.saveSync(config, path.join(dir, "config.json"));
-  const srv = startServer(dir);
+  const srv = startServer(dir, extraEnv);
   try {
     await srv.rpc("initialize", { protocolVersion: "2024-11-05" });
     return await fn(srv);
@@ -342,8 +342,9 @@ async function withConfig(config, fn) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
-const listTools = (config) => withConfig(config, async (s) => (await s.rpc("tools/list")).tools);
-const callTool = (config, name, args) => withConfig(config, (s) => s.raw("tools/call", { name, arguments: args }));
+const listTools = (config, extraEnv = {}) => withConfig(config, async (s) => (await s.rpc("tools/list")).tools, extraEnv);
+const callTool = (config, name, args, extraEnv = {}) =>
+  withConfig(config, (s) => s.raw("tools/call", { name, arguments: args }), extraEnv);
 
 // ---------------------------------------------------------------- 档位表完整
 
@@ -366,9 +367,22 @@ const allTools = await listTools({});
   // 这里断言所有用户可见的档位文案（popup）里不出现兑现不了的绝对措辞。
   {
     const popup = fs.readFileSync(path.join(ROOT, "extension", "popup.html"), "utf8");
-    const hints = [...popup.matchAll(/class="thint">([^<]*)</g)].map((m) => m[1]);
-    check("popup 档位文案里没有「绝不/绝对/永远不」式承诺", hints.every((h) => !/绝不|绝对不|永远不/.test(h)), JSON.stringify(hints));
-    check("观察档文案如实写了导航会发 GET", hints.some((h) => /GET/.test(h)), JSON.stringify(hints));
+    const hints = [...popup.matchAll(/class="thint"([^>]*)>([^<]*)</g)].map((m) => ({
+      attrs: m[1] || "",
+      text: m[2] || "",
+      en: /data-en="([^"]*)"/.exec(m[1] || "")?.[1] || "",
+    }));
+    check("popup 档位文案匹配到了 observe/full 两项", hints.length >= 2, JSON.stringify(hints));
+    check(
+      "popup 档位文案里没有「绝不/绝对/永远不」式承诺（ZH & EN）",
+      hints.every((h) => !/绝不|绝对不|永远不/.test(h.text) && !/never ever|100% safe/i.test(h.en)),
+      JSON.stringify(hints)
+    );
+    check(
+      "观察档文案如实写了导航会发 GET（ZH & EN）",
+      hints.some((h) => /GET/.test(h.text)) && hints.some((h) => /GET/.test(h.en)),
+      JSON.stringify(hints)
+    );
   }
 }
 
@@ -590,7 +604,8 @@ console.log("\n\x1b[1m工具说明要和实现对得上\x1b[0m");
 
 console.log("\n\x1b[1m关掉的工具被调用时\x1b[0m");
 {
-  const err = await callTool({ tools: { profile: "observe" } }, "browser_click", { ref: "ref_1" });
+  const zhEnv = { STAGEFINCH_LANG: "zh" };
+  const err = await callTool({ tools: { profile: "observe" } }, "browser_click", { ref: "ref_1" }, zhEnv);
   // 0.54.0 起走 Tool Execution Error（isError:true 的**内容**）而不是协议错误。
   // 理由是 SEP-1303 / 2026-07-28 server/tools「Error Handling」：协议错误多数客户端
   // 渲染成「MCP 报错」不喂回模型，而这段文案的全部意图就是让模型读到「现在能用哪些」
@@ -606,20 +621,41 @@ console.log("\n\x1b[1m关掉的工具被调用时\x1b[0m");
   check("被关掉的不在可用名单里", !msg.split("当前可用的工具")[1].includes("browser_type"));
   check("不掺内部机制解释（档位/disable 是我们的概念，模型不需要懂）", !/档|disable|config\.json/.test(msg));
 
-  const unknown = await callTool({}, "browser_no_such_thing", {});
+  const unknown = await callTool({}, "browser_no_such_thing", {}, zhEnv);
   check("真不存在的工具仍然报「未知工具」（两者要分得开）", /未知工具/.test(unknown.error.message));
 
   // 同一份配置每次报错文本要相同，否则模型会以为工具表在抖
-  const again = await callTool({ tools: { profile: "observe" } }, "browser_click", { ref: "ref_1" });
+  const again = await callTool({ tools: { profile: "observe" } }, "browser_click", { ref: "ref_1" }, zhEnv);
   check("同样的配置给同样的文本（工具顺序稳定）", again.result?.content?.[0]?.text === msg);
 
   // 批量里也得拦住，而且要在开跑之前
   const batch = await callTool({ tools: { disable: ["browser_click"] } }, "browser_batch", {
     steps: [{ tool: "browser_navigate", args: { url: "https://example.com" } }, { tool: "browser_click", args: { ref: "ref_1" } }],
-  });
+  }, zhEnv);
   const text = JSON.stringify(batch);
   check("batch 里用到被关掉的工具会被拦下", /设置里关掉了/.test(text));
   check("而且是整批不执行（前面几步也没跑）", /这一批什么都没做/.test(text));
+
+  // 英文（STAGEFINCH_LANG=en）：disabledHint 与未知工具均输出自然英文（无中文）
+  const enEnv = { STAGEFINCH_LANG: "en" };
+  const errEn = await callTool({ tools: { profile: "observe" } }, "browser_click", { ref: "ref_1" }, enEnv);
+  const msgEn = errEn.result?.content?.[0]?.text || "";
+  check(
+    "STAGEFINCH_LANG=en: disabledHint 输出自然英文且列出可用全集",
+    errEn.result?.isError === true &&
+      /disabled in the user's Stagefinch settings/i.test(msgEn) &&
+      msgEn.includes("Currently enabled tools:") &&
+      msgEn.includes("browser_read_page") &&
+      !msgEn.split("Currently enabled tools:")[1].includes("browser_type") &&
+      !/[\u4e00-\u9fff]/.test(msgEn),
+    msgEn
+  );
+  const unknownEn = await callTool({}, "browser_no_such_thing", {}, enEnv);
+  check(
+    "STAGEFINCH_LANG=en: 未知工具报 Unknown tool（无中文）",
+    /Unknown tool:\s*browser_no_such_thing/.test(unknownEn.error?.message || "") && !/[\u4e00-\u9fff]/.test(unknownEn.error?.message || ""),
+    JSON.stringify(unknownEn.error)
+  );
 }
 
 console.log("\n\x1b[1mrevealSecrets 档位闸\x1b[0m");
@@ -1182,6 +1218,50 @@ console.log("\n\x1b[1m多 Chrome 配置文件：chromeProfiles 配置真源、�
       click: byName2.get("browser_click")?.tabId,
       batch: byName2.get("browser_batch")?.tabId,
     })
+  );
+}
+
+console.log("\n\x1b[1mOfficial MCP Registry (server.json) 与 Claude Plugin Marketplace 契约\x1b[0m");
+{
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  const srvJson = JSON.parse(fs.readFileSync(path.join(ROOT, "server.json"), "utf8"));
+  const pluginJson = JSON.parse(fs.readFileSync(path.join(ROOT, ".claude-plugin", "plugin.json"), "utf8"));
+  const marketJson = JSON.parse(fs.readFileSync(path.join(ROOT, ".claude-plugin", "marketplace.json"), "utf8"));
+  const hasCjk = (s) => /[\u4e00-\u9fff]/.test(String(s || ""));
+
+  check(
+    "server.json 版本与 package.json 一致且 packages[0] 一致",
+    srvJson.version === pkg.version && srvJson.packages?.[0]?.version === pkg.version,
+    JSON.stringify({ pkg: pkg.version, srv: srvJson.version, p0: srvJson.packages?.[0]?.version })
+  );
+  check(
+    "server.json packages[0].packageArguments 包含 positional 'serve'（避免 npx stagefinch 无参数退出）",
+    Array.isArray(srvJson.packages?.[0]?.packageArguments) &&
+      srvJson.packages[0].packageArguments.some((a) => a?.type === "positional" && a?.value === "serve"),
+    JSON.stringify(srvJson.packages?.[0]?.packageArguments)
+  );
+  check(
+    ".claude-plugin/plugin.json 版本同步且路径符合 ./ 规范",
+    pluginJson.version === pkg.version && pluginJson.commands === "./commands" && pluginJson.skills === "./skills",
+    JSON.stringify({ version: pluginJson.version, commands: pluginJson.commands, skills: pluginJson.skills })
+  );
+  check(
+    ".claude-plugin/plugin.json userConfig.timeout_ms 含必填 title 且描述为英文",
+    typeof pluginJson.userConfig?.timeout_ms?.title === "string" &&
+      pluginJson.userConfig.timeout_ms.title.length > 0 &&
+      !hasCjk(pluginJson.description) &&
+      !hasCjk(pluginJson.userConfig.timeout_ms.description),
+    JSON.stringify(pluginJson.userConfig?.timeout_ms)
+  );
+  check(
+    ".claude-plugin/marketplace.json 有效且版本与 plugin.json / package.json 一致",
+    marketJson.name === "stagefinch" &&
+      Array.isArray(marketJson.plugins) &&
+      marketJson.plugins.length >= 1 &&
+      marketJson.plugins[0].name === "stagefinch" &&
+      marketJson.plugins[0].version === pkg.version &&
+      marketJson.plugins[0].source === "./",
+    JSON.stringify(marketJson.plugins?.[0])
   );
 }
 

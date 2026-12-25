@@ -33,16 +33,16 @@ TABS.forEach((t, i) =>
 );
 
 /* ---- 头部计数 + 断开时自动回到「接管中」 ----
-   popup.js 每 1.5s 重画 #target，并在里面写一条 .sec-title「接管中 N 个页面 · M 个任务」。
-   标题这件事现在由 Tab 承担（那条被 CSS 藏了），计数搬到头部状态行里——它跟「已连接」
-   是同一个问题的两半：连上了没有、现在有没有人在动我的浏览器。 */
+   popup.js 每 1.5s 重画 #target，并在 .sec-title .count 上写结构化 data-task-count 属性，
+   不再依赖正则匹配中文「N 个任务」，中英双语下零脆弱耦合。 */
 const target = $("target");
 function syncCounts() {
   const count = target.querySelector(".sec-title .count");
   $("summary").textContent = count ? count.textContent : "";
   // Tab 上的角标只报任务数（页数在卡片上，那里更准确）
-  const m = count && count.textContent.match(/(\d+)\s*个任务/);
-  $("tabcount").textContent = m ? m[1] : "";
+  const rawTc = count ? count.dataset?.taskCount ?? count.getAttribute?.("data-task-count") ?? "" : "";
+  const tc = rawTc && rawTc !== "0" ? String(rawTc) : "";
+  $("tabcount").textContent = tc;
 
   // 断开时，诊断和下一步都在「接管中」那一栏——别让人在偏好页对着一个坏了的链路发呆
   if (!manual && $("status").classList.contains("off")) showTab(0);

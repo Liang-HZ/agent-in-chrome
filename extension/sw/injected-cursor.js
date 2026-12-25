@@ -86,7 +86,10 @@ function cursorAgent(op, A) {
         const sr2 = h.shadowRoot;
         const sh = sr2 && sr2.querySelector(".sh");
         if (sh) {
-          sh.textContent = "AI 正在操作此页 · 想自己操作：点工具栏扩展图标，选「手动接管」";
+          const isZh = typeof navigator !== "undefined" && /^zh\b/i.test(navigator.language || "");
+          sh.textContent = isZh
+            ? "AI 正在操作此页 · 想自己操作：点工具栏扩展图标，选「手动接管」"
+            : "AI is controlling this tab · Click the Stagefinch toolbar icon → Take over";
           sh.className = "sh";
           void sh.offsetWidth;
           sh.className = "sh on";

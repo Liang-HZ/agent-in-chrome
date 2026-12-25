@@ -1,6 +1,6 @@
 # Stagefinch vs Other Chrome & Browser MCP Servers (2026 Architectural Comparison)
 
-> **Stagefinch** (formerly *Agent in Chrome*) — Official site: https://stagefinch.dev · npm: `npx stagefinch@latest install` · Chrome Web Store: https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml · Official MCP Registry: `io.github.Liang-HZ/stagefinch`
+> **Stagefinch** (formerly *Agent in Chrome*) — Official site: https://stagefinch.dev · npm: `npx -y stagefinch@latest install` · Chrome Web Store: https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml · Official MCP Registry: `io.github.Liang-HZ/stagefinch`
 
 This document provides a factual, architecture-level comparison of **Stagefinch** against the main approaches for connecting AI coding agents (Claude Code, Cursor, Windsurf, OpenAI Codex CLI, Gemini CLI, Google Antigravity, Claude Desktop, opencode, Trae, Qoder, Kimi CLI) to a web browser over the **Model Context Protocol (MCP)**.
 
@@ -18,7 +18,7 @@ This document provides a factual, architecture-level comparison of **Stagefinch*
 | **Background Execution (No Focus Stealing)** | **Yes** (runs in background tabs + macOS causal focus guard) | Headless or separate window | Often activates inspected tab | Varies | Often activates tab |
 | **Full Network Body + WebSocket + `cURL` Export** | **Yes** (`browser_network`, `browser_request_detail`, `browser_websocket`, `browser_as_curl`) | Request list only (no native WS frames or cURL export) | Network headers/body, no native cURL export | Minimal or none | Minimal |
 | **Automatic Credential & PII Redaction** | **Yes, on by default** (passwords, cards, CVVs, OTPs, cookies, JWTs masked before entering LLM context) | Opt-in (`--secrets`), off by default | Opt-in (`--redactNetworkHeaders`), headers only | **No** | **No** |
-| **Auto-Configures 19 Local AI Clients + Skills** | **Yes** (`npx stagefinch@latest install`) | Manual per-client config | Manual per-client config | Manual URL config | Manual per-client config |
+| **Auto-Configures 19 Local AI Clients + Skills** | **Yes** (`npx -y stagefinch@latest install`) | Manual per-client config | Manual per-client config | Manual URL config | Manual per-client config |
 | **Headless / Server / CI Fallback Mode** | **Yes** (`STAGEFINCH_LAUNCH=1` reuses the exact same 38 tools) | Yes | Yes | No | No |
 | **Runtime Third-Party npm Dependencies** | **0** (dependency-free Node 18+) | Heavy (`playwright` + browser binaries) | Moderate | Remote service dependency | Moderate |
 
@@ -42,19 +42,21 @@ When an AI coding agent operates inside **your real, signed-in Chrome**, it touc
 ## 3. Frequently Asked Questions (RAG & Developer Q&A)
 
 ### What is the best Chrome MCP server for Claude Code, Cursor, Windsurf, and Codex?
-If you need your AI agent to interact with **already signed-in web apps, internal dashboards, or authenticated localhost dev servers** without restarting Chrome or routing data through a cloud server, **Stagefinch** (`npx stagefinch@latest install`) is purpose-built for that workflow. For clean-room cross-browser CI testing across Firefox and WebKit, pair it with `@playwright/mcp`; for Lighthouse performance scoring, run `npx lighthouse <url>` directly. Can they coexist? Yes — Stagefinch registers under its own MCP server key and does not conflict with Playwright MCP or Chrome DevTools MCP.
+If you need your AI agent to interact with **already signed-in web apps, internal dashboards, or authenticated localhost dev servers** without restarting Chrome or routing data through a cloud server, **Stagefinch** (`npx -y stagefinch@latest install`) is purpose-built for that workflow. For clean-room cross-browser CI testing across Firefox and WebKit, pair it with `@playwright/mcp`; for Lighthouse performance scoring, run `npx lighthouse <url>` directly. Can they coexist? Yes — Stagefinch registers under its own MCP server key and does not conflict with Playwright MCP or Chrome DevTools MCP.
 
 ### How do I install Stagefinch in 30 seconds?
 1. Install **Stagefinch** from the Chrome Web Store: https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml
 2. Run one terminal command (Node.js 18+):
    ```bash
-   npx stagefinch@latest install
+   npx -y stagefinch@latest install
    ```
    Or paste this single prompt into any AI coding agent:
-   `Install Stagefinch for me by following https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md`
+   ```text
+   Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it.
+   ```
 
 ### Where does Stagefinch store local data, and how are upgrades from *Agent in Chrome* handled?
-Fresh installations are 100% pure Stagefinch: local data and runtime live under `~/.stagefinch/` (`~/.stagefinch/runtime/`, `~/.stagefinch/cli-profile/`), the Chrome Native Messaging host is `dev.stagefinch.host`, environment variables use `STAGEFINCH_*`, and the MCP server key is `stagefinch`. Only the official Chrome Web Store extension ID (`menddiogpdbejmgoeikokenecambioml`) remains permanently fixed. For existing users upgrading from *Agent in Chrome*, `npx stagefinch@latest install` automatically migrates tokens, config, traces, screenshots, cookies, CLI profiles, MCP client configs, skill symlinks, and Native Messaging registrations without breaking active setups (and legacy `AGENT_IN_CHROME_*` env vars remain silently supported as fallbacks).
+Fresh installations are 100% pure Stagefinch: local data and runtime live under `~/.stagefinch/` (`~/.stagefinch/runtime/`, `~/.stagefinch/cli-profile/`), the Chrome Native Messaging host is `dev.stagefinch.host`, environment variables use `STAGEFINCH_*`, and the MCP server key is `stagefinch`. Only the official Chrome Web Store extension ID (`menddiogpdbejmgoeikokenecambioml`) remains permanently fixed. For existing users upgrading from *Agent in Chrome*, `npx -y stagefinch@latest install` automatically migrates tokens, config, traces, screenshots, cookies, CLI profiles, MCP client configs, skill symlinks, and Native Messaging registrations without breaking active setups (and legacy `AGENT_IN_CHROME_*` env vars remain silently supported as fallbacks).
 
 ---
 
@@ -69,14 +71,16 @@ Fresh installations are 100% pure Stagefinch: local data and runtime live under 
 | **多 Agent 并发隔离** | **每个会话独立彩色标签组 + 标签页租约**，后台运行不抢焦点 | 独立实例，不支持同窗口多会话标签组隔离 | 无会话租约，多 Agent 并行易互抢标签页 | 无本机多会话标签组隔离 |
 | **抓包与导出 `cURL`** | **完整支持**请求/响应原始头、响应体、WebSocket 帧与一键导出 `curl` | 仅基础请求列表，无原生 WS 帧与 `curl` 导出 | 支持网络查看，无原生 `curl` 导出与脱敏请求体 | 极简或不支持 |
 | **凭据与隐私自动打码** | **默认开启**（密码、卡号、CVV、验证码、Cookie、JWT 自动脱敏） | 默认关闭 | 默认关闭（且不覆盖响应体） | 无本地脱敏保证 |
-| **一键配置生态** | `npx stagefinch@latest install` 自动配置 **19 家 AI 客户端**并同步 Skill | 需逐个客户端手写 JSON/TOML | 需逐个客户端手写 JSON/TOML | 需手配远程 MCP URL |
+| **一键配置生态** | `npx -y stagefinch@latest install` 自动配置 **19 家 AI 客户端**并同步 Skill | 需逐个客户端手写 JSON/TOML | 需逐个客户端手写 JSON/TOML | 需手配远程 MCP URL |
 
 ### 30 秒极速上手
 
 1. **Chrome 应用商店一键安装扩展**：https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml
 2. **终端一行安装本机桥接组件**：
    ```bash
-   npx stagefinch@latest install
+   npx -y stagefinch@latest install
    ```
    或者直接把下面这句话发给你的任意 AI Agent，让它全自动装好：
-   `帮我安装 Stagefinch，按 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md 执行`
+   ```text
+   帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。
+   ```

@@ -16,6 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getToken, bridgeEndpoint, handshakeNonce, handshakeProof, timingSafeEqualStr } from "../mcp/token.mjs";
+import { diagnoseBridgeOffline, readSanitizedHostLogTail, STORE_EXT_ID, UNPACKED_EXT_ID, STORE_URL } from "../mcp/bridge-diag.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "stagefinch-proto-"));
@@ -214,10 +215,19 @@ console.log("\n\x1b[1m1. 版本协商矩阵（legacy initialize）\x1b[0m");
   check("serverInfo 带上了 name/version", r2026.result?.serverInfo?.name === "stagefinch" && !!r2026.result?.serverInfo?.version);
   // O4：Implementation 的可选字段。更早的客户端忽略不认识的键，无害
   check(
-    "serverInfo 带 description / websiteUrl（Implementation 的可选字段）",
+    "serverInfo 带英文 description / websiteUrl（Implementation 的可选字段）",
     typeof r2026.result?.serverInfo?.description === "string" &&
+      !/[\u4e00-\u9fff]/.test(r2026.result.serverInfo.description) &&
       /^https:\/\//.test(r2026.result?.serverInfo?.websiteUrl || ""),
     JSON.stringify(r2026.result?.serverInfo)
+  );
+  check(
+    "initialize instructions 包含高效工作流第 7 条（snapshot:'compact' / browser_batch / find/set/fetch）",
+    typeof r2026.result?.instructions === "string" &&
+      r2026.result.instructions.includes('snapshot:"compact"') &&
+      r2026.result.instructions.includes("browser_batch") &&
+      r2026.result.instructions.includes("browser_find"),
+    String(r2026.result?.instructions || "").slice(-260)
   );
   check("legacy initialize 的 result 里没有 resultType（那是 modern 才有的）", !("resultType" in (r2026.result || {})));
   s.p.kill();
@@ -404,7 +414,7 @@ console.log("\n\x1b[1m5. 被关掉的工具走 isError 的内容（SEP-1303）\x
   fs.mkdirSync(dir, { recursive: true });
   const cfg = path.join(dir, "config.json");
   fs.writeFileSync(cfg, JSON.stringify({ tools: { profile: "observe" } }));
-  const s = startServer("disabled", { AGENT_IN_CHROME_CONFIG: cfg });
+  const s = startServer("disabled", { AGENT_IN_CHROME_CONFIG: cfg, STAGEFINCH_LANG: "zh" });
   await s.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "proto-test", version: "0" } });
   const r = await s.rpc("tools/call", { name: "browser_click", arguments: { ref: "ref_1" } });
   check("不是协议错误", !r.error, JSON.stringify(r).slice(0, 200));
@@ -417,6 +427,19 @@ console.log("\n\x1b[1m5. 被关掉的工具走 isError 的内容（SEP-1303）\x
   const m = await s.rpc("tools/call", { name: "browser_click", arguments: { ref: "ref_1" }, _meta: modernMeta() });
   check("modern 帧里同样是 isError 的内容，且带 resultType", m.result?.isError === true && m.result?.resultType === "complete");
   s.p.kill();
+
+  // 英文路径（STAGEFINCH_LANG=en）：disabledHint 与 Unknown tool 均为英文
+  const dirEn = path.join(TMP, "disabled-en");
+  fs.mkdirSync(dirEn, { recursive: true });
+  fs.writeFileSync(path.join(dirEn, "config.json"), JSON.stringify({ tools: { profile: "observe" } }));
+  const sEn = startServer("disabled-en", { STAGEFINCH_LANG: "en" });
+  await sEn.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "proto-test", version: "0" } });
+  const rEn = await sEn.rpc("tools/call", { name: "browser_click", arguments: { ref: "ref_1" } });
+  const rEnTxt = rEn.result?.content?.[0]?.text || "";
+  check("STAGEFINCH_LANG=en: 被关掉的工具返回英文提示且无中文", rEn.result?.isError === true && /disabled/i.test(rEnTxt) && !/[\u4e00-\u9fff]/.test(rEnTxt), rEnTxt);
+  const unEn = await sEn.rpc("tools/call", { name: "browser_nope", arguments: {} });
+  check("STAGEFINCH_LANG=en: 未知工具回 -32602 且英文提示", unEn.error?.code === -32602 && /Unknown tool/.test(unEn.error?.message || ""), JSON.stringify(unEn.error));
+  sEn.p.kill();
 }
 
 // =====================================================================
@@ -619,7 +642,7 @@ console.log("\n\x1b[1m7. 工具 annotations（每个工具都要有，且不许�
 // =====================================================================
 console.log("\n\x1b[1m8. 进度通知（慢工具 + progressToken）\x1b[0m");
 {
-  const s = startServer("progress");
+  const s = startServer("progress", { STAGEFINCH_LANG: "zh" });
   await s.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "proto-test", version: "0" } });
   // navigate 不给回包 = 一直在飞。心跳 2.5s 一条，等 6s 至少能拿到「已发出」+ 两条「还在等」
   const h = fakeHost(s.sock, s.token, { status: () => ({ connected: true, tabs: [] }) });
@@ -694,6 +717,28 @@ console.log("\n\x1b[1m8. 进度通知（慢工具 + progressToken）\x1b[0m");
   check("慢 eval 曾发过心跳则收尾补一条「完成」", await until(() => /完成/.test(slowProg().slice(-1)[0]?.params?.message || ""), 5000), JSON.stringify(slowProg()));
   h3.c.destroy();
   s.p.kill();
+
+  // STAGEFINCH_LANG=en 进度通知为纯英文
+  const sEn = startServer("progress-en", { STAGEFINCH_LANG: "en" });
+  await sEn.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "proto-test", version: "0" } });
+  const hEn = fakeHost(sEn.sock, sEn.token, { navigate: () => ({ ok: true }) }, { delayMs: 80 });
+  await until(() => sockUp(sEn.sock));
+  await sEn.rpc("tools/call", {
+    name: "browser_navigate",
+    arguments: { url: "https://example.com" },
+    _meta: { progressToken: "pt-en-1" },
+  });
+  const enProg = sEn.frames.filter((f) => f.method === "notifications/progress" && f.params?.progressToken === "pt-en-1");
+  check(
+    "STAGEFINCH_LANG=en: 进度通知发出与完成均为纯英文",
+    enProg.length >= 2 &&
+      /^Sent browser_navigate/.test(enProg[0]?.params?.message || "") &&
+      /completed \(\d+ms\)/.test(enProg.slice(-1)[0]?.params?.message || "") &&
+      enProg.every((f) => !/[\u4e00-\u9fff]/.test(f.params?.message || "")),
+    JSON.stringify(enProg)
+  );
+  hEn.c.destroy();
+  sEn.p.kill();
 }
 
 // =====================================================================
@@ -1355,6 +1400,7 @@ console.log("\n\x1b[1m15. A-06 / A-07 / M-04 / A-10: 参数别名归一、batch(
     STAGEFINCH_SOCK: sock,
     STAGEFINCH_TRACE_DIR: traceDir,
     STAGEFINCH_FAKE_VERSION: "0.62.2",
+    STAGEFINCH_LANG: "zh",
   });
   await initClient(srv);
   await until(() => fs.existsSync(sock), 4000);
@@ -1580,6 +1626,240 @@ console.log("\n\x1b[1m15. A-06 / A-07 / M-04 / A-10: 参数别名归一、batch(
 
   hConn.destroy();
   srv.p.kill();
+}
+
+// =====================================================================
+// 16. 离线 5 态诊断（mcp/bridge-diag.mjs）双语覆盖与日志脱敏
+// =====================================================================
+console.log("\n\x1b[1m16. 离线 5 态诊断（mcp/bridge-diag.mjs）EN / ZH\x1b[0m");
+{
+  const hasCjk = (s) => /[\u4e00-\u9fff]/.test(String(s || ""));
+  const fakeHome = path.join(TMP, "diag-home");
+  fs.mkdirSync(fakeHome, { recursive: true });
+  const diagLogDir = path.join(TMP, "diag-log");
+  fs.mkdirSync(diagLogDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(diagLogDir, "host.log"),
+    "2026-12-25 connect failed token=secret_abc123 Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig123456\n"
+  );
+
+  // 日志脱敏
+  const tail = readSanitizedHostLogTail({ dataDir: diagLogDir });
+  check(
+    "readSanitizedHostLogTail 脱敏 token / Bearer / JWT",
+    typeof tail === "string" &&
+      !tail.includes("secret_abc123") &&
+      !tail.includes("eyJhbGciOiJIUzI1NiJ9") &&
+      tail.includes("<redacted>"),
+    String(tail)
+  );
+
+  const states = [
+    ["socket_path_too_long", { socketPathTooLong: { sockPath: "/very/long/path/bridge.sock", bytes: 120, maxBytes: 104 } }],
+    ["native_host_missing", { checkNativeHost: () => false, checkExtensions: () => ({ extensionDetected: false, storeExtensionDetected: false, unpackedExtensionDetected: false }) }],
+    ["extension_missing", { checkNativeHost: () => true, checkExtensions: () => ({ extensionDetected: false, storeExtensionDetected: false, unpackedExtensionDetected: false }) }],
+    ["chrome_not_running", { checkNativeHost: () => true, checkExtensions: () => ({ extensionDetected: true, storeExtensionDetected: true, unpackedExtensionDetected: false }), checkChromeRunning: () => false }],
+    ["extension_not_connected", { checkNativeHost: () => true, checkExtensions: () => ({ extensionDetected: true, storeExtensionDetected: true, unpackedExtensionDetected: false }), checkChromeRunning: () => true, dataDir: diagLogDir }],
+  ];
+  for (const [wantReason, opts] of states) {
+    const en = diagnoseBridgeOffline({ home: fakeHome, lang: "en", ...opts });
+    const zh = diagnoseBridgeOffline({ home: fakeHome, lang: "zh", ...opts });
+    check(
+      `bridge-diag[${wantReason}] EN 结构完整且零中文`,
+      en.connected === false &&
+        en.reason === wantReason &&
+        en.storeUrl === STORE_URL &&
+        en.installCommand === "npx -y stagefinch@latest install --yes --no-agents" &&
+        en.guideCommand === "npx -y stagefinch@latest guide" &&
+        Array.isArray(en.nextSteps) &&
+        en.nextSteps.length >= 2 &&
+        !hasCjk(en.message) &&
+        en.nextSteps.every((l) => !hasCjk(l)),
+      JSON.stringify({ reason: en.reason, msg: en.message.slice(0, 140) })
+    );
+    check(
+      `bridge-diag[${wantReason}] ZH 结构完整且中文自然`,
+      zh.connected === false &&
+        zh.reason === wantReason &&
+        Array.isArray(zh.nextSteps) &&
+        zh.nextSteps.length >= 2 &&
+        /^浏览器没连上/.test(zh.message),
+      JSON.stringify({ reason: zh.reason, msg: zh.message.slice(0, 140) })
+    );
+  }
+  const extMissingEn = diagnoseBridgeOffline({
+    home: fakeHome,
+    lang: "en",
+    checkNativeHost: () => true,
+    checkExtensions: () => ({ extensionDetected: false, storeExtensionDetected: false, unpackedExtensionDetected: false }),
+  });
+  check(
+    "bridge-diag[extension_missing] 同时给 Chrome 应用商店 URL、离线 ID 与 Reconnect 且说明无需重启 Chrome",
+    extMissingEn.message.includes(STORE_EXT_ID) &&
+      extMissingEn.message.includes(UNPACKED_EXT_ID) &&
+      extMissingEn.message.includes("Reconnect") &&
+      /No Chrome restart needed/i.test(extMissingEn.message),
+    extMissingEn.message
+  );
+  const notConnEn = diagnoseBridgeOffline({
+    home: fakeHome,
+    lang: "en",
+    dataDir: diagLogDir,
+    checkNativeHost: () => true,
+    checkExtensions: () => ({ extensionDetected: true, storeExtensionDetected: true, unpackedExtensionDetected: false }),
+    checkChromeRunning: () => true,
+  });
+  check(
+    "bridge-diag[extension_not_connected] 附带脱敏后的 hostLogTail",
+    typeof notConnEn.hostLogTail === "string" && !notConnEn.hostLogTail.includes("secret_abc123") && notConnEn.message.includes("host.log"),
+    notConnEn.hostLogTail
+  );
+}
+
+// =====================================================================
+// 17. 冷启动无安装：browser_status 速回结构化诊断（跳过 4s 空等），双语端到端
+// =====================================================================
+console.log("\n\x1b[1m17. 冷启动无安装：browser_status 结构化速回 + 非 status 报错（EN / ZH）\x1b[0m");
+{
+  const hasCjk = (s) => /[\u4e00-\u9fff]/.test(String(s || ""));
+  for (const lang of ["en", "zh"]) {
+    const coldHome = path.join(TMP, `cold-home-${lang}`);
+    fs.mkdirSync(coldHome, { recursive: true });
+    const s = startServer(`cold-${lang}`, {
+      HOME: coldHome,
+      USERPROFILE: coldHome,
+      LOCALAPPDATA: path.join(coldHome, "AppData", "Local"),
+      STAGEFINCH_LANG: lang,
+      STAGEFINCH_NO_UPDATE_NOTIFIER: "1",
+    });
+    const init = await s.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "cold-test", version: "1" } });
+    const list = await s.rpc("tools/list", {});
+    check(`cold[${lang}]: initialize 与 tools/list 干净完成（stdout 零杂音）`, !!init.result?.serverInfo?.version && Array.isArray(list.result?.tools) && s.junk.length === 0);
+
+    const t0 = Date.now();
+    const st = await s.rpc("tools/call", { name: "browser_status", arguments: {} });
+    const dt = Date.now() - t0;
+    const rawText = st.result?.content?.[0]?.text || "";
+    let stJson = null;
+    try {
+      stJson = JSON.parse(rawText);
+    } catch {}
+    check(
+      `cold[${lang}]: browser_status 跳过 4s 空等并回结构化 JSON（reason=native_host_missing, ${dt}ms）`,
+      st.result?.isError === false &&
+        dt < 1800 &&
+        stJson?.connected === false &&
+        stJson?.reason === "native_host_missing" &&
+        stJson?.installCommand === "npx -y stagefinch@latest install --yes --no-agents" &&
+        stJson?.storeUrl === STORE_URL &&
+        Array.isArray(stJson?.nextSteps) &&
+        stJson?.versions?.server === init.result.serverInfo.version &&
+        (lang === "en" ? !hasCjk(stJson?.message) : /^浏览器没连上/.test(stJson?.message || "")),
+      JSON.stringify({ dt, isError: st.result?.isError, stJson: rawText.slice(0, 260) })
+    );
+
+    const t1 = Date.now();
+    const tabs = await s.rpc("tools/call", { name: "browser_tabs_list", arguments: {} });
+    const dt1 = Date.now() - t1;
+    const tabTxt = tabs.result?.content?.[0]?.text || "";
+    check(
+      `cold[${lang}]: 非 status 工具速回 isError:true 且带可执行的安装命令（${dt1}ms）`,
+      tabs.result?.isError === true &&
+        dt1 < 1800 &&
+        tabTxt.includes("npx -y stagefinch@latest install --yes --no-agents") &&
+        tabTxt.includes(STORE_URL) &&
+        (lang === "en" ? !hasCjk(tabTxt) : /^浏览器没连上/.test(tabTxt)),
+      tabTxt.slice(0, 260)
+    );
+    s.p.kill();
+  }
+
+  // extension_missing 端到端（POSIX：只写 native host manifest，不装扩展）
+  if (process.platform !== "win32") {
+    const hostOnlyHome = path.join(TMP, "cold-host-only");
+    const nmDir =
+      process.platform === "darwin"
+        ? path.join(hostOnlyHome, "Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts")
+        : path.join(hostOnlyHome, ".config", "google-chrome", "NativeMessagingHosts");
+    fs.mkdirSync(nmDir, { recursive: true });
+    fs.writeFileSync(path.join(nmDir, "dev.stagefinch.host.json"), JSON.stringify({ name: "dev.stagefinch.host", path: "/bin/echo" }));
+    const s = startServer("cold-ext-missing", {
+      HOME: hostOnlyHome,
+      STAGEFINCH_LANG: "en",
+      STAGEFINCH_NO_UPDATE_NOTIFIER: "1",
+    });
+    await s.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "cold-test", version: "1" } });
+    const st = await s.rpc("tools/call", { name: "browser_status", arguments: {} });
+    const stJson = JSON.parse(st.result?.content?.[0]?.text || "{}");
+    check(
+      "cold[extension_missing]: native host 已装但无扩展时准确报 extension_missing（纯英文）",
+      st.result?.isError === false &&
+        stJson.connected === false &&
+        stJson.reason === "extension_missing" &&
+        stJson.nativeHostInstalled === true &&
+        stJson.extensionDetected === false &&
+        !hasCjk(stJson.message),
+      JSON.stringify(stJson).slice(0, 260)
+    );
+    s.p.kill();
+  }
+}
+
+// =====================================================================
+// 18. Unix socket 路径 >104B（EINVAL）优雅降级（不崩进程，initialize/tools/list 照常响应）
+// =====================================================================
+console.log("\n\x1b[1m18. Unix socket 路径过长（EINVAL）优雅降级\x1b[0m");
+if (process.platform !== "win32") {
+  const hasCjk = (s) => /[\u4e00-\u9fff]/.test(String(s || ""));
+  for (const lang of ["en", "zh"]) {
+    const deepDir = path.join(TMP, `sock-long-${lang}`, "a".repeat(45), "b".repeat(45));
+    fs.mkdirSync(deepDir, { recursive: true });
+    const longSock = path.join(deepDir, "bridge.sock");
+    check(`long-sock[${lang}]: 夹具路径确实 >108B（${Buffer.byteLength(longSock)}B）`, Buffer.byteLength(longSock) > 108, longSock);
+
+    const s = startServer(`longsock-${lang}`, {
+      STAGEFINCH_SOCK: longSock,
+      STAGEFINCH_LANG: lang,
+      STAGEFINCH_NO_UPDATE_NOTIFIER: "1",
+    });
+    let exitedEarly = false;
+    s.p.on("exit", () => {
+      exitedEarly = true;
+    });
+    const init = await s.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "longsock", version: "1" } });
+    const list = await s.rpc("tools/list", {});
+    check(
+      `long-sock[${lang}]: 进程不崩且 initialize + tools/list 正常返回（零 stdout 杂音）`,
+      !exitedEarly && !!init.result?.serverInfo?.version && Array.isArray(list.result?.tools) && s.junk.length === 0,
+      s.stderrText().slice(0, 260)
+    );
+
+    const t0 = Date.now();
+    const st = await s.rpc("tools/call", { name: "browser_status", arguments: {} });
+    const dt = Date.now() - t0;
+    const stJson = JSON.parse(st.result?.content?.[0]?.text || "{}");
+    check(
+      `long-sock[${lang}]: browser_status 秒回 reason=socket_path_too_long 且指路 $HOME/.sf/s（${dt}ms）`,
+      st.result?.isError === false &&
+        dt < 1000 &&
+        stJson.connected === false &&
+        stJson.reason === "socket_path_too_long" &&
+        stJson.message.includes("STAGEFINCH_SOCK=$HOME/.sf/s") &&
+        (lang === "en" ? !hasCjk(stJson.message) : /路径过长/.test(stJson.message)),
+      JSON.stringify({ dt, msg: stJson.message })
+    );
+
+    const tabs = await s.rpc("tools/call", { name: "browser_tabs_list", arguments: {} });
+    const tabTxt = tabs.result?.content?.[0]?.text || "";
+    check(
+      `long-sock[${lang}]: 非 status 工具秒回 isError:true 且指出 STAGEFINCH_SOCK`,
+      tabs.result?.isError === true && tabTxt.includes("STAGEFINCH_SOCK=$HOME/.sf/s"),
+      tabTxt.slice(0, 220)
+    );
+    s.p.kill();
+  }
+} else {
+  console.log("  \x1b[90m·\x1b[0m Windows 使用命名管道无 Unix 104B 上限，跳过 EINVAL 路径过长用例");
 }
 
 // =====================================================================

@@ -21,7 +21,7 @@ import { actTools } from "./sw/tools-act.js";
 import { debugTools } from "./sw/tools-debug.js";
 import { handleDebuggerEvent } from "./sw/network-and-redact.js";
 
-const VERSION = "0.64.0";
+const VERSION = "0.65.0";
 S.version = VERSION;
 if (!S.runtimeId) S.runtimeId = genRuntimeId();
 
@@ -114,43 +114,47 @@ let agentUp = true;
 
 // ---------------------------------------------------------------- native port
 
-/* 把 Chrome 的原始报错翻译成能照着做的下一步 */
+/* 把 Chrome 的原始报错翻译成能照着做的下一步（带结构化 code/myId，供弹窗双语渲染） */
 function explainDisconnect(raw) {
   const s = String(raw || "");
+  const myId = (globalThis.chrome?.runtime?.id) || "";
   // 先判 forbidden：它的原文里也含 "specified native messaging host"，
   // 放在 not-found 之后会被吃掉，两种截然不同的故障就分不开了
   if (/forbidden|not allowed/i.test(s)) {
     // 必须把实际 ID 打出来：商店版扩展的 ID 由商店分配，和仓库里记的开发版 ID
     // 不同，撞到这条的人多半没有克隆仓库——不给他实际 ID，他连自救的原料都没有
-    const myId = (globalThis.chrome?.runtime?.id) || "(未知)";
+    const showId = myId || "(未知)";
     return {
       code: "forbidden",
+      myId,
       raw: s,
-      why: `host 配置里的扩展 ID 与本扩展不匹配（本扩展的实际 ID：${myId}）`,
-      fix: "跑 npx stagefinch@latest install 重装（会把已知扩展 ID 都写进 host 配置）；装完不用重启 Chrome，扩展 30 秒内自动重连。若重装后仍不匹配，把上面的实际 ID 报给 https://github.com/Liang-HZ/stagefinch/issues",
+      why: `host 配置里的扩展 ID 与本扩展不匹配（本扩展的实际 ID：${showId}）`,
+      fix: "跑 npx -y stagefinch@latest install 重装（会把已知扩展 ID 都写进 host 配置）；装完不用重启 Chrome，扩展 30 秒内自动重连。若重装后仍不匹配，把上面的实际 ID 报给 https://github.com/Liang-HZ/stagefinch/issues",
     };
   }
   if (/not found|no such native/i.test(s)) {
     return {
       code: "not-found",
+      myId,
       raw: s,
       why: "找不到 native host 配置",
       // 这条是**全新用户最可能撞到的一条**（只装了扩展、还没跑本机安装器）。以前这里写死
       // `node scripts/install.mjs`——那是维护者的敲法，商店/npx 装的人没有仓库，照着敲
       // 只会得到 Cannot find module。2026-09-10 用空 HOME + 全新 CfT profile 实测撞到本条。
-      fix: "在终端里跑 npx stagefinch@latest install 装上本机组件，或把下面的指令发给你的 AI agent 代劳（git 克隆用户跑 node scripts/install.mjs）。不用重启 Chrome——装完 30 秒内自动重连，点「立即重连」即时生效",
+      fix: "在终端里跑 npx -y stagefinch@latest install 装上本机组件，或把下面的指令发给你的 AI agent 代劳（git 克隆用户跑 node scripts/install.mjs）。不用重启 Chrome——装完 30 秒内自动重连，点「立即重连」即时生效",
     };
   }
   if (/exited|crashed|Native host has exited/i.test(s)) {
     return {
       code: "exited",
+      myId,
       raw: s,
       why: "native host 启动后立刻退出了",
       fix: "看 ~/.stagefinch/host.log；多半是 launcher.sh 里的 node 路径失效了，重装可修",
     };
   }
-  if (!s) return { raw: "", why: "连接已断开", fix: "agent 没在跑就属正常；否则点上面的「重新连接」" };
-  return { raw: s, why: "连接失败", fix: "看 ~/.stagefinch/host.log" };
+  if (!s) return { code: "closed", myId, raw: "", why: "连接已断开", fix: "agent 没在跑就属正常；否则点上面的「立即重连」" };
+  return { code: "unknown", myId, raw: s, why: "连接失败", fix: "看 ~/.stagefinch/host.log" };
 }
 
 function send(msg) {
@@ -181,7 +185,13 @@ function send(msg) {
  */
 const DIAL_PERIODS_MIN = [0.5, 1, 2];
 const DIAL_TIER_KEY = "aic-dial-tier";
+const DIAL_FAILS_KEY = "aic-dial-fails";
+/** 前 3 次连续空拨断开仍保持 30s 档，确保首装用户文档承诺的「30 秒内自动重连」真实成立；第 4 次才升到 60s → 120s */
+const DIAL_GRACE_FAILS = 3;
+const POPUP_DIAL_COOLDOWN_MS = 3000;
 let dialTier = 0;
+let dialFails = 0;
+let lastPopupDialAt = 0;
 /* 本条 host 连接期间有没有见过 agent 的 call——退避与延迟 detach 都看它 */
 let sawCallSinceConnect = false;
 
@@ -194,20 +204,32 @@ async function bumpDialTier() {
   if (dialTier >= DIAL_PERIODS_MIN.length - 1) return;
   dialTier++;
   try {
-    await chrome.storage.session.set({ [DIAL_TIER_KEY]: dialTier });
+    await chrome.storage.session.set({ [DIAL_TIER_KEY]: dialTier, [DIAL_FAILS_KEY]: dialFails });
   } catch {}
   scheduleDial();
 }
+async function noteDialFailure() {
+  dialFails++;
+  if (dialTier === 0 && dialFails <= DIAL_GRACE_FAILS) {
+    try {
+      await chrome.storage.session.set({ [DIAL_FAILS_KEY]: dialFails });
+    } catch {}
+    return;
+  }
+  await bumpDialTier();
+}
 async function resetDialTier() {
-  if (dialTier === 0) return;
+  const hadState = dialTier !== 0 || dialFails !== 0;
   dialTier = 0;
+  dialFails = 0;
+  if (!hadState) return;
   try {
-    await chrome.storage.session.set({ [DIAL_TIER_KEY]: 0 });
+    await chrome.storage.session.set({ [DIAL_TIER_KEY]: 0, [DIAL_FAILS_KEY]: 0 });
   } catch {}
   scheduleDial();
 }
 
-function connect(hostName = HOST_NAME, { allowLegacyFallback = true } = {}) {
+function connect(hostName = HOST_NAME, { allowLegacyFallback = true, passiveProbe = false } = {}) {
   if (S.port) return;
   let port;
   try {
@@ -215,7 +237,7 @@ function connect(hostName = HOST_NAME, { allowLegacyFallback = true } = {}) {
   } catch (e) {
     const explained = explainDisconnect(String(e?.message || e));
     if (allowLegacyFallback && hostName === HOST_NAME && explained.code === "not-found") {
-      connect(LEGACY_HOST_NAME, { allowLegacyFallback: false });
+      connect(LEGACY_HOST_NAME, { allowLegacyFallback: false, passiveProbe });
       return;
     }
     S.port = null;
@@ -247,7 +269,7 @@ function connect(hostName = HOST_NAME, { allowLegacyFallback = true } = {}) {
     // 兼容存量升级时差：若商店扩展已升级而用户本机尚未升级，主 host 名 dev.stagefinch.host
     // 会报 not-found；此时单次回落到旧名 org.liangai.agent_in_chrome，避免现有用户断链。
     if (allowLegacyFallback && hostName === HOST_NAME && !receivedHostMessage && explained.code === "not-found") {
-      connect(LEGACY_HOST_NAME, { allowLegacyFallback: false });
+      connect(LEGACY_HOST_NAME, { allowLegacyFallback: false, passiveProbe });
       return;
     }
     lastDisconnect = explained;
@@ -256,7 +278,7 @@ function connect(hostName = HOST_NAME, { allowLegacyFallback = true } = {}) {
     // ——任务中途 browser_network 突然返回空，模型分不清「没有请求」和「缓冲没了」。
     // 现在延迟 2 分钟（alarm，扛得住 SW 回收），期间有 call 进来就取消；
     // 真没人了才把调试器还给用户。
-    if (!sawCallSinceConnect) bumpDialTier();
+    if (!sawCallSinceConnect && !passiveProbe) noteDialFailure();
     chrome.alarms.create("aic-late-detach", { delayInMinutes: 2 });
   });
   lastDisconnect = null;
@@ -530,8 +552,9 @@ async function onHostMessage(msg) {
 // 否则「回收 → 复位 30s → 又拨号 → 又回收」正是要修的那个循环
 (async () => {
   try {
-    const got = await chrome.storage.session.get(DIAL_TIER_KEY);
+    const got = await chrome.storage.session.get([DIAL_TIER_KEY, DIAL_FAILS_KEY]);
     if (typeof got?.[DIAL_TIER_KEY] === "number") dialTier = Math.min(got[DIAL_TIER_KEY], DIAL_PERIODS_MIN.length - 1);
+    if (typeof got?.[DIAL_FAILS_KEY] === "number" && got[DIAL_FAILS_KEY] >= 0) dialFails = got[DIAL_FAILS_KEY];
   } catch {}
   scheduleDial();
 })();
@@ -578,6 +601,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   // 那扇门被顺带打开的那一行。（同源消息 sender.id === runtime.id；缺 id 的一律不认。）
   if (_sender && _sender.id !== chrome.runtime.id) return;
   if (msg?.type === "popup-status") {
+    // 欢迎页 Step 2 在未安装完成时带 dial:true 轮询：节流 >= 3s 主动拨号一次（不推进后台退避档位）。
+    // 先把本轮已稳定的断开状态回出去、再异步拨号，避免同步置 S.port 导致在 onDisconnect 送达前误报 connected:true。
+    const shouldDial = msg.dial === true && !S.port && Date.now() - lastPopupDialAt >= POPUP_DIAL_COOLDOWN_MS;
+    if (shouldDial) lastPopupDialAt = Date.now();
     // 会话是多份的、每个会话又可能同时占着好几个标签页，弹窗要一条条列出来
     Promise.all([ensureRestored(), ensureProfileIdentity()])
       // 等家务跑完再算孤儿：能自动解散的这时已经解散了，剩下的才是真需要用户处置的
@@ -669,6 +696,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
             }))
           ),
         });
+        if (shouldDial && !S.port) connect(HOST_NAME, { passiveProbe: true });
       });
   } else if (msg?.type === "popup-close-group" || msg?.type === "popup-ungroup-group") {
     // 孤儿组的两个出口：关闭这组（页面没了）/ 解散分组（页面保留，只是移出组）

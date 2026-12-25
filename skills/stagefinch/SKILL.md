@@ -1,6 +1,6 @@
 ---
 name: stagefinch
-description: 用 browser_* 工具驱动用户自己的 Chrome(复用其登录态):开页读页、填表点按钮、抓数据、看 console 与网络请求、截图验证前端改动、过点选验证码。任务涉及"我开着的那个页面"、需要已登录身份的站点(内网、OA、邮箱、后台)、或要在真实浏览器里验证本地开发效果时使用。无人值守的批量抓取不用它,用独立浏览器实例。
+description: 用 browser_* 工具驱动用户自己的 Chrome（复用登录态）：开页读页、填表点按钮、抓数据、看 console 与网络请求、截图验证前端改动、过点选验证码。Drive the user's real signed-in Chrome via browser_* MCP tools: inspect open tabs, read pages, click/fill forms, debug console & network requests, export cURL, take screenshots, and verify local web apps with existing login sessions. Use when the task involves "my open tab", logged-in sites (intranet, OA, email, admin dashboards), or real-browser verification; do not use for unattended scraping (use CLI/isolated browser mode instead).
 ---
 <!-- stagefinch-managed -->
 

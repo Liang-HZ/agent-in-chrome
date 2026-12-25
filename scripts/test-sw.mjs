@@ -11160,11 +11160,12 @@ const NOT_ATTACHED = "Debugger is not attached to the tab with id: 1";
   check("会话账本清掉", !S.has("sA"));
 }
 
-// --- 拨号退避：没有 agent 时别每 30 秒 fork 一个 host（审计第 4 节）
+// --- 拨号退避：没有 agent 时别一直每 30 秒 fork 一个 host，但首装宽限前 3 次失败保持 30s
 //
 // 实测空闲时段 host 以 30~60s 一次的节奏反复启动、紧跟「丢弃（agent 未连接）」。
-// 判据：一条 host 连接从建立到断开期间一个 call 都没有 = 空拨，周期 0.5→1→2 分钟封顶；
-// 任何 call 进来立刻复位。档位存 storage.session，SW 回收不清零。
+// 判据：一条 host 连接从建立到断开期间一个 call 都没有 = 空拨；前 3 次连续空拨保持 30s
+// （兑现首装向导「30 秒内自动重连」承诺），第 4 次升 60s，第 5 次升 120s 封顶；
+// 任何 call 进来立刻复位。档位与计数存 storage.session，SW 回收不清零。
 {
   const st = freshState();
   loadSw(st);
@@ -11177,13 +11178,28 @@ const NOT_ATTACHED = "Debugger is not attached to the tab with id: 1";
       .pop();
   check("启动按 30s 拨号", period() === 0.5, JSON.stringify(st.alarms));
 
+  // 第 1~3 次连续空拨保持 30s 宽限
   st.hostPort.onDisconnect._fire();
   await tick();
-  check("一次空拨后退避到 60s", period() === 1, String(period()));
-  st.chrome.alarms.onAlarm._fire({ name: "aic-keepalive" }); // 到点重拨
+  check("第 1 次空拨保持 30s 宽限", period() === 0.5 && st.storage["aic-dial-fails"] === 1, JSON.stringify({ p: period(), fails: st.storage["aic-dial-fails"] }));
+  st.chrome.alarms.onAlarm._fire({ name: "aic-keepalive" });
   st.hostPort.onDisconnect._fire();
   await tick();
-  check("两次空拨后退避到 120s", period() === 2, String(period()));
+  check("第 2 次空拨保持 30s 宽限", period() === 0.5 && st.storage["aic-dial-fails"] === 2, JSON.stringify({ p: period(), fails: st.storage["aic-dial-fails"] }));
+  st.chrome.alarms.onAlarm._fire({ name: "aic-keepalive" });
+  st.hostPort.onDisconnect._fire();
+  await tick();
+  check("第 3 次空拨仍保持 30s 宽限", period() === 0.5 && st.storage["aic-dial-fails"] === 3, JSON.stringify({ p: period(), fails: st.storage["aic-dial-fails"] }));
+
+  // 第 4 次起开始退避：60s -> 120s 封顶
+  st.chrome.alarms.onAlarm._fire({ name: "aic-keepalive" });
+  st.hostPort.onDisconnect._fire();
+  await tick();
+  check("第 4 次空拨后退避到 60s", period() === 1, String(period()));
+  st.chrome.alarms.onAlarm._fire({ name: "aic-keepalive" });
+  st.hostPort.onDisconnect._fire();
+  await tick();
+  check("第 5 次空拨后退避到 120s", period() === 2, String(period()));
   st.chrome.alarms.onAlarm._fire({ name: "aic-keepalive" });
   st.hostPort.onDisconnect._fire();
   await tick();
@@ -11194,7 +11210,7 @@ const NOT_ATTACHED = "Debugger is not attached to the tab with id: 1";
   st.hostPort.onMessage._fire({ id: "c1", type: "call", tool: "tabs_list", args: {}, session: "s1" });
   await tick();
   check("call 进来退避立刻复位到 30s", period() === 0.5, String(period()));
-  check("复位也落盘", st.storage["aic-dial-tier"] === 0, JSON.stringify(st.storage["aic-dial-tier"]));
+  check("复位也落盘（tier 与 fails 均清零）", st.storage["aic-dial-tier"] === 0 && st.storage["aic-dial-fails"] === 0, JSON.stringify({ tier: st.storage["aic-dial-tier"], fails: st.storage["aic-dial-fails"] }));
 }
 
 // --- 延迟 detach：host 断开 ≠ agent 没了（SW 回收也走这条路，短暂且频繁）
@@ -12368,29 +12384,29 @@ const focusEmuCalls = (st) => st.cdp.filter((c) => c.method === "Emulation.setFo
 
   const notFound = explain("Specified native messaging host not found.");
   check(
-    "「host 未找到」指向 npx 重装，且**不**叫人重启 Chrome（实测配置是每次连接现读的）",
-    notFound.code === "not-found" && /npx stagefinch@latest install/.test(notFound.fix) && /install\.mjs/.test(notFound.fix) && /重连/.test(notFound.fix) && /不用重启/.test(notFound.fix),
+    "「host 未找到」指向 npx -y 重装，且**不**叫人重启 Chrome（实测配置是每次连接现读的）",
+    notFound.code === "not-found" && /npx -y stagefinch@latest install/.test(notFound.fix) && /install\.mjs/.test(notFound.fix) && /重连/.test(notFound.fix) && /不用重启/.test(notFound.fix),
     JSON.stringify(notFound)
   );
 
   const forbidden = explain("Access to the specified native messaging host is forbidden.");
-  check("「禁止访问」指向扩展 ID 不匹配", /ID/.test(forbidden.why), JSON.stringify(forbidden));
+  check("「禁止访问」指向扩展 ID 不匹配且带结构化 code", forbidden.code === "forbidden" && /ID/.test(forbidden.why), JSON.stringify(forbidden));
   check(
     "「禁止访问」把本扩展的实际 ID 打出来（商店用户自救的唯一原料）",
     /实际 ID/.test(forbidden.why),
     JSON.stringify(forbidden)
   );
   check(
-    "「禁止访问」指向 npx 重装而不是仓库脚本（商店用户没有克隆仓库）",
-    /npx stagefinch/.test(forbidden.fix) && !/scripts\/install\.mjs/.test(forbidden.fix),
+    "「禁止访问」指向 npx -y 重装而不是仓库脚本（商店用户没有克隆仓库）",
+    /npx -y stagefinch@latest install/.test(forbidden.fix) && !/scripts\/install\.mjs/.test(forbidden.fix),
     JSON.stringify(forbidden)
   );
 
   const exited = explain("Native host has exited.");
-  check("「host 退出」指向日志和 launcher", /log/.test(exited.fix), JSON.stringify(exited));
+  check("「host 退出」指向日志和 launcher 且带结构化 code", exited.code === "exited" && /log/.test(exited.fix), JSON.stringify(exited));
 
   const quiet = explain("");
-  check("正常断开不渲染成故障", /agent 没在跑/.test(quiet.fix), JSON.stringify(quiet));
+  check("正常断开不渲染成故障且带结构化 code", quiet.code === "closed" && /agent 没在跑/.test(quiet.fix), JSON.stringify(quiet));
 
   check("原始报错被保留下来备查", explain("weird thing").raw === "weird thing");
   check("每种情况都给了 why 和 fix", [notFound, forbidden, exited, quiet].every((d) => d.why && d.fix));
@@ -13409,7 +13425,7 @@ const framePageMock = (url, extra = {}) =>
   check("弹窗文案不再宣称建窗会切屏（实测已经不会了）", !/建的那一下[^）]*切一次屏/.test(html));
   // 扩展重载后组会在列表里多待一会儿等原主来认（RECLAIM_GRACE_MS）。跟真·没人管的
   // 「遗留」用同一个词的话，用户看到的就是「遗留组怎么变多了」
-  check("待认领的组和遗留组在弹窗里分得开", /reclaimable\s*\?\s*"待认领"\s*:\s*"遗留"/.test(js));
+  check("待认领的组和遗留组在弹窗里分得开", /reclaimable\s*\?\s*L\("待认领",\s*"Reclaiming"\)\s*:\s*L\("遗留",\s*"Orphan"\)/.test(js));
   // 弹窗按会话分组画卡片。状态在标签条上是靠组颜色表达的（0.41.0 起不再用 emoji
   // 前缀），弹窗跟着走：卡片头那个色点取的就是 SW 回报的组色
   check("弹窗按会话分组", /t\.session/.test(js) && /groups/.test(js));
@@ -13440,7 +13456,7 @@ const framePageMock = (url, extra = {}) =>
   check("接管按钮带 tooltip", /rel\.title\s*=/.test(js) && /go\.title\s*=/.test(js) && /back\.title\s*=/.test(js));
   check(
     "全局操作按钮带 tooltip（图标按钮全靠悬浮说明）",
-    /id="release" class="icon-btn"[^>]*\n?\s*title="/.test(html) && /id="closeall" class="danger" title="/.test(html) && /id="reload" class="icon-btn"[^>]*\n?\s*title="/.test(html)
+    /id="release"[^>]*\btitle="/.test(html) && /id="closeall"[^>]*\btitle="/.test(html) && /id="reload"[^>]*\btitle="/.test(html)
   );
   // Windows 已经支持（注册表 + 命名管道 + .bat，见 windows-support 分支），
   // 「装了也不会工作」的拦截提示必须整个消失——留着半句都会让 Windows 用户
@@ -20312,16 +20328,27 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
           select() {},
           matches(sel) {
             const s = String(sel).trim();
-            if (s.startsWith("#")) return node.id === s.slice(1);
-            if (s.startsWith(".")) return classes.has(s.slice(1));
             if (s.includes("[")) {
-              const m = /^([a-z0-9]*)?\[([^=\]]+)(?:=["']?([^"'\]]+)["']?)?\]$/i.exec(s);
+              const m = /^([a-z0-9]*)?((?:[#.][\w-]+|\[[^\]]*\])+)$/i.exec(s);
               if (m) {
                 if (m[1] && node.tagName.toLowerCase() !== m[1].toLowerCase()) return false;
-                const val = m[2] === "type" ? node.type : m[2] === "name" ? node.name : node.getAttribute(m[2]);
-                return m[3] === undefined ? val != null : String(val) === m[3];
+                for (const idSel of m[2].match(/#[\w-]+/g) || []) {
+                  if (node.id !== idSel.slice(1)) return false;
+                }
+                for (const clsSel of m[2].match(/\.[\w-]+/g) || []) {
+                  if (!classes.has(clsSel.slice(1))) return false;
+                }
+                for (const a of m[2].match(/\[[^\]]*\]/g) || []) {
+                  const am = /^\[([^=\]]+)(?:=["']?([^"'\]]+)["']?)?\]$/i.exec(a);
+                  if (!am) return false;
+                  const val = am[1] === "type" ? node.type : am[1] === "name" ? node.name : node.getAttribute(am[1]);
+                  if (am[2] === undefined ? val == null : String(val) !== am[2]) return false;
+                }
+                return true;
               }
             }
+            if (s.startsWith("#")) return node.id === s.slice(1);
+            if (s.startsWith(".")) return classes.has(s.slice(1));
             return node.tagName.toLowerCase() === s.toLowerCase();
           },
           querySelectorAll(sel) {
@@ -20357,13 +20384,14 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
       };
 
       const body = mkNode("body");
-      // 扫描 popup.html 中所有带 id 的元素（含 hidden 属性与 input type/value）
+      // 扫描 html 中所有带 id 或 data-zh / data-title-zh / data-aria-zh / data-ph-zh / data-href-zh 的元素
       for (const m of html.matchAll(/<([a-z][a-z0-9-]*)\b([^>]*)>/gi)) {
         const tag = m[1];
         const attrStr = m[2] || "";
         const idM = /\bid="([^"]+)"/.exec(attrStr);
-        if (!idM) continue;
-        const n = mkNode(tag, idM[1]);
+        const hasI18nAttr = /\bdata-(?:zh|title-zh|aria-zh|ph-zh|href-zh)=/.test(attrStr);
+        if (!idM && !hasI18nAttr) continue;
+        const n = mkNode(tag, idM ? idM[1] : "");
         const clsM = /\bclass="([^"]+)"/.exec(attrStr);
         if (clsM) n.className = clsM[1];
         if (/\bhidden\b/.test(attrStr)) n.hidden = true;
@@ -20371,6 +20399,9 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
         if (titleM) n.title = titleM[1];
         const typeM = /\btype="([^"]+)"/.exec(attrStr);
         if (typeM) n.type = typeM[1];
+        for (const am of attrStr.matchAll(/\b(data-[a-z0-9-]+)="([^"]*)"/gi)) {
+          n.setAttribute(am[1], am[2].replace(/&amp;/g, "&").replace(/&quot;/g, '"'));
+        }
         body.append(n);
       }
       // 给 #profile 挂入两个单选框，满足 popup.js cfgShow
@@ -20385,6 +20416,9 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
         }
       }
       const doc = {
+        documentElement: { lang: "" },
+        title: "",
+        readyState: "complete",
         body,
         getElementById: (id) => byId.get(id) || null,
         createElement: (tag) => mkNode(tag),
@@ -20395,9 +20429,15 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
       return { doc, byId, innerHtmlWrites, allNodes };
     }
 
-    async function runPopupWithStatus(statusPayload) {
+    const i18nJs = fs.readFileSync(path.join(ROOT, "extension", "i18n.js"), "utf8");
+
+    async function runPopupWithStatus(statusPayload, opts = {}) {
       const { doc, byId, innerHtmlWrites, allNodes } = buildPopupDom(popupHtml);
       const sentMsgs = [];
+      const copied = [];
+      const localStore = opts.savedLang ? { stagefinch_lang: opts.savedLang } : {};
+      const storageListeners = [];
+      const observers = [];
       let statusCb = null;
       const sandbox = {
         document: doc,
@@ -20420,16 +20460,36 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
         setInterval: () => 0,
         clearInterval: () => {},
         MutationObserver: class {
-          constructor(cb) { this._cb = cb; }
+          constructor(cb) { this._cb = cb; observers.push(this); }
           observe() {}
           disconnect() {}
         },
-        navigator: { clipboard: { writeText: async () => {} } },
-        aicUpdateCheck: { check: async () => ({ latest: null, hasUpdate: false, channel: "unpacked" }) },
+        navigator: {
+          language: opts.lang || "zh-CN",
+          clipboard: { writeText: async (txt) => { copied.push(txt); } },
+        },
+        aicUpdateCheck: { check: async () => opts.updateRes || { latest: null, hasUpdate: false, channel: "unpacked" } },
         chrome: {
+          storage: {
+            local: {
+              get: async (k) => (typeof k === "string" ? { [k]: localStore[k] } : { ...localStore }),
+              set: async (obj) => {
+                const changes = {};
+                for (const [k, v] of Object.entries(obj || {})) {
+                  changes[k] = { oldValue: localStore[k], newValue: v };
+                  localStore[k] = v;
+                }
+                for (const fn of storageListeners) fn(changes, "local");
+              },
+            },
+            onChanged: {
+              addListener: (fn) => storageListeners.push(fn),
+            },
+          },
           runtime: {
+            id: opts.extId || "menddiogpdbejmgoeikokenecambioml",
             lastError: undefined,
-            getManifest: () => ({ version: "0.64.0" }),
+            getManifest: () => ({ version: "0.65.0" }),
             sendMessage: (msg, cb) => {
               sentMsgs.push(msg);
               if (msg.type === "popup-status") {
@@ -20453,9 +20513,11 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
       sandbox.window = sandbox;
       sandbox.globalThis = sandbox;
       const ctx = vm.createContext(sandbox);
-      vm.runInContext(popupJs + "\n;\n" + popupUiJs, ctx, { filename: "popup-bundle.js" });
+      vm.runInContext(i18nJs + "\n;\n" + popupJs + "\n;\n" + popupUiJs, ctx, { filename: "popup-bundle.js" });
       await new Promise((r) => setTimeout(r, 30));
-      return { doc, byId, innerHtmlWrites, allNodes, sentMsgs, sandbox };
+      const flushObservers = () => { for (const o of observers) o._cb(); };
+      flushObservers();
+      return { doc, byId, innerHtmlWrites, allNodes, sentMsgs, copied, localStore, flushObservers, sandbox };
     }
 
     // (a) 单配置模式：#prof-strip 与 #prof-drawer 保持隐藏，零视觉膨胀
@@ -20555,6 +20617,479 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
       profBlocks.length > 0 && rawColorLeaks.length === 0,
       JSON.stringify(rawColorLeaks)
     );
+    // --- 5. 双语 i18n、弹窗离线恢复卡片、popup-ui data-task-count（零中文泄漏）
+    const CJK_RE = /[\u4e00-\u9fff]/;
+    const CANON_EN_PROMPT =
+      "Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it.";
+    const CANON_ZH_PROMPT =
+      "帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。";
+
+    // (a) EN 已连接（1 活跃会话 2 页 + 1 待认领孤儿组 1 页）：popup-ui.js 走 data-task-count 渲染 #tabcount，EN 零中文泄漏
+    const enConn = await runPopupWithStatus(
+      {
+        connected: true,
+        nativeInstalled: true,
+        version: "0.65.0",
+        sessions: [
+          { session: "s1", tabId: 101, title: "Docs", url: "https://example.com/a", label: "Research", color: "blue", state: "working", agent: "Claude Code", agentSurface: "app" },
+          { session: "s1", tabId: 102, title: "Pricing", url: "https://example.com/b", label: "Research", color: "blue", state: "working", agent: "Claude Code", agentSurface: "app" },
+        ],
+        orphans: [
+          { groupId: 50, title: "Old Task", color: "grey", reclaimable: true, tabs: [{ tabId: 103, title: "Old Tab", url: "https://example.com/old" }] },
+        ],
+        selfProfile: { profileId: "p_en000001", label: "", note: "", browser: "Chrome 152", isDefault: false, shareHostHints: true },
+        cluster: { defaultProfileId: null, defaultOnline: false, offlineDefault: null, shareHostHints: true, profiles: [] },
+      },
+      { lang: "en-US" }
+    );
+    const enLeakNodes = enConn.allNodes
+      .filter((n) => n.id !== "langToggle" && n.tagName !== "BODY")
+      .filter((n) => CJK_RE.test(String(n.textContent || "")) || CJK_RE.test(String(n.title || "")))
+      .map((n) => ({ id: n.id, tag: n.tagName, text: String(n.textContent || "").slice(0, 40), title: String(n.title || "").slice(0, 40) }));
+    check(
+      "EN 弹窗已连接：#state 为英文、#tabcount 经 data-task-count 算出 '2' 且零中文泄漏",
+      enConn.byId.get("state")?.textContent === "Connected to agent" &&
+        enConn.byId.get("tabcount")?.textContent === "2" &&
+        enConn.byId.get("summary")?.textContent === "3 tabs · 2 tasks" &&
+        enLeakNodes.length === 0,
+      JSON.stringify({
+        state: enConn.byId.get("state")?.textContent,
+        tabcount: enConn.byId.get("tabcount")?.textContent,
+        summary: enConn.byId.get("summary")?.textContent,
+        leaks: enLeakNodes.slice(0, 5),
+      })
+    );
+
+    // (b) EN 断开但本机桥接已就绪（nativeInstalled: true, lastDisconnect: null）→ 展示 #native-ready-card + 复制英文双兜底提示词
+    const enReady = await runPopupWithStatus(
+      { connected: false, nativeInstalled: true, lastDisconnect: null, version: "0.65.0", sessions: [], orphans: [] },
+      { lang: "en-US" }
+    );
+    const readyCard = enReady.byId.get("target")?.querySelector("#native-ready-card");
+    const readyCopyBtn = readyCard?.querySelector("button");
+    if (readyCopyBtn) readyCopyBtn.click();
+    await new Promise((r) => setTimeout(r, 15));
+    check(
+      "EN 弹窗 nativeInstalled 就绪态：展示 #native-ready-card、零中文且一键复制规范 EN 双兜底提示词",
+      enReady.byId.get("state")?.textContent === "Bridge ready (waiting for AI client)" &&
+        !!readyCard &&
+        !CJK_RE.test(readyCard.textContent) &&
+        enReady.copied[0] === CANON_EN_PROMPT,
+      JSON.stringify({ state: enReady.byId.get("state")?.textContent, card: readyCard?.textContent?.slice(0, 120), copied: enReady.copied[0] })
+    );
+
+    // (c) EN 断开诊断：not-found / forbidden / exited 全部渲染英文恢复卡片、零中文且可复制 install 命令与 Agent 提示词
+    for (const [code, raw] of [
+      ["not-found", "Specified native messaging host not found."],
+      ["forbidden", "Access to the specified native messaging host is forbidden."],
+      ["exited", "Native host has exited."],
+    ]) {
+      const run = await runPopupWithStatus(
+        {
+          connected: false,
+          nativeInstalled: false,
+          lastDisconnect: { code, myId: "menddiogpdbejmgoeikokenecambioml", raw, why: "中文回退不应出现", fix: "中文修复不应出现" },
+          version: "0.65.0",
+          sessions: [],
+          orphans: [],
+        },
+        { lang: "en-US" }
+      );
+      const targetTxt = String(run.byId.get("target")?.textContent || "");
+      const btns = run.byId.get("target")?.querySelectorAll("button") || [];
+      for (const b of btns) b.click();
+      await new Promise((r) => setTimeout(r, 15));
+      const hasIdCheck = code !== "forbidden" || targetTxt.includes("menddiogpdbejmgoeikokenecambioml");
+      check(
+        `EN 弹窗断开诊断 (${code})：全英文无中文泄漏、复制 npx -y stagefinch@latest install 与 EN 双兜底提示词`,
+        !CJK_RE.test(targetTxt) &&
+          hasIdCheck &&
+          run.copied.includes("npx -y stagefinch@latest install") &&
+          run.copied.includes(CANON_EN_PROMPT),
+        JSON.stringify({ targetTxt: targetTxt.slice(0, 160), copied: run.copied })
+      );
+    }
+
+    // (d) ZH 切换 EN 持久化：点 #langToggle 写入 stagefinch_lang="en" 并实时重绘；带 savedLang="en" 启动时覆盖 zh-CN 系统语言
+    const zhToggle = await runPopupWithStatus(
+      { connected: false, nativeInstalled: true, lastDisconnect: null, version: "0.65.0", sessions: [], orphans: [] },
+      { lang: "zh-CN" }
+    );
+    const zhBefore = zhToggle.byId.get("state")?.textContent;
+    zhToggle.byId.get("langToggle")?.click();
+    await new Promise((r) => setTimeout(r, 20));
+    const zhAfter = zhToggle.byId.get("state")?.textContent;
+    const savedOverride = await runPopupWithStatus(
+      { connected: true, nativeInstalled: true, version: "0.65.0", sessions: [], orphans: [] },
+      { lang: "zh-CN", savedLang: "en" }
+    );
+    check(
+      "弹窗语言切换持久化：点击 #langToggle 落盘 stagefinch_lang 并立即重绘，重启读取持久化偏好",
+      zhBefore === "本机桥接就绪（等待 AI 客户端）" &&
+        zhToggle.localStore.stagefinch_lang === "en" &&
+        zhAfter === "Bridge ready (waiting for AI client)" &&
+        savedOverride.byId.get("state")?.textContent === "Connected to agent",
+      JSON.stringify({ zhBefore, zhAfter, stored: zhToggle.localStore.stagefinch_lang, savedOverride: savedOverride.byId.get("state")?.textContent })
+    );
+
+    // --- 6. welcome.js + i18n.js 可执行 VM 测试（EN/ZH 双兜底提示词、Step 2 dial:true 探针）
+    {
+      const welcomeHtml = fs.readFileSync(path.join(ROOT, "extension", "welcome.html"), "utf8");
+      const welcomeJs = fs.readFileSync(path.join(ROOT, "extension", "welcome.js"), "utf8");
+      const runWelcome = async (lang) => {
+        const { doc, byId, allNodes } = buildPopupDom(welcomeHtml);
+        const sent = [];
+        const localStore = {};
+        const sandbox = {
+          document: doc,
+          console,
+          URL,
+          Map,
+          Set,
+          Array,
+          Object,
+          String,
+          Number,
+          Boolean,
+          Date,
+          Math,
+          RegExp,
+          JSON,
+          Promise,
+          setTimeout: () => 0,
+          clearTimeout: () => {},
+          setInterval: () => 0,
+          clearInterval: () => {},
+          navigator: { language: lang, clipboard: { writeText: async () => {} } },
+          chrome: {
+            storage: {
+              local: {
+                get: async () => ({ ...localStore }),
+                set: async (o) => Object.assign(localStore, o),
+              },
+              onChanged: { addListener: () => {} },
+            },
+            action: { getUserSettings: async () => ({ isOnToolbar: true }) },
+            runtime: {
+              lastError: undefined,
+              sendMessage: (msg, cb) => {
+                sent.push(msg);
+                if (msg.type === "popup-status") cb?.({ connected: false, nativeInstalled: false, sawCall: false });
+              },
+            },
+          },
+        };
+        sandbox.window = sandbox;
+        sandbox.globalThis = sandbox;
+        const ctx = vm.createContext(sandbox);
+        vm.runInContext(i18nJs + "\n;\n" + welcomeJs, ctx, { filename: "welcome-bundle.js" });
+        await new Promise((r) => setTimeout(r, 30));
+        // Step 2 就位后主动触发一次 pollBridge（点 nav2 后再调用 pollBridge）
+        byId.get("nav2")?.click();
+        vm.runInContext("pollBridge()", ctx);
+        await new Promise((r) => setTimeout(r, 20));
+        return { byId, allNodes, sent, localStore };
+      };
+      const wEn = await runWelcome("en-US");
+      const wZh = await runWelcome("zh-CN");
+      const wEnLeaks = wEn.allNodes
+        .filter((n) => n.id && n.id !== "langToggle")
+        .filter((n) => CJK_RE.test(String(n.textContent || "")))
+        .map((n) => `${n.id}:${String(n.textContent || "").slice(0, 30)}`);
+      check(
+        "welcome.js EN/ZH 统一双兜底提示词、npx -y stagefinch@latest install，且 EN 零中文泄漏",
+        wEn.byId.get("agentCmd")?.textContent === CANON_EN_PROMPT &&
+          wZh.byId.get("agentCmd")?.textContent === CANON_ZH_PROMPT &&
+          wEn.byId.get("cliCmd")?.textContent === "npx -y stagefinch@latest install" &&
+          wEnLeaks.length === 0,
+        JSON.stringify({ enCmd: wEn.byId.get("agentCmd")?.textContent?.slice(0, 60), leaks: wEnLeaks })
+      );
+      check(
+        "welcome.js 在 Step 2 未连接时发送 { type: 'popup-status', dial: true } 主动探活",
+        wEn.sent.some((m) => m.type === "popup-status" && m.dial === true),
+        JSON.stringify(wEn.sent)
+      );
+    }
+
+    // --- 7. about.js + about-toc.js + i18n.js 可执行 VM 测试（data-connected 驱动状态胶囊，不依赖中文「已连接」）
+    {
+      const aboutHtml = fs.readFileSync(path.join(ROOT, "extension", "about.html"), "utf8");
+      const aboutJs = fs.readFileSync(path.join(ROOT, "extension", "about.js"), "utf8");
+      const aboutTocJs = fs.readFileSync(path.join(ROOT, "extension", "about-toc.js"), "utf8");
+      const runAbout = async (connected) => {
+        const { doc, byId } = buildPopupDom(aboutHtml);
+        const pill = doc.createElement("span");
+        pill.className = "pill state";
+        const stateEl = byId.get("state");
+        stateEl.closest = () => pill;
+        const obsList = [];
+        const sandbox = {
+          document: doc,
+          console,
+          URL,
+          Map,
+          Set,
+          Array,
+          Object,
+          String,
+          Number,
+          Boolean,
+          Date,
+          Math,
+          RegExp,
+          JSON,
+          Promise,
+          IntersectionObserver: class { observe() {} },
+          MutationObserver: class {
+            constructor(cb) { this._cb = cb; obsList.push(this); }
+            observe() {}
+          },
+          navigator: { language: "en-US" },
+          aicUpdateCheck: { check: async () => ({ latest: "0.65.0", hasUpdate: false, channel: "store" }) },
+          chrome: {
+            storage: { local: { get: async () => ({}), set: async () => {} }, onChanged: { addListener: () => {} } },
+            runtime: {
+              id: "menddiogpdbejmgoeikokenecambioml",
+              lastError: undefined,
+              getManifest: () => ({ version: "0.65.0" }),
+              sendMessage: (msg, cb) => cb?.({ connected, nativeInstalled: connected }),
+            },
+          },
+        };
+        sandbox.window = sandbox;
+        sandbox.globalThis = sandbox;
+        const ctx = vm.createContext(sandbox);
+        vm.runInContext(i18nJs + "\n;\n" + aboutJs + "\n;\n" + aboutTocJs, ctx, { filename: "about-bundle.js" });
+        await new Promise((r) => setTimeout(r, 30));
+        for (const o of obsList) o._cb();
+        return { stateEl, pill, updateEl: byId.get("updateLine") };
+      };
+      const aOn = await runAbout(true);
+      const aOff = await runAbout(false);
+      check(
+        "about.js + about-toc.js 英文态：通过 data-connected='1'/'0' 切换绿色胶囊，零中文依赖且零中文泄漏",
+        aOn.stateEl.textContent === "Connected to agent" &&
+          aOn.stateEl.getAttribute("data-connected") === "1" &&
+          aOn.pill.classList.contains("state") &&
+          aOff.stateEl.getAttribute("data-connected") === "0" &&
+          !aOff.pill.classList.contains("state") &&
+          !CJK_RE.test(aOn.updateEl.textContent) &&
+          !CJK_RE.test(aOff.stateEl.textContent),
+        JSON.stringify({
+          onText: aOn.stateEl.textContent,
+          onDc: aOn.stateEl.getAttribute("data-connected"),
+          onCls: aOn.pill.className,
+          offCls: aOff.pill.className,
+          upd: aOn.updateEl.textContent,
+        })
+      );
+
+      // agent-window.html 静态守卫：声明式 auto-boot、零内联脚本、双语属性完整
+      const awHtml = fs.readFileSync(path.join(ROOT, "extension", "agent-window.html"), "utf8");
+      check(
+        "agent-window.html 接入 i18n.js 声明式双语（无内联 script、含 langToggle 与 data-en）",
+        /data-i18n-auto="1"/.test(awHtml) &&
+          /<script src="i18n\.js"><\/script>/.test(awHtml) &&
+          /id="langToggle"/.test(awHtml) &&
+          !/<script(?:\s+[^>]*)?>[\s\S]*?\S[\s\S]*?<\/script>/i.test(awHtml),
+        "agent-window.html i18n guard"
+      );
+    }
+
+    // --- 8. injected-cursor.js 护盾提示条双语本地化（EN 零中文，仍满足零闭包/零导入）
+    {
+      const { cursorAgent } = await import(pathToFileURL(path.join(ROOT, "extension", "sw", "injected-cursor.js")).href);
+      const runShield = (lang) => {
+        const winListeners = {};
+        const els = new Map();
+        const mkEl = (tag) => {
+          const e = {
+            tagName: String(tag).toUpperCase(),
+            id: "",
+            className: "",
+            textContent: "",
+            style: { setProperty() {} },
+            dataset: {},
+            offsetWidth: 0,
+            _children: [],
+            setAttribute() {},
+            append(...xs) { this._children.push(...xs); },
+            appendChild(x) { this._children.push(x); return x; },
+            remove() {},
+            attachShadow() {
+              const sh = { className: "sh", textContent: "", offsetWidth: 0, style: { setProperty() {} } };
+              const g = { className: "g on", offsetWidth: 0, style: { setProperty() {} } };
+              const sr = {
+                innerHTML: "",
+                _sh: sh,
+                _g: g,
+                querySelector(sel) {
+                  if (sel === ".sh") return sh;
+                  if (sel === ".g") return g;
+                  if (sel === ".w") return { style: { setProperty() {} }, className: "w", offsetWidth: 0 };
+                  if (sel === ".t") return { textContent: "" };
+                  return null;
+                },
+                appendChild() {},
+              };
+              e.shadowRoot = sr;
+              return sr;
+            },
+          };
+          return e;
+        };
+        const root = mkEl("html");
+        const origAppend = root.appendChild.bind(root);
+        root.appendChild = (x) => { if (x.id) els.set(x.id, x); return origAppend(x); };
+        const doc = {
+          documentElement: root,
+          getElementById: (id) => els.get(id) || null,
+          createElement: (tag) => mkEl(tag),
+          createElementNS: (_ns, tag) => mkEl(tag),
+        };
+        const ctx = vm.createContext({
+          document: doc,
+          navigator: { language: lang },
+          Date, Math, Number, String, Object, Array,
+          setTimeout: () => 0,
+          clearTimeout: () => {},
+          addEventListener: (t, fn) => { (winListeners[t] = winListeners[t] || []).push(fn); },
+          removeEventListener: () => {},
+        });
+        ctx.window = ctx;
+        ctx.globalThis = ctx;
+        vm.runInContext(`(${String(cursorAgent)})("glow", { color: "blue" })`, ctx);
+        for (const fn of winListeners.click || []) {
+          fn({ type: "click", isTrusted: true, preventDefault() {}, stopImmediatePropagation() {} });
+        }
+        return els.get("__aic_cursor__")?.shadowRoot?._sh?.textContent || "";
+      };
+      const enToast = runShield("en-US");
+      const zhToast = runShield("zh-CN");
+      check(
+        "injected-cursor.js 护盾提示条按 navigator.language 切换 EN/ZH（EN 零中文）",
+        enToast.includes("Take over") && !CJK_RE.test(enToast) && zhToast.includes("手动接管"),
+        JSON.stringify({ enToast, zhToast })
+      );
+    }
+
+    // --- 9. SW popup-status { dial: true } 节流、不误报 connected:true、被动探测不推高退避档位
+    {
+      const calls = [];
+      const ports = [];
+      const st = freshState();
+      const ch = makeChrome(st);
+      const origConnect = ch.runtime.connectNative;
+      ch.runtime.connectNative = (name) => {
+        calls.push(name);
+        const p = origConnect(name);
+        ports.push(p);
+        return p;
+      };
+      loadSw(st, ch);
+      const tick = () => new Promise((r) => setTimeout(r, 20));
+      await tick();
+      // 模拟初始连接报 not-found（主名 + 旧名回落各 1 次 → S.port = null, dialFails = 1）
+      ch.runtime.lastError = { message: "Specified native messaging host not found." };
+      ports[0].onDisconnect._fire();
+      ports[1].onDisconnect._fire();
+      ch.runtime.lastError = undefined;
+      await tick();
+      const failsBefore = st.storage["aic-dial-fails"];
+      const callsBefore = calls.length;
+
+      // 无 dial:true 的普通 popup-status 不主动拨号
+      let plainRes = null;
+      ch.runtime.onMessage._fire({ type: "popup-status" }, {}, (r) => (plainRes = r));
+      await tick();
+      const callsAfterPlain = calls.length;
+
+      // 带 dial:true：立即回 connected:false（不误闪已连接），并触发一次 passiveProbe 拨号
+      let dialRes = null;
+      ch.runtime.onMessage._fire({ type: "popup-status", dial: true }, {}, (r) => (dialRes = r));
+      await tick();
+      const callsAfterDial = calls.length;
+
+      // 被动探活连接立刻断开 → 不得推高 aic-dial-fails
+      ch.runtime.lastError = { message: "Specified native messaging host not found." };
+      const probeStart = ports.length - 1;
+      ports[probeStart].onDisconnect._fire();
+      if (ports.length > probeStart + 1) ports[probeStart + 1].onDisconnect._fire();
+      ch.runtime.lastError = undefined;
+      await tick();
+      const failsAfterProbe = st.storage["aic-dial-fails"];
+
+      // 3 秒内再次 dial:true 被节流，不再触发 connectNative
+      const callsBeforeThrottle = calls.length;
+      ch.runtime.onMessage._fire({ type: "popup-status", dial: true }, {}, () => {});
+      await tick();
+      const callsAfterThrottle = calls.length;
+
+      check(
+        "popup-status dial:true：先回真实 disconnected 状态、触发单次被动探活、3s 内节流且不推进退避档位",
+        plainRes?.connected === false &&
+          callsAfterPlain === callsBefore &&
+          dialRes?.connected === false &&
+          dialRes?.nativeInstalled === false &&
+          callsAfterDial === callsBefore + 1 &&
+          failsAfterProbe === failsBefore &&
+          callsAfterThrottle === callsBeforeThrottle,
+        JSON.stringify({ plainRes: plainRes?.connected, dialRes: { c: dialRes?.connected, n: dialRes?.nativeInstalled }, callsBefore, callsAfterPlain, callsAfterDial, failsBefore, failsAfterProbe, callsBeforeThrottle, callsAfterThrottle })
+      );
+    }
+
+    // --- 10. native-host/host.mjs 在 bridge.sock 缺失时主动推送 agent-link:false（根治假阳性「已连接」）
+    {
+      const tmpHostDir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-host-"));
+      const missingSock = path.join(tmpHostDir, "missing.sock");
+      try {
+        const frames = await new Promise((resolve) => {
+          const out = [];
+          let buf = Buffer.alloc(0);
+          const child = spawn(process.execPath, [path.join(ROOT, "native-host", "host.mjs")], {
+            env: {
+              ...process.env,
+              HOME: tmpHostDir,
+              USERPROFILE: tmpHostDir,
+              STAGEFINCH_SOCK: missingSock,
+            },
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          const done = () => {
+            clearTimeout(timer);
+            try { child.stdin.end(); } catch {}
+            try { child.kill(); } catch {}
+            resolve(out);
+          };
+          const timer = setTimeout(done, 1500);
+          child.stdout.on("data", (chunk) => {
+            buf = Buffer.concat([buf, chunk]);
+            while (buf.length >= 4) {
+              const len = buf.readUInt32LE(0);
+              if (buf.length < 4 + len) break;
+              const body = buf.subarray(4, 4 + len).toString("utf8");
+              buf = buf.subarray(4 + len);
+              try {
+                const msg = JSON.parse(body);
+                out.push(msg);
+                if (msg.type === "agent-link") {
+                  done();
+                  return;
+                }
+              } catch {}
+            }
+          });
+          child.on("exit", done);
+        });
+        check(
+          "native-host/host.mjs 缺少 bridge.sock 时立即推送 { type: 'agent-link', up: false }",
+          frames.some((m) => m.type === "agent-link" && m.up === false),
+          JSON.stringify(frames)
+        );
+      } finally {
+        fs.rmSync(tmpHostDir, { recursive: true, force: true });
+      }
+    }
   }
 
   // --- 4. 4 语言 i18n（en / zh_CN / zh_TW / ja）键集、占位符与 CWS 长度 / Yellow Argon 守卫

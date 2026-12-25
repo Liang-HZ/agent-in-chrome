@@ -38,6 +38,8 @@ import {
   BRIDGE_GRACE_MS as CDP_BRIDGE_GRACE_MS,
   LAUNCH_MODE as CDP_LAUNCH,
 } from "./cdp/browser-launch.mjs";
+import { isZh } from "./i18n.mjs";
+import { diagnoseBridgeOffline } from "./bridge-diag.mjs";
 
 // ------------------------------------------------------------------- 桥接层
 //
@@ -556,7 +558,9 @@ function createBridgeRuntime({
   function formatBootedAt(at) {
     if (typeof at !== "number" || !Number.isFinite(at)) return null;
     const mins = Math.max(0, Math.round((Date.now() - at) / 60000));
-    return `${new Date(at).toLocaleString()}（${mins} 分钟前加载）`;
+    return isZh()
+      ? `${new Date(at).toLocaleString()}（${mins} 分钟前加载）`
+      : `${new Date(at).toLocaleString()} (loaded ${mins}m ago)`;
   }
 
   /** 所有已就绪可路由的在线 host（剔除已断开与正在冲突探测中的连接） */
@@ -774,19 +778,26 @@ function createBridgeRuntime({
     const lbl = effectiveLabel(h, cpCfg);
     const note = effectiveNote(h, cpCfg);
     const isDef = cpCfg.defaultId === pid;
-    const parts = [`${lbl || "未命名"} (${pid})`];
-    if (isDef) parts.push("[默认]");
+    const zh = isZh();
+    const parts = [`${lbl || (zh ? "未命名" : "Unnamed")} (${pid})`];
+    if (isDef) parts.push(zh ? "[默认]" : "[default]");
     if (h.meta.browser) parts.push(h.meta.browser);
-    if (note) parts.push(`备注: ${note}`);
-    parts.push(`${h.meta.openTabCount ?? 0} 页 / ${h.meta.activeSessions ?? 0} 任务`);
+    if (note) parts.push(zh ? `备注: ${note}` : `note: ${note}`);
+    parts.push(
+      zh
+        ? `${h.meta.openTabCount ?? 0} 页 / ${h.meta.activeSessions ?? 0} 任务`
+        : `${h.meta.openTabCount ?? 0} tabs / ${h.meta.activeSessions ?? 0} tasks`
+    );
     if (includeOpenHosts && h.meta.openHosts?.length) {
-      parts.push(`已开域名: ${h.meta.openHosts.map((x) => `${x.host}(${x.count})`).join(", ")}`);
+      parts.push(
+        `${zh ? "已开域名" : "open hosts"}: ${h.meta.openHosts.map((x) => `${x.host}(${x.count})`).join(", ")}`
+      );
     }
     return `  - ${parts.join(" · ")}`;
   }
 
   function formatOnlineList(online, cpCfg) {
-    if (!online.length) return "（当前无在线配置文件）";
+    if (!online.length) return isZh() ? "（当前无在线配置文件）" : "(no online profiles)";
     const includeOpenHosts = online.length >= 2 && cpCfg.shareHostHints !== false;
     return online.map((h) => formatCandidateLine(h, cpCfg, includeOpenHosts)).join("\n");
   }
@@ -803,20 +814,23 @@ function createBridgeRuntime({
 
   function resolveProfileSpecifier(spec, online, cpCfg) {
     const s = String(spec || "").trim();
-    if (!s) return { ok: false, code: "PROFILE_OFFLINE", wantId: s, reason: "空配置文件标识" };
+    if (!s) return { ok: false, code: "PROFILE_OFFLINE", wantId: s, reason: isZh() ? "空配置文件标识" : "empty profile specifier" };
     const byId = online.find((h) => effectiveHostId(h) === s);
     if (byId) return { ok: true, host: byId };
     const lower = s.toLowerCase();
     const byLabel = online.filter((h) => effectiveLabel(h, cpCfg).trim().toLowerCase() === lower);
     if (byLabel.length === 1) return { ok: true, host: byLabel[0] };
     if (byLabel.length > 1) {
-      const list = byLabel.map((h) => `${effectiveLabel(h, cpCfg)} (${effectiveHostId(h)})`).join("、");
+      const zh = isZh();
+      const list = byLabel.map((h) => `${effectiveLabel(h, cpCfg)} (${effectiveHostId(h)})`).join(zh ? "、" : ", ");
       return {
         ok: false,
         code: "PROFILE_AMBIGUOUS",
-        message:
-          `PROFILE_AMBIGUOUS: 配置文件名称「${s}」对应了 ${byLabel.length} 个在线配置文件（${list}），什么都没做。` +
-          `请改传具体的 profileId。\n当前在线配置文件：\n${formatOnlineList(online, cpCfg)}`,
+        message: zh
+          ? `PROFILE_AMBIGUOUS: 配置文件名称「${s}」对应了 ${byLabel.length} 个在线配置文件（${list}），什么都没做。` +
+              `请改传具体的 profileId。\n当前在线配置文件：\n${formatOnlineList(online, cpCfg)}`
+          : `PROFILE_AMBIGUOUS: profile label "${s}" matches ${byLabel.length} online profiles (${list}); nothing was executed. ` +
+              `Pass an explicit profileId instead.\nOnline profiles:\n${formatOnlineList(online, cpCfg)}`,
       };
     }
     const cfgId = lookupConfigLabelToId(s, cpCfg) || s;
@@ -836,7 +850,9 @@ function createBridgeRuntime({
       return {
         action: "error",
         code: "INVALID_TAB_ID",
-        message: `参数 tabId 无效（收到 ${JSON.stringify(rawTabArg)}），应为数字或 <profileId>:<tabId>。`,
+        message: isZh()
+          ? `参数 tabId 无效（收到 ${JSON.stringify(rawTabArg)}），应为数字或 <profileId>:<tabId>。`
+          : `Invalid tabId (${JSON.stringify(rawTabArg)}): expected a number or <profileId>:<tabId>.`,
       };
     }
 
@@ -850,15 +866,19 @@ function createBridgeRuntime({
     }
 
     const offlineFail = (wantId, wantRaw, prefix) => {
+      const zh = isZh();
       const label = cpCfg.profiles[wantId]?.label || recentlyDisconnected.get(wantId)?.label || "";
-      const display = label && label !== wantId ? `「${label}」(${wantId})` : String(wantRaw || wantId);
+      const display = label && label !== wantId ? (zh ? `「${label}」(${wantId})` : `"${label}" (${wantId})`) : String(wantRaw || wantId);
       return {
         action: "error",
         code: prefix,
-        message:
-          `${prefix}: 目标 Chrome 配置文件 ${display} 当前不在线，已拒绝执行（绝不静默切换到其他账号/配置文件）。\n` +
-          `当前在线配置文件：\n${formatOnlineList(online, cpCfg)}\n` +
-          `请向用户确认：重新打开该配置文件，或显式指定 profile 参数切换到其他在线配置文件。`,
+        message: zh
+          ? `${prefix}: 目标 Chrome 配置文件 ${display} 当前不在线，已拒绝执行（绝不静默切换到其他账号/配置文件）。\n` +
+              `当前在线配置文件：\n${formatOnlineList(online, cpCfg)}\n` +
+              `请向用户确认：重新打开该配置文件，或显式指定 profile 参数切换到其他在线配置文件。`
+          : `${prefix}: target Chrome profile ${display} is currently offline; execution refused (never silently switching to another account/profile).\n` +
+              `Online profiles:\n${formatOnlineList(online, cpCfg)}\n` +
+              `Ask the user whether to reopen that profile or explicitly pass the \`profile\` parameter for another online profile.`,
       };
     };
 
@@ -872,8 +892,9 @@ function createBridgeRuntime({
           return {
             action: "error",
             code: "PROFILE_CONFLICT",
-            message:
-              `PROFILE_CONFLICT: tabId "${rawTabArg}" 属于配置文件 ${tabPid}，与显式参数 profile="${explicitProfile}" 冲突，什么都没做。`,
+            message: isZh()
+              ? `PROFILE_CONFLICT: tabId "${rawTabArg}" 属于配置文件 ${tabPid}，与显式参数 profile="${explicitProfile}" 冲突，什么都没做。`
+              : `PROFILE_CONFLICT: tabId "${rawTabArg}" belongs to profile ${tabPid}, conflicting with explicit profile="${explicitProfile}"; nothing was executed.`,
           };
         }
       }
@@ -946,7 +967,9 @@ function createBridgeRuntime({
         return {
           action: "error",
           code: "PROFILE_AMBIGUOUS",
-          message: `PROFILE_AMBIGUOUS: 数字 tabId ${parsedTab.rawTabId} 同时存在于多个配置文件中，请改传复合 tabId（${opts}），什么都没做。`,
+          message: isZh()
+            ? `PROFILE_AMBIGUOUS: 数字 tabId ${parsedTab.rawTabId} 同时存在于多个配置文件中，请改传复合 tabId（${opts}），什么都没做。`
+            : `PROFILE_AMBIGUOUS: numeric tabId ${parsedTab.rawTabId} exists in multiple profiles; pass a qualified tabId (${opts}) instead; nothing was executed.`,
         };
       }
     }
@@ -980,19 +1003,36 @@ function createBridgeRuntime({
     return {
       action: "error",
       code: "PROFILE_AMBIGUOUS",
-      message:
-        `PROFILE_AMBIGUOUS: 当前有 ${online.length} 个 Chrome 配置文件同时在线，且未指定 profile 或默认配置文件，什么都没做（绝不猜测）。\n` +
-        `当前在线配置文件：\n${formatOnlineList(online, cpCfg)}\n` +
-        `请先根据用户明确意图或向用户确认目标配置文件，再在调用中传入 profile:"<profileId>"（或在扩展弹窗中设定默认配置文件）。`,
+      message: isZh()
+        ? `PROFILE_AMBIGUOUS: 当前有 ${online.length} 个 Chrome 配置文件同时在线，且未指定 profile 或默认配置文件，什么都没做（绝不猜测）。\n` +
+            `当前在线配置文件：\n${formatOnlineList(online, cpCfg)}\n` +
+            `请先根据用户明确意图或向用户确认目标配置文件，再在调用中传入 profile:"<profileId>"（或在扩展弹窗中设定默认配置文件）。`
+        : `PROFILE_AMBIGUOUS: ${online.length} Chrome profiles are online with no profile specified and no default profile configured; nothing was executed (never guessing).\n` +
+            `Online profiles:\n${formatOnlineList(online, cpCfg)}\n` +
+            `Confirm the target profile with the user and pass profile:"<profileId>" (or set a default profile in the extension popup).`,
     };
   }
 
+  /** native_host_missing 时跳过 4s 空等，只给短暂 250ms 窗口兼容本地测试/瞬时接入 */
+  const FAST_NO_HOST_GRACE_MS = 250;
+
   /** 按需等待目标配置文件上线/晋升（非阻塞事件唤醒，绝不替错误/未知 profile 空等 4s） */
   async function waitForRoute(params, { noWait = false } = {}) {
+    if (socketPathError) {
+      const diag = diagnoseDesktopOffline();
+      if (params.tool === "status" && !noWait) return { action: "status-offline", data: diag };
+      return { action: "error", code: "SOCKET_PATH_TOO_LONG", message: diag.message };
+    }
     let decision = resolveRoute(params);
     if (decision.action !== "wait") return decision;
     if (noWait) return { action: "error", code: "NOT_READY", message: notReadyMessage() };
-    const maxWait = decision.reason === "provisional" ? PROVISIONAL_SETTLE_MS : BRIDGE_GRACE_MS;
+    const preDiag = decision.reason === "no-hosts" ? diagnoseDesktopOffline() : null;
+    const maxWait =
+      decision.reason === "provisional"
+        ? PROVISIONAL_SETTLE_MS
+        : preDiag?.reason === "native_host_missing"
+          ? FAST_NO_HOST_GRACE_MS
+          : BRIDGE_GRACE_MS;
     const deadline = Date.now() + maxWait;
     return await new Promise((resolve) => {
       let finished = false;
@@ -1005,6 +1045,11 @@ function createBridgeRuntime({
         resolve(d);
       };
       const checkNow = (timedOut = false) => {
+        if (socketPathError) {
+          const diag = diagnoseDesktopOffline();
+          if (params.tool === "status") return done({ action: "status-offline", data: diag });
+          return done({ action: "error", code: "SOCKET_PATH_TOO_LONG", message: diag.message });
+        }
         const d = resolveRoute(params);
         if (d.action !== "wait") return done(d);
         if (timedOut || Date.now() >= deadline) {
@@ -1014,21 +1059,27 @@ function createBridgeRuntime({
             if (fallback.action !== "wait") return done(fallback);
           }
           if (d.wantId && activeHosts().length > 0) {
+            const zh = isZh();
             const cpCfg = currentChromeProfilesConfig();
             const isDef = cpCfg.defaultId === d.wantId && !params.args?.profile && !params.envProfile && !params.boundProfile;
             const prefix = isDef ? "DEFAULT_PROFILE_OFFLINE" : "PROFILE_OFFLINE";
             const label = cpCfg.profiles[d.wantId]?.label || recentlyDisconnected.get(d.wantId)?.label || "";
-            const display = label && label !== d.wantId ? `「${label}」(${d.wantId})` : d.wantId;
+            const display = label && label !== d.wantId ? (zh ? `「${label}」(${d.wantId})` : `"${label}" (${d.wantId})`) : d.wantId;
             return done({
               action: "error",
               code: prefix,
-              message:
-                `${prefix}: 目标 Chrome 配置文件 ${display} 当前不在线，已拒绝执行（绝不静默切换到其他账号/配置文件）。\n` +
-                `当前在线配置文件：\n${formatOnlineList(activeHosts(), cpCfg)}\n` +
-                `请向用户确认：重新打开该配置文件，或显式指定 profile 参数切换到其他在线配置文件。`,
+              message: zh
+                ? `${prefix}: 目标 Chrome 配置文件 ${display} 当前不在线，已拒绝执行（绝不静默切换到其他账号/配置文件）。\n` +
+                    `当前在线配置文件：\n${formatOnlineList(activeHosts(), cpCfg)}\n` +
+                    `请向用户确认：重新打开该配置文件，或显式指定 profile 参数切换到其他在线配置文件。`
+                : `${prefix}: target Chrome profile ${display} is currently offline; execution refused (never silently switching to another account/profile).\n` +
+                    `Online profiles:\n${formatOnlineList(activeHosts(), cpCfg)}\n` +
+                    `Ask the user whether to reopen that profile or explicitly pass the \`profile\` parameter for another online profile.`,
             });
           }
-          return done({ action: "error", code: "NOT_READY", message: notReadyMessage() });
+          const diag = preDiag && preDiag.reason === "native_host_missing" ? preDiag : diagnoseDesktopOffline();
+          if (params.tool === "status") return done({ action: "status-offline", data: diag });
+          return done({ action: "error", code: "NOT_READY", message: diag.message });
         }
       };
       const onWake = () => checkNow(false);
@@ -1047,13 +1098,16 @@ function createBridgeRuntime({
   }
 
   function decorateHostError(errMsg, host, cpCfg, multi) {
-    const raw = String(errMsg || "浏览器侧未知错误");
+    const zh = isZh();
+    const raw = String(errMsg || (zh ? "浏览器侧未知错误" : "Unknown browser error"));
     if (!multi || !host) return raw;
     const pid = effectiveHostId(host);
     const lbl = effectiveLabel(host, cpCfg);
     const tag = lbl ? `${lbl} (${pid})` : pid;
-    if (raw.includes("凭据借出被拒")) {
-      return `[配置文件: ${tag}] ${raw}（请在「${lbl || pid}」对应的 Chrome 配置文件窗口中点击工具栏扩展图标 → 偏好 → 凭据借出）`;
+    if (raw.includes("凭据借出被拒") || raw.toLowerCase().includes("cookie export denied")) {
+      return zh
+        ? `[配置文件: ${tag}] ${raw}（请在「${lbl || pid}」对应的 Chrome 配置文件窗口中点击工具栏扩展图标 → 偏好 → 凭据借出）`
+        : `[profile ${tag}] ${raw} (in the Chrome window for "${lbl || pid}", click the extension icon -> Preferences -> Cookie export)`;
     }
     if (raw.startsWith(`[配置文件:`) || raw.startsWith(`[profile `)) return raw;
     return `[profile ${tag}] ${raw}`;
@@ -1358,39 +1412,87 @@ function createBridgeRuntime({
     return false;
   }
 
+  /** Unix socket 路径超长（EINVAL / ENAMETOOLONG）时降级记录，避免 initialize 前直接崩进程 */
+  let socketPathError = null;
+  const roleWaiters = new Set();
+  function wakeRoleWaiters() {
+    for (const fn of [...roleWaiters]) {
+      try {
+        fn();
+      } catch {}
+    }
+  }
+  function waitForRole(maxMs = 1500) {
+    if (role !== null || socketPathError) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        roleWaiters.delete(check);
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      const check = () => {
+        if (role !== null || socketPathError) finish();
+      };
+      roleWaiters.add(check);
+      timer = setTimeout(finish, maxMs);
+      timer.unref?.();
+      check();
+    });
+  }
+
+  function diagnoseDesktopOffline() {
+    return diagnoseBridgeOffline({
+      sockPath: SOCK,
+      dataDir: dataDirFor(SOCK),
+      socketPathTooLong: socketPathError,
+    });
+  }
+
   function notReadyMessage() {
+    const zh = isZh();
+    if (socketPathError) return diagnoseDesktopOffline().message;
     // 从会话先判：CDP 模式下浏览器是**主**起的，从这边不就绪只可能是「到主的连接断了」。
     // 反过来先判 CDP_MODE 的话，从会话断连会被报成「自启的浏览器还没就绪」——它自己
     // 根本不起浏览器，照着这句话去等冷启动只会白等。
-    if (role === "peer") return "与主会话的连接刚断开，正在重连或接管，请稍后重试。";
+    if (role === "peer") {
+      return zh
+        ? "与主会话的连接刚断开，正在重连或接管，请稍后重试。"
+        : "Lost connection to the primary Stagefinch session; reconnecting or taking over — please retry shortly.";
+    }
     if (CDP_MODE) {
       // 桥接一次都没建起来（cdp 还是 null）= 冷启动就失败了，那是环境问题
-      if (cdpError && !cdp) return `自启浏览器失败：${cdpError}`;
+      if (cdpError && !cdp) {
+        return zh ? `自启浏览器失败：${cdpError}` : `Failed to launch managed browser: ${cdpError}`;
+      }
       // 建起来过、后来浏览器退出、重新拉起又没成：如实说，并说清还会再试——
       // 这条路不锁死，下一次工具调用会重新走一遍恢复
-      if (cdpError) return `浏览器退出后重新拉起失败：${cdpError}。下一次调用会再试一遍。`;
+      if (cdpError) {
+        return zh
+          ? `浏览器退出后重新拉起失败：${cdpError}。下一次调用会再试一遍。`
+          : `Failed to relaunch browser after exit: ${cdpError}. The next tool call will try again.`;
+      }
       // 桥接建起来过、现在 ready() 是假 = 那个浏览器退出了（用户关掉、崩了、
       // 或者别人 `cli-browser.mjs --stop` 收了它）。本进程会自己重新拉起一个并把
       // 工具层换绑过去（见 recoverCdp / cdp/bridge.mjs 的 reconnect），不用重启 server。
       // 标签页和页面状态跟着旧浏览器一起没了——那是浏览器退出的固有代价，不是 bug。
-      if (cdpRecovering || (cdp && !cdp.ready()))
-        return (
-          "自启的浏览器退出了，正在重新拉起一个（约 1~2s），稍后重试即可。" +
-          "旧浏览器里的标签页没了，重试后用 browser_new_tab 重新开。" +
-          "想让浏览器活过会话，用 STAGEFINCH_KEEP=1 起 server（见 docs/CLI.md）。"
-        );
-      return "自启的浏览器还没就绪（冷启动约 1~2s），稍等重试。";
+      if (cdpRecovering || (cdp && !cdp.ready())) {
+        return zh
+          ? "自启的浏览器退出了，正在重新拉起一个（约 1~2s），稍后重试即可。" +
+              "旧浏览器里的标签页没了，重试后用 browser_new_tab 重新开。" +
+              "想让浏览器活过会话，用 STAGEFINCH_KEEP=1 起 server（见 docs/CLI.md）。"
+          : "The managed browser exited and is relaunching (~1-2s); retry shortly. " +
+              "Tabs from the previous browser are gone — use browser_new_tab after retrying. " +
+              "To keep the browser alive across sessions, start the server with STAGEFINCH_KEEP=1 (see docs/CLI.md).";
+      }
+      return zh
+        ? "自启的浏览器还没就绪（冷启动约 1~2s），稍等重试。"
+        : "Managed browser is not ready yet (cold start takes ~1-2s); retry shortly.";
     }
-    return (
-      "浏览器没连上。检查：① Chrome 是否在运行 ② chrome://extensions 里 Stagefinch 是否已启用 " +
-      "③ 点扩展图标看弹窗里的断开原因。" +
-      // 刚装完就调用是最常见的一种：扩展在，只是还没走到下一次重连。这不用重启任何东西
-      "如果是刚装完/刚改完配置：扩展每 30 秒自动重连一次，等一下重试即可；" +
-      "想立刻生效就点扩展图标 →「重连」。**不需要重启 Chrome，也不需要重启 agent。**" +
-      // 没有桌面 Chrome 的场合（终端、cron、CI）本来就走不通这条路，给出另一条
-      "如果这台机器上根本没有可用的桌面 Chrome，用 STAGEFINCH_LAUNCH=1 起 server，" +
-      "它会自己起一个浏览器（直连 CDP，不需要扩展）。"
-    );
+    return diagnoseDesktopOffline().message;
   }
 
   /** 结算本进程发出的调用 */
@@ -1409,7 +1511,7 @@ function createBridgeRuntime({
     }
     if ("page" in msg) p.onPage?.(msg.page);
     if (msg.ok) p.resolve(msg.data);
-    else p.reject(new Error(msg.error || "浏览器侧未知错误"));
+    else p.reject(new Error(msg.error || (isZh() ? "浏览器侧未知错误" : "Unknown browser error")));
     return true;
   }
 
@@ -1779,21 +1881,18 @@ function createBridgeRuntime({
   const cancelTargets = new Map();
 
   async function timeoutError(tool, args, sid, timeoutMs, probe, targetProfileId = null) {
-    const base = `浏览器 ${timeoutMs}ms 未响应`;
+    const zh = isZh();
+    const base = zh ? `浏览器 ${timeoutMs}ms 未响应` : `Browser did not respond within ${timeoutMs}ms`;
     // 探针自己超时了就别再套娃：这一层只需要打上标记，让上面那层分得出
     // 「没回」和「回了但报错」——这两者结论完全不同
     if (!probe) {
-      const e = new Error(`${base}（这是一次探针调用）`);
+      const e = new Error(zh ? `${base}（这是一次探针调用）` : `${base} (probe call)`);
       e.bridgeTimeout = true;
       return e;
     }
     const probeMs = Math.min(4000, Math.max(500, timeoutMs));
     /** "ok" = 回了且成功；"error" = 回了但报错（扩展活着，这一条本身不成立）；"dead" = 没回 */
     const ping = async (t, a) => {
-      // 桥接本身已经断了（host 掉线、CDP 句柄没了、从会话到主的连接断了）：探针**根本发不出去**，
-      // 这一句必须排在 callBrowser 前面。不然它会先在 waitForBridge 的宽限期里干等
-      // （CDP 模式那段宽限有几十秒），然后抛一个不带 bridgeTimeout 标记的「还没就绪」，
-      // 被下面归成 "error"——于是结论成了「扩展本身正常，只是探针自己报错了」，与事实正相反。
       if (!bridgeReady()) return "dead";
       try {
         await callBrowser(t, a, sid, probeMs, {
@@ -1808,46 +1907,71 @@ function createBridgeRuntime({
     const bridge = await ping("status", targetProfileId ? { profile: targetProfileId } : {});
     if (bridge === "dead") {
       return new Error(
-        `${base}，扩展也不回应（${probeMs}ms 内连 status 都没回）。` +
-          `多半是 Chrome 整个卡住、或扩展的 service worker 正被回收。等几秒重试；` +
-          `一直这样就去 chrome://extensions 看扩展还在不在，或点扩展图标里的「重连」。`
+        zh
+          ? `${base}，扩展也不回应（${probeMs}ms 内连 status 都没回）。` +
+              `多半是 Chrome 整个卡住、或扩展的 service worker 正被回收。等几秒重试；` +
+              `一直这样就去 chrome://extensions 看扩展还在不在，或点扩展图标里的「立即重连」。`
+          : `${base}, and the extension did not reply to status within ${probeMs}ms. ` +
+              `Chrome may be frozen or the extension service worker is restarting. Wait a few seconds and retry; ` +
+              `if it persists, check chrome://extensions or click "Reconnect" in the extension popup.`
       );
     }
     // 这张页的 CDP 通不通，用的正是 browser_eval 走的那条路（Runtime.evaluate），
     // 所以下面那句「eval 仍然可用」不是推断，是刚刚验过的
     const tabPart = args && args.tabId !== undefined ? { tabId: args.tabId } : {};
     const tab = await ping("cdp_raw", { method: "Runtime.evaluate", params: { expression: "1" }, ...tabPart });
-    const which = args && args.tabId !== undefined ? `标签页 ${args.tabId}` : "当前标签页";
-    // 探针**回了但报错**（会话没有目标标签页、CDP 挂不上……）：扩展是活的，这一点已经确定，
-    // 但「这张页好不好」没验出来。不许把它当成「页面死了」——那是在猜，而这条错误信息
-    // 的存在意义正是不猜
+    const which =
+      args && args.tabId !== undefined
+        ? zh
+          ? `标签页 ${args.tabId}`
+          : `tab ${args.tabId}`
+        : zh
+          ? "当前标签页"
+          : "the target tab";
     if (tab === "error") {
       return new Error(
-        `${base}。扩展本身正常（status 探得通），但${which}的状态没探出来（探针调用自己报错了）。` +
-          `先用 browser_tabs_list 看这张页还在不在，再决定重试还是 browser_new_tab 换一张。`
+        zh
+          ? `${base}。扩展本身正常（status 探得通），但${which}的状态没探出来（探针调用自己报错了）。` +
+              `先用 browser_tabs_list 看这张页还在不在，再决定重试还是 browser_new_tab 换一张。`
+          : `${base}. The extension is healthy (status responded), but the probe for ${which} returned an error. ` +
+              `Call browser_tabs_list to verify whether the tab still exists before retrying or opening a new tab with browser_new_tab.`
       );
     }
     if (tab === "ok") {
-      const alive = `${base}，但扩展和${which}都还活着（刚探过：status 正常，这张页上的 CDP 求值也正常）。`;
-      // 「卡的是注入路」只对真的要注入的工具说得出口。别的工具超时时同样两条都活着，
-      // 但原因不是这个——把结论套上去就成了新的一句误导，和被替换掉的那句同一个毛病
+      const alive = zh
+        ? `${base}，但扩展和${which}都还活着（刚探过：status 正常，这张页上的 CDP 求值也正常）。`
+        : `${base}, while both the extension and ${which} are alive (status and CDP evaluation just succeeded). `;
       return new Error(
         INJECT_TOOLS.has(tool)
-          ? alive +
-            `卡住的是**页面注入**这条路：这个工具要往每一帧注入脚本（chrome.scripting.executeScript）。` +
-            `两种可能，动作不同：页面里有帧还在加载（跨域 iframe 最常见）时注入会一直等，` +
-            `**加载完就好**——等几秒对同一张页重试一次；还是超时的话，就是这张标签页的注入路死了，` +
-            `再重多少次都一样，用 browser_new_tab 开一张新的、地址照旧，在新页上重来。` +
-            `这张页也没全废——browser_eval 走的是 CDP，仍然读得到东西。`
-          : alive +
-            `也就是说没响应的是这一次调用本身，不是浏览器。这个工具可能在等页面上某个一直没发生的事；` +
-            `先用 browser_eval 或 browser_read_page 看一眼页面此刻的状态，再决定重试还是换个做法。`
+          ? zh
+            ? alive +
+                `卡住的是**页面注入**这条路：这个工具要往每一帧注入脚本（chrome.scripting.executeScript）。` +
+                `两种可能，动作不同：页面里有帧还在加载（跨域 iframe 最常见）时注入会一直等，` +
+                `**加载完就好**——等几秒对同一张页重试一次；还是超时的话，就是这张标签页的注入路死了，` +
+                `再重多少次都一样，用 browser_new_tab 开一张新的、地址照旧，在新页上重来。` +
+                `这张页也没全废——browser_eval 走的是 CDP，仍然读得到东西。`
+            : alive +
+                `The stalled path is script injection (chrome.scripting.executeScript across frames). ` +
+                `Either a frame (often a cross-origin iframe) is still loading — wait a few seconds and retry once — ` +
+                `or script injection is permanently wedged on this tab, in which case open a fresh tab to the same URL via browser_new_tab. ` +
+                `CDP still works on this tab, so browser_eval can still inspect it.`
+          : zh
+            ? alive +
+                `也就是说没响应的是这一次调用本身，不是浏览器。这个工具可能在等页面上某个一直没发生的事；` +
+                `先用 browser_eval 或 browser_read_page 看一眼页面此刻的状态，再决定重试还是换个做法。`
+            : alive +
+                `The browser itself is healthy — this specific call is likely waiting on a condition that never occurred. ` +
+                `Inspect the current page with browser_eval or browser_read_page before retrying or changing approach.`
       );
     }
     return new Error(
-      `${base}：扩展本身正常，但${which}不回应（连一次 CDP 求值都没回）。` +
-        `这张页可能已经关了、正在导航、有未处理的弹窗挡着，或者它的渲染进程卡死了。` +
-        `先用 browser_tabs_list 确认它还在，再重试；确实废了就 browser_new_tab 开一张新的。`
+      zh
+        ? `${base}：扩展本身正常，但${which}不回应（连一次 CDP 求值都没回）。` +
+            `这张页可能已经关了、正在导航、有未处理的弹窗挡着，或者它的渲染进程卡死了。` +
+            `先用 browser_tabs_list 确认它还在，再重试；确实废了就 browser_new_tab 开一张新的。`
+        : `${base}: the extension is healthy, but ${which} did not respond even to a CDP evaluation probe. ` +
+            `The tab may be closed, navigating, blocked by an unhandled dialog, or have a hung renderer. ` +
+            `Check browser_tabs_list before retrying, or open a new tab via browser_new_tab.`
     );
   }
 
@@ -1877,17 +2001,33 @@ function createBridgeRuntime({
     if (CDP_MODE) {
       if (typeof callArgs.profile === "string" && callArgs.profile.trim()) {
         throw new Error(
-          `CLI/headless 模式（STAGEFINCH_LAUNCH=1）不支持桌面多配置文件参数 profile=${JSON.stringify(callArgs.profile)}：` +
-            `CLI 模式请用 STAGEFINCH_PROFILE=<目录> 隔离独立浏览器，去掉 profile 参数后重试。`
+          isZh()
+            ? `CLI/headless 模式（STAGEFINCH_LAUNCH=1）不支持桌面多配置文件参数 profile=${JSON.stringify(callArgs.profile)}：` +
+                `CLI 模式请用 STAGEFINCH_PROFILE=<目录> 隔离独立浏览器，去掉 profile 参数后重试。`
+            : `CLI/headless mode (STAGEFINCH_LAUNCH=1) does not support desktop profile=${JSON.stringify(callArgs.profile)}: ` +
+                `use STAGEFINCH_PROFILE=<dir> for isolated CLI browsers and retry without \`profile\`.`
         );
       }
       const parsedCliTab = parseTabRef(callArgs.tabId);
       if (parsedCliTab?.composite) {
         throw new Error(
-          `CLI/headless 模式（STAGEFINCH_LAUNCH=1）不支持桌面复合 tabId（${JSON.stringify(callArgs.tabId)}）：` +
-            `请传本 CLI 浏览器返回的数字 tabId。`
+          isZh()
+            ? `CLI/headless 模式（STAGEFINCH_LAUNCH=1）不支持桌面复合 tabId（${JSON.stringify(callArgs.tabId)}）：` +
+                `请传本 CLI 浏览器返回的数字 tabId。`
+            : `CLI/headless mode (STAGEFINCH_LAUNCH=1) does not support desktop composite tabId (${JSON.stringify(callArgs.tabId)}): ` +
+                `pass the numeric tabId returned by this CLI browser.`
         );
       }
+    }
+
+    // 桌面模式刚启动时（<5ms）等 listen / peer 角色定稿，避免 owner 误进 4s waitForBridge 空等
+    if (!CDP_MODE && role === null && !socketPathError) {
+      await waitForRole();
+    }
+    if (!CDP_MODE && socketPathError) {
+      const diag = diagnoseDesktopOffline();
+      if (tool === "status" && probe !== false) return diag;
+      throw new Error(diag.message);
     }
 
     // 等待角色定稿（刚启动时 role 可能是 null；peer 要等握手；CDP 要等浏览器启动）
@@ -1915,6 +2055,7 @@ function createBridgeRuntime({
         },
         { noWait: !probe }
       );
+      if (decision.action === "status-offline") return decision.data;
       if (decision.action === "error") throw new Error(decision.message);
       if (decision.action === "status-aggregate") {
         return await runAggregatedStatus({
@@ -1973,7 +2114,13 @@ function createBridgeRuntime({
           clearTimeout(timer);
           pending.delete(id);
           cancelTargets.delete(id);
-          reject(new Error(`PROFILE_OFFLINE: 写入配置文件 ${pid} 桥接失败`));
+          reject(
+            new Error(
+              isZh()
+                ? `PROFILE_OFFLINE: 写入配置文件 ${pid} 桥接失败`
+                : `PROFILE_OFFLINE: failed to write to profile ${pid} bridge`
+            )
+          );
         }
       });
     }
@@ -2042,7 +2189,7 @@ function createBridgeRuntime({
       if (!sendLine(upstream, frame)) {
         clearTimeout(timer);
         pending.delete(id);
-        reject(new Error("写入浏览器桥接失败"));
+        reject(new Error(isZh() ? "写入浏览器桥接失败" : "Failed to write to browser bridge"));
       }
     });
   }
@@ -2300,9 +2447,11 @@ function createBridgeRuntime({
               type: "result",
               id: msg.id,
               ok: false,
-              error:
-                `CLI/headless 模式（STAGEFINCH_LAUNCH=1）不支持桌面多配置文件参数 profile=${JSON.stringify(msg.args.profile)}：` +
-                `CLI 模式请用 STAGEFINCH_PROFILE=<目录> 隔离独立浏览器。`,
+              error: isZh()
+                ? `CLI/headless 模式（STAGEFINCH_LAUNCH=1）不支持桌面多配置文件参数 profile=${JSON.stringify(msg.args.profile)}：` +
+                    `CLI 模式请用 STAGEFINCH_PROFILE=<目录> 隔离独立浏览器。`
+                : `CLI/headless mode (STAGEFINCH_LAUNCH=1) does not support desktop profile=${JSON.stringify(msg.args.profile)}: ` +
+                    `use STAGEFINCH_PROFILE=<dir> for isolated CLI browsers.`,
             });
             return;
           }
@@ -2340,6 +2489,10 @@ function createBridgeRuntime({
             boundProfile: msg.boundProfile || null,
           });
           if (conn.destroyed) return;
+          if (decision.action === "status-offline") {
+            sendLine(conn, { type: "result", id: msg.id, ok: true, data: decision.data });
+            return;
+          }
           if (decision.action === "error") {
             sendLine(conn, { type: "result", id: msg.id, ok: false, error: decision.message });
             return;
@@ -2383,7 +2536,14 @@ function createBridgeRuntime({
           }
           if (!sendLine(host.conn, frame)) {
             dropForwarded(inner);
-            sendLine(conn, { type: "result", id: msg.id, ok: false, error: `PROFILE_OFFLINE: 写入配置文件 ${pid} 桥接失败` });
+            sendLine(conn, {
+              type: "result",
+              id: msg.id,
+              ok: false,
+              error: isZh()
+                ? `PROFILE_OFFLINE: 写入配置文件 ${pid} 桥接失败`
+                : `PROFILE_OFFLINE: failed to write to profile ${pid} bridge`,
+            });
           }
         })().catch((e) => {
           if (!conn.destroyed) {
@@ -2509,10 +2669,15 @@ function createBridgeRuntime({
             for (const [k, v] of recentlyDisconnected) if (v.at < cutoff) recentlyDisconnected.delete(k);
           }
         }
-        const tag = lbl && pid && lbl !== pid ? `「${lbl}」(${pid})` : pid || "";
+        const zh = isZh();
+        const tag = lbl && pid && lbl !== pid ? (zh ? `「${lbl}」(${pid})` : `"${lbl}" (${pid})`) : pid || "";
         const why = tag
-          ? `PROFILE_OFFLINE: 配置文件 ${tag} 桥接中断（未自动切换到其他配置文件）`
-          : "浏览器桥接中断";
+          ? zh
+            ? `PROFILE_OFFLINE: 配置文件 ${tag} 桥接中断（未自动切换到其他配置文件）`
+            : `PROFILE_OFFLINE: profile ${tag} bridge disconnected (did not switch to another profile)`
+          : zh
+            ? "浏览器桥接中断"
+            : "Browser bridge disconnected";
         failCallsForHostConn(conn, why);
         wakeHostWaiters();
         scheduleClusterBroadcast();
@@ -2591,6 +2756,7 @@ function createBridgeRuntime({
       role = "peer";
       upstream = conn;
       peerShook = shook; // 这条连接的握手进度，给 bridgeReady() 用
+      wakeRoleWaiters();
       // 不再一连上就把令牌推出去。等主出题；只有 unix socket 上才允许等不到就退回老握手
       if (LEGACY_TOKEN_HELLO_OK) {
         const t = setTimeout(() => greet(null), LEGACY_HELLO_WAIT_MS);
@@ -2685,7 +2851,7 @@ function createBridgeRuntime({
       if (upstream === conn) {
         upstream = null;
         role = null;
-        failAllPending("与主会话的连接断开");
+        failAllPending(isZh() ? "与主会话的连接断开" : "Disconnected from primary session");
       }
       conn.destroy();
       // 令牌对不上的话，重连一万次也还是对不上。这种情况下的重试循环最难查：
@@ -2857,7 +3023,11 @@ function createBridgeRuntime({
     peers.clear();
     for (const [inner] of [...forwarded]) dropForwarded(inner);
     cancelTargets.clear();
-    failAllPending("桥接已让位给更新版本的会话，请重试");
+    failAllPending(
+      isZh()
+        ? "桥接已让位给更新版本的会话，请重试"
+        : "Bridge yielded to a newer Stagefinch session; please retry"
+    );
     // ⑤ 自己转从
     rejoinAfterYield();
   }
@@ -2906,17 +3076,22 @@ function createBridgeRuntime({
       server.maxConnections = MAX_BRIDGE_CONNS;
       server.on("error", (e) => {
         // unix socket 的路径有长度硬上限（macOS 104 字节、Linux 108），超了内核直接 EINVAL。
-        // 原样抛出来是一句「invalid argument」加一条 node 内部栈，没人看得出该改什么——
-        // HOME 很深、或把 AGENT_IN_CHROME_SOCK 指到一个长路径的人会撞上，得给他能照做的话。
-        if (e.code === "EINVAL") {
+        // 不抛未捕获异常杀进程：降级成 socketPathError 状态，让 initialize / tools/list 正常响应，
+        // 工具调用时再返回结构化、可操作的错误提示。
+        if (e.code === "EINVAL" || (!ENDPOINT_IS_PIPE && e.code === "ENAMETOOLONG")) {
           const n = Buffer.byteLength(SOCK);
-          throw new Error(
-            `socket 路径过长（${n} 字节，上限 104）：${SOCK}\n` +
-              // 示例必须落在 $HOME 下，不能建议 /tmp：令牌目录跟着 socket 走，
-              // /tmp 世界可写，攻击者可以预置 token 文件或抢先 bind socket
-              // 让受害者 server 降级成 peer 并把令牌明文发过去
-              `用 STAGEFINCH_SOCK 指到一个短路径，例如 STAGEFINCH_SOCK=$HOME/.sf/s（别用 /tmp——令牌目录跟着 socket 走，不能放进世界可写的目录）`
+          const maxBytes = process.platform === "darwin" ? 104 : 108;
+          socketPathError = { sockPath: SOCK, bytes: n, maxBytes };
+          logErr(
+            isZh()
+              ? `socket 路径过长（${n} 字节，上限 ${maxBytes}）：${SOCK}。` +
+                  `用 STAGEFINCH_SOCK 指到一个短路径，例如 STAGEFINCH_SOCK=$HOME/.sf/s（别用 /tmp——令牌目录跟着 socket 走，不能放进世界可写的目录）`
+              : `Unix socket path too long (${n} bytes, limit ${maxBytes}): ${SOCK}. ` +
+                  `Set STAGEFINCH_SOCK=$HOME/.sf/s (never /tmp — the auth token directory follows the socket)`
           );
+          wakeRoleWaiters();
+          wakeHostWaiters();
+          return;
         }
         // EADDRINUSE 和 EEXIST 是**同一件事的两种报法**：这条路径上已经有东西了。
         // 前者是第一次 bind 就撞上已有的 socket；后者出现在「我们刚 unlink 完、正要重新
@@ -2970,6 +3145,7 @@ function createBridgeRuntime({
   function onListening() {
     role = "owner";
     ownsSocket = true;
+    wakeRoleWaiters();
     // socket 是按 umask 建出来的（通常 0755），谁都 connect 得上。这一下必须**紧挨着**
     // listen 成功做：中间隔一个 await，那段时间里别人就能连上来了。
     // 令牌是第二道，但第一道能挡掉的（别的用户）就别放进来。
@@ -3159,16 +3335,31 @@ function createBridgeRuntime({
   }
   /** 拿不到版本时说清楚是哪一种拿不到——笼统一句会把排查引到错的方向上去 */
   function toolLayerUnknown() {
-    if (CDP_MODE) return role === "owner" ? "(未知：自启的浏览器还没就绪)" : "(未知：还没连上主会话，拿不到它那份工具层的版本)";
-    if (role === "peer") return "(未知：主会话没把扩展的 hello 转下来——多半是主的版本比这个进程旧)";
-    return "(未知：扩展还没连上，或版本太旧没在 hello 里报)";
+    const zh = isZh();
+    if (socketPathError) return zh ? "(未知：socket 路径过长)" : "(unknown: bridge socket path too long)";
+    if (CDP_MODE) {
+      return role === "owner"
+        ? zh
+          ? "(未知：自启的浏览器还没就绪)"
+          : "(unknown: managed browser is not ready yet)"
+        : zh
+          ? "(未知：还没连上主会话，拿不到它那份工具层的版本)"
+          : "(unknown: not connected to primary session yet)";
+    }
+    if (role === "peer") {
+      return zh
+        ? "(未知：主会话没把扩展的 hello 转下来——多半是主的版本比这个进程旧)"
+        : "(unknown: primary session did not forward extension hello — primary may be running an older version)";
+    }
+    return zh
+      ? "(未知：扩展还没连上，或版本太旧没在 hello 里报)"
+      : "(unknown: extension not connected yet, or an older extension did not report its version)";
   }
   /** 工具层这份代码的加载时刻，人话形式；CDP 模式的主，工具层就是本进程 */
   function toolLayerBootedAt() {
     const at = toolLayerIsLocal() ? processStartedAt : extBootedAt;
     if (!at) return toolLayerUnknown();
-    const mins = Math.max(0, Math.round((Date.now() - at) / 60000));
-    return `${new Date(at).toLocaleString()}（${mins} 分钟前加载）`;
+    return formatBootedAt(at);
   }
   /**
    * minor 不一致时给模型的一句话，整个进程只说一次（复用 update-notice 的「追加在
@@ -3191,11 +3382,13 @@ function createBridgeRuntime({
       return null;
     }
     versionMismatchSaid = true;
-    return (
-      `（提示：Chrome 扩展是 v${ext}，本机组件是 v${version}，版本不一致——个别工具的行为或参数可能对不上。` +
-      `转告用户：手动加载的扩展去 chrome://extensions 点刷新；商店版等商店自动更新；` +
-      `本机组件跑 npx stagefinch@latest install。）`
-    );
+    return isZh()
+      ? `（提示：Chrome 扩展是 v${ext}，本机组件是 v${version}，版本不一致——个别工具的行为或参数可能对不上。` +
+          `转告用户：手动加载的扩展去 chrome://extensions 点刷新；商店版等商店自动更新；` +
+          `本机组件跑 npx -y stagefinch@latest install。）`
+      : `(Note: Chrome extension is v${ext}, local runtime is v${version} — version mismatch may cause subtle tool behavior differences. ` +
+          `Tell the user: click Reload in chrome://extensions for unpacked installs, wait for Chrome Web Store auto-update for store installs, ` +
+          `or run \`npx -y stagefinch@latest install\` to update local components.)`;
   }
 
   const cleanup = () => {

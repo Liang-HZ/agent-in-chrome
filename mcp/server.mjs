@@ -25,9 +25,10 @@ import { resolveWritePath, saveToFile, saveShot, toContent } from "./file-guards
 import { createSecretGates } from "./secret-gates.mjs";
 import { WAIT_TIMEOUT_CAP_MS, createBatchTool } from "./batch.mjs";
 import { initToolRegistry } from "./tools-schema.mjs";
+import { isZh } from "./i18n.mjs";
 
 const NAME = "stagefinch";
-const VERSION = "0.64.0";
+const VERSION = "0.65.0";
 /** 本进程起来的时刻。CDP 模式下工具层就在本进程里，它也是「工具层代码的加载时刻」 */
 const PROCESS_STARTED_AT = Date.now();
 
@@ -323,13 +324,19 @@ async function probeCurrentPage(sid) {
  * ref 一定失效、页面可能已经导航走、点过的「提交」再点一次就是重复下单。
  * 模型很容易看到步骤编号就想「从第 N 步继续」，这里必须把话说死。
  */
-const NO_REPLAY =
-  "trace 是给人和模型回看用的，**不是重放脚本**：ref 一定已经失效，页面可能已经导航走或登录态过期，" +
-  "点过的「提交/下单/发送」再点一次就是重复执行。要接着做，先 browser_read_page 看清页面现在是什么状态、" +
-  "确认前面那一步到底做成了没有，再决定下一步；涉及不可逆动作的先问用户。";
+function noReplayCaution() {
+  return isZh()
+    ? "trace 是给人和模型回看用的，**不是重放脚本**：ref 一定已经失效，页面可能已经导航走或登录态过期，" +
+        "点过的「提交/下单/发送」再点一次就是重复执行。要接着做，先 browser_read_page 看清页面现在是什么状态、" +
+        "确认前面那一步到底做成了没有，再决定下一步；涉及不可逆动作的先问用户。"
+    : "Trace is for inspection, NOT a replay script: refs will be stale, the page may have navigated or logged out, " +
+        "and repeating a submit/order/send action will duplicate it. Before continuing, call browser_read_page to verify " +
+        "current page state and confirm whether prior steps succeeded; ask the user before irreversible actions.";
+}
 
 async function traceTool(args = {}, sid = getSessionId()) {
   const dir = defaultTraceDir();
+  const caution = noReplayCaution();
 
   // 跨重启找回：agent 重开会话就是新的 session id、新的进程，内存里那份没了，
   // 但磁盘上还在。用户说的「只能从头再来」有一半是这个场景。
@@ -337,10 +344,12 @@ async function traceTool(args = {}, sid = getSessionId()) {
     const files = listTraceFiles(dir).slice(0, 20);
     return {
       dir,
-      note: "本机最近的会话 trace 文件。要看某一个，用 browser_trace 传 session:'<name 或 session id>'。",
+      note: isZh()
+        ? "本机最近的会话 trace 文件。要看某一个，用 browser_trace 传 session:'<name 或 session id>'。"
+        : "Recent local session trace files. Inspect one with browser_trace using session:'<name or session id>'.",
       current: trace.file,
       files,
-      caution: NO_REPLAY,
+      caution,
     };
   }
   if (args.session) {
@@ -348,30 +357,41 @@ async function traceTool(args = {}, sid = getSessionId()) {
     // 目录穿越防线：resolveTraceFile 做 resolve + 目录前缀校验，`../` 和绝对路径
     // 一律弃掉（见 trace.mjs 里的注释）。别退回原来那种直接 path.join 候选的写法。
     const found = resolveTraceFile(dir, want);
-    if (!found)
+    if (!found) {
       throw new Error(
-        `没找到会话「${want}」的 trace。先用 browser_trace {list:true} 看有哪些，再用返回的 name 或 session。`
+        isZh()
+          ? `没找到会话「${want}」的 trace。先用 browser_trace {list:true} 看有哪些，再用返回的 name 或 session。`
+          : `No trace found for session "${want}". Call browser_trace {list:true} first, then pass a returned name or session.`
       );
+    }
     // session + step 同给：以前 step 被静默吃掉，回的是整份清单——问「那一步到底怎么了」
     // 得到一屏摘要，而返回值里没有一个字说明 step 没生效。两个都给就按 step 取那一条。
     return {
       ...readTraceFile(found, { limit: args.limit, onlyFailed: !!args.onlyFailed, step: args.step ?? null }),
-      caution: NO_REPLAY,
+      caution,
     };
   }
 
-  if (!TRACE_ON)
-    return { enabled: false, note: "本进程的 trace 被 STAGEFINCH_TRACE=off 关掉了，没有任何记录。" };
+  if (!TRACE_ON) {
+    return {
+      enabled: false,
+      note: isZh()
+        ? "本进程的 trace 被 STAGEFINCH_TRACE=off 关掉了，没有任何记录。"
+        : "Trace is disabled for this process by STAGEFINCH_TRACE=off; no entries were recorded.",
+    };
+  }
 
   const base =
     args.step != null
       ? trace.detail(args.step)
       : trace.list({ limit: args.limit, onlyFailed: !!args.onlyFailed });
   base.currentPage = await probeCurrentPage(sid);
-  base.currentPageNote =
-    "currentPage 是**现在**的实测页面；每一步里的 url/title 是**那一步执行时**接管的页面，两者可能不同。" +
-    "本会话同时持有多个标签页时 currentPage 是 null——那时没有「当前页面」这回事，用 browser_status 看完整清单。";
-  base.caution = NO_REPLAY;
+  base.currentPageNote = isZh()
+    ? "currentPage 是**现在**的实测页面；每一步里的 url/title 是**那一步执行时**接管的页面，两者可能不同。" +
+      "本会话同时持有多个标签页时 currentPage 是 null——那时没有「当前页面」这回事，用 browser_status 看完整清单。"
+    : "currentPage is the live page right now; each step's url/title was recorded when that step ran and may differ. " +
+      "When this session holds multiple tabs, currentPage is null — use browser_status to see the full list.";
+  base.caution = caution;
   return base;
 }
 
@@ -694,7 +714,9 @@ function initConfig() {
  */
 function disabledHint(name) {
   const on = TOOLS.filter((t) => VISIBLE.has(t.name)).map((t) => t.name);
-  return `${name} 已被用户在 Stagefinch 的设置里关掉了（不是不存在，重试不会回来）。当前可用的工具：${on.join("、")}。`;
+  return isZh()
+    ? `${name} 已被用户在 Stagefinch 的设置里关掉了（不是不存在，重试不会回来）。当前可用的工具：${on.join("、")}。`
+    : `${name} is disabled in the user's Stagefinch settings (it is not missing, and retrying will not enable it). Currently enabled tools: ${on.join(", ")}.`;
 }
 
 // ---------------------------------------------------------------- MCP 处理
@@ -718,7 +740,7 @@ function listedTools() {
 const SERVER_INFO = {
   name: NAME,
   version: VERSION,
-  description: "让 AI agent 操作你已经登录的那个 Chrome，而不是另起一个空白浏览器",
+  description: "Local AI browser automation & Chrome MCP server — drive your real signed-in Chrome instead of a blank browser",
   websiteUrl: "https://stagefinch.dev",
 };
 
@@ -851,9 +873,19 @@ function beginCall(key, toolName, meta) {
     if (!wantsProgress) return;
     write({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: token, progress: ++n, message } });
   };
-  if (immediateProgress) tick(`已发出 ${toolName}，等待浏览器返回`);
+  if (immediateProgress) {
+    tick(isZh() ? `已发出 ${toolName}，等待浏览器返回` : `Sent ${toolName}, waiting for browser response`);
+  }
   if (wantsProgress) {
-    timer = setInterval(() => tick(`${toolName} 仍在等待浏览器返回（已 ${Date.now() - t0}ms）`), PROGRESS_TICK_MS);
+    timer = setInterval(
+      () =>
+        tick(
+          isZh()
+            ? `${toolName} 仍在等待浏览器返回（已 ${Date.now() - t0}ms）`
+            : `${toolName} still waiting for browser response (${Date.now() - t0}ms elapsed)`
+        ),
+      PROGRESS_TICK_MS
+    );
     timer.unref?.();
   }
   return {
@@ -878,7 +910,9 @@ function beginCall(key, toolName, meta) {
       bridge.clear();
       if (key !== null && inflightCalls.get(key) === entry) inflightCalls.delete(key);
       if (entry.cancelled) return false;
-      if (immediateProgress || n > 0) tick(`${toolName} 完成（${Date.now() - t0}ms）`);
+      if (immediateProgress || n > 0) {
+        tick(isZh() ? `${toolName} 完成（${Date.now() - t0}ms）` : `${toolName} completed (${Date.now() - t0}ms)`);
+      }
       return true;
     },
   };
@@ -918,7 +952,9 @@ async function handle(msg) {
       replyError(
         id,
         -32602,
-        `${method} 缺少 2026-07-28 要求的每帧 _meta 字段（${META_PROTOCOL_VERSION}、${META_CLIENT_CAPABILITIES}）`
+        isZh()
+          ? `${method} 缺少 2026-07-28 要求的每帧 _meta 字段（${META_PROTOCOL_VERSION}、${META_CLIENT_CAPABILITIES}）`
+          : `${method} is missing required 2026-07-28 per-request _meta fields (${META_PROTOCOL_VERSION}, ${META_CLIENT_CAPABILITIES})`
       );
       return;
     }
@@ -1000,7 +1036,7 @@ async function handle(msg) {
     case "tools/call": {
       const spec = BY_NAME.get(params?.name);
       if (!spec) {
-        replyError(id, -32602, `未知工具: ${params?.name}`);
+        replyError(id, -32602, isZh() ? `未知工具: ${params?.name}` : `Unknown tool: ${params?.name}`);
         return;
       }
       // 被用户关掉的工具：报「关掉了」而不是「不存在」。模型手里的工具表可能是配置改之前
@@ -1066,10 +1102,14 @@ async function handle(msg) {
             content: [
               {
                 type: "text",
-                text:
-                  "CLI/headless 模式（STAGEFINCH_LAUNCH=1）没有扩展可重载：工具层是 MCP server " +
-                  "进程里 import 的 extension/sw.js。改了代码请重启这个 MCP server 进程；" +
-                  "浏览器不用重启（它是独立进程，下次会被自动收养，标签页和登录态都还在）。",
+                text: isZh()
+                  ? "CLI/headless 模式（STAGEFINCH_LAUNCH=1）没有扩展可重载：工具层是 MCP server " +
+                    "进程里 import 的 extension/sw.js。改了代码请重启这个 MCP server 进程；" +
+                    "浏览器不用重启（它是独立进程，下次会被自动收养，标签页和登录态都还在）。"
+                  : "CLI/headless mode (STAGEFINCH_LAUNCH=1) has no Chrome extension to reload: the tool layer is " +
+                    "extension/sw.js imported directly into this MCP server process. Restart this MCP server process " +
+                    "after editing code; the browser itself does not need a restart (it runs independently and will be " +
+                    "re-adopted with tabs and login state intact).",
               },
             ],
             isError: true,
@@ -1099,7 +1139,7 @@ async function handle(msg) {
     }
     default:
       if (typeof method === "string" && method.startsWith("notifications/")) return;
-      replyError(id, -32601, `不支持的方法: ${method}`);
+      replyError(id, -32601, isZh() ? `不支持的方法: ${method}` : `Unsupported method: ${method}`);
   }
 }
 

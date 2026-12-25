@@ -33,13 +33,13 @@ Stagefinch (formerly Agent in Chrome) connects your local AI coding agents (Clau
 
 ### Option A (fastest): let any AI agent install it for you
 
-**No pre-installed skill required.** Paste this single line into Claude Code, Cursor, Windsurf, Codex, Antigravity, Gemini CLI, Trae, WorkBuddy, or any MCP agent:
+**No pre-installed skill required.** Paste this single line into Claude Code, Cursor, Windsurf, Codex, Antigravity, Gemini CLI, Trae, WorkBuddy, or **any** MCP-compatible client:
 
 ```text
-Install Stagefinch for me by following https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md
+Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it.
 ```
 
-Your agent checks Node.js, installs the local bridge from npm, registers MCP across detected clients, links the `stagefinch` skill, and hands you the single Chrome Web Store link to click.
+Your agent checks Node.js, installs the local bridge from npm (zero GitHub dependency), registers MCP across 19 built-in clients or autonomously configures any unlisted client, links the `stagefinch` skill, and hands you the single Chrome Web Store link (or offline unpacked fallback) to click.
 
 ### Option B: 30-second manual setup (in either order, no Chrome restart)
 
@@ -47,23 +47,25 @@ Your agent checks Node.js, installs the local bridge from npm, registers MCP acr
 2. **Install the local MCP bridge**:
 
 ```bash
-npx stagefinch@latest install     # install (reversible, backs up configs)
-npx stagefinch check              # self-check, changes nothing (non-zero exit if anything failed)
-npx stagefinch uninstall          # uninstall, fully reversible
+npx -y stagefinch@latest install     # install (reversible, backs up configs; --lang=en|zh)
+npx -y stagefinch@latest check       # self-check, changes nothing (--json / --offline)
+npx -y stagefinch@latest uninstall   # uninstall, fully reversible
 ```
 
+> Restricted network / Mainland China mirror: `npx -y --registry=https://registry.npmmirror.com stagefinch@latest install`; if you cannot reach Chrome Web Store, use the offline unpacked extension bundled in `~/.stagefinch/extension` (ID `eknmigackgheebnojadpjepdoebpfnil`).
+
 The installer will (all reversible, every touched file backed up automatically):
-1. Sync the runtime into `~/.stagefinch/runtime/` and write the Native Messaging manifest (`dev.stagefinch.host`) for all detected Chromium browsers (whitelisting the official Chrome Web Store ID `menddiogpdbejmgoeikokenecambioml`);
+1. Sync the runtime into `~/.stagefinch/runtime/` and write the Native Messaging manifest (`dev.stagefinch.host`) for all detected Chromium browsers (whitelisting both Chrome Web Store ID `menddiogpdbejmgoeikokenecambioml` and unpacked ID `eknmigackgheebnojadpjepdoebpfnil`);
 2. Detect up to **19 AI clients** (Claude Code, Claude Desktop, Cursor, Windsurf, Codex CLI, Antigravity, Gemini CLI, opencode, Kimi CLI, WorkBuddy, WorkBuddy AI, ZCode, Qoder CLI/IDE, Trae, DeepSeek Harness, plus China builds Qoder CN / Trae CN) and register MCP (`--yes` skips prompts, `--agents=claude-code,cursor,codex` narrows the set, `--no-agents` skips registration);
 3. Generate a per-machine connection token (`~/.stagefinch/token`, mode `0600`);
 4. Install the `stagefinch` skill into `~/.stagefinch/skills/` and symlink it into detected clients' global skill directories (never overwriting user-managed directories).
 
-> Installing into a client outside the 19 auto-detected list? Point your agent at [AGENT_INSTALL.md](./AGENT_INSTALL.md) or run `/install-stagefinch` (uses `npx stagefinch check --print-config` for exact machine paths).
+> Installing into a client outside the 19 auto-detected list? Run `npx -y stagefinch@latest guide` (or point your agent at [AGENT_INSTALL.md](./AGENT_INSTALL.md)) — it uses `npx -y stagefinch@latest check --json --offline` for exact machine paths and skill locations.
 
 <details>
 <summary>Can't reach the Chrome Web Store? Offline / developer "Load unpacked" fallback</summary>
 
-1. Run `npx stagefinch@latest install` first (copies the full extension to `~/.stagefinch/extension`; git clones use `extension/`).
+1. Run `npx -y stagefinch@latest install` first (copies the full extension to `~/.stagefinch/extension`; git clones use `extension/`).
 2. Open `chrome://extensions`, turn on **Developer mode** (top right), and click **Load unpacked** → choose `~/.stagefinch/extension` (on macOS press `⇧⌘G` to paste hidden paths).
 3. Confirm the card ID is `eknmigackgheebnojadpjepdoebpfnil` and pin it to the toolbar.
 4. Unpacked builds do not auto-update — hit the reload button on the card after upgrading the local package.
@@ -87,7 +89,7 @@ Capture the next API request on this page and export it as a runnable cURL comma
 Open my signed-in admin dashboard and summarize today's alerts in a table
 ```
 
-Click the toolbar icon to confirm the top status reads **Connected**. Still stuck? Quit your agent and run `npx stagefinch check` — every ✗ line tells you the exact command to fix it.
+Click the toolbar icon to confirm the top status reads **Connected**. Still stuck? Run `npx -y stagefinch@latest check` anytime (even while an AI agent is running — it inspects the live bridge and online Chrome profiles via read-only `role: "diag"`); every ✗ line gives the exact next step.
 
 <details>
 <summary>Per-agent MCP configuration details live in <a href="docs/AGENTS.md">docs/AGENTS.md</a> (the installer writes these for you; you rarely need them)</summary>
@@ -97,7 +99,7 @@ Click the toolbar icon to confirm the top status reads **Connected**. Still stuc
 
 ## Core features
 
-- **Attaches to the Chrome you already use.** No new browser, no data migration. Wherever you're logged in is where the agent works.
+- **Attaches to the Chrome you already use — including multiple Chrome profiles concurrently.** No new browser, no data migration. Work and personal Chrome profiles can connect simultaneously without kicking each other off; tab ownership and credential loan grants are strictly isolated per profile, and an offline target profile fails closed rather than silently switching accounts. Single-profile setups keep the popup minimal; 2+ online profiles automatically show a compact profile bar to name/annotate profiles, view active tasks across profiles, and switch the global default. Pin a specific client workspace to a desktop profile with `STAGEFINCH_CHROME_PROFILE=<profileId or unique label>` (independent of CLI mode's `STAGEFINCH_PROFILE`).
 - **Runs in the background.** Page reads and input happen in background tabs; you keep using the foreground for something else. Pages that pop their own new tab (`target=_blank`, `window.open`, middle-click) get raised by Chrome itself — that line is hard-coded in the browser process and nothing can intercept it — so on macOS a local causal guard hands the foreground back to the app you were in, within tens of milliseconds (measured: 11–100ms).
 - **Visible, and revocable.** Tabs the agent opens land in a per-session colored, named tab group; the extension popup lists in real time which tabs each session holds, with one click to release every session's hold or close everything the agent opened. To step in on a single page, click **Take over manually** on its card: the debug banner disappears and the agent is told you have it; click **Hand back to AI** to return it. Tabs *you* dragged into the group are **handed back** at the end, never closed.
 - **Page understanding that pierces Shadow DOM and cross-origin iframes.** Interactive elements carry stable `ref`s, and modal overlays inside out-of-process iframes are still detected.
@@ -180,7 +182,7 @@ Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome 
 
 | Tool | What it does |
 |---|---|
-| `browser_status` | Bridge status, which tabs this session holds, `sessionOrigin` |
+| `browser_status` | Bridge status, all online Chrome profiles (`profiles[]`, default/current profile & objective hints), which tabs this session holds, `sessionOrigin` |
 | `browser_tabs_list` | List every tab the user has open |
 | `browser_new_tab` | Open a new tab and take it over, filed into the tab group (default choice); supports `waitUntil: "load" \| "domcontentloaded" \| "commit"`, `settleMs`, and inline `snapshot` |
 | `browser_tab_use` | Take over a tab the user already had open; supports inline `snapshot` to claim and read in one step |
@@ -250,6 +252,7 @@ Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome 
   - `full` (default) — everything: click/type, `eval` / `cdp` (arbitrary code), cookie import/export (your entire login state), `websocket`, `upload_file`.
   - Older configs using `readonly` / `standard` still work, mapping to `observe` / `full` respectively (`standard` migrates toward the permissive side, so we never silently take away capability you already had).
 - **`disable` / `enable`** turn individual tools off or on on top of the profile (full names, `browser_` prefix). If a tool appears in both, `disable` wins.
+- **`chromeProfiles` (multi-profile preferences)**: stored in `~/.stagefinch/config.json` (`defaultId`, `shareHostHints`, and per-profile `label`/`note`), managed directly from the extension popup; `npx -y stagefinch@latest check` validates the config file and displays all online profiles and extension versions.
 - A broken config is safe: if the JSON is invalid, the last known-good config stays in effect — it **never silently falls back to everything-on**.
 
 **When changes take effect**: saving the file is enough; nothing on our side needs restarting. On the agent client side, Claude Code picks up the new tool list on the next turn; **for other clients, if a change doesn't take, restart that client** (reopening a session isn't always enough — some GUI clients reuse one MCP connection across sessions, and restarting the client is the action that always works).
@@ -289,7 +292,7 @@ The check and updater are **lightweight, disableable, and non-blocking**: the ve
 **Local components (MCP server + native host):**
 
 ```bash
-npx stagefinch@latest update
+npx -y stagefinch@latest update
 ```
 
 It compares your actually installed runtime (`~/.stagefinch/runtime/server.mjs`) against npm's latest version; if you're already current it does nothing. Otherwise it fetches and runs that version's installer **pinned to the exact version number**, then verifies what actually landed. It passes through `--yes`, `--agents=claude-code,codex`, and `--no-agents`, same as `install`. Offline, it just says it couldn't check — it does not fail.

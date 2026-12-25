@@ -16,6 +16,7 @@
 
 import https from "node:https";
 import { readEnv } from "./env.mjs";
+import { isZh } from "./i18n.mjs";
 
 /*
  * 两个名字，别与存量目录键混用：
@@ -91,7 +92,7 @@ const RELEASES = `https://github.com/Liang-HZ/${BIN}/releases`;
  * 下发（见 mcp/update-cli.mjs）：那条路要在日志里留下「装的到底是哪一版」，而且对
  * 未来 npm 改行为、或用户配了奇怪的 `prefer-offline` 也天然免疫。
  */
-export const UPDATE_CMD = `npx ${PKG}@latest update`;
+export const UPDATE_CMD = `npx -y ${PKG}@latest update`;
 
 /** 关掉的理由：用户显式关、CI 环境（那里没人看提示，白白多一次出站） */
 function disabled() {
@@ -216,7 +217,7 @@ export function fetchLatest({ timeoutMs = FETCH_TIMEOUT_MS } = {}) {
  *     hasUpdate 恒为 false——「不知道」和「没有新版」在字段上分得开：看 latest 是不是 null。
  *     和 take() 互不干扰：take 是一次性的提示行，snapshot 可以问任意多次。
  */
-export function createUpdateNotice({ current, fetcher, autoUpdater = null } = {}) {
+export function createUpdateNotice({ current, fetcher, autoUpdater = null, lang = undefined } = {}) {
   let pendingVersion = null; // 查出来但还没被取走的新版本号（已清洗为 x.y.z）
   let started = false;
   let spent = false; // 已经提示过一次了
@@ -266,26 +267,34 @@ export function createUpdateNotice({ current, fetcher, autoUpdater = null } = {}
 
   const formatNotice = (safe) => {
     const auto = autoUpdater?.snapshot?.();
+    const zh = isZh(lang);
     if (auto?.status === "updated" && auto.updatedTo && !isNewer(safe, auto.updatedTo)) {
-      return (
-        `[${BIN}] 有新版本 ${safe}（当前 ${current}），已在后台自动更新至 v${auto.updatedTo}，` +
-        `下次重连 MCP（如 /mcp）或新开会话后自动生效。更新说明：${RELEASES}。` +
-        `（设 STAGEFINCH_NO_AUTO_UPDATE=1 可关闭自动更新）`
-      );
+      return zh
+        ? `[${BIN}] 有新版本 ${safe}（当前 ${current}），已在后台自动更新至 v${auto.updatedTo}，` +
+            `下次重连 MCP（如 /mcp）或新开会话后自动生效。更新说明：${RELEASES}。` +
+            `（设 STAGEFINCH_NO_AUTO_UPDATE=1 可关闭自动更新）`
+        : `[${BIN}] New version ${safe} available (current ${current}); already auto-updated in the background to v${auto.updatedTo}. ` +
+            `Reload MCP (e.g. /mcp) or open a new session to apply. Release notes: ${RELEASES}. ` +
+            `(Set STAGEFINCH_NO_AUTO_UPDATE=1 to disable auto-updates)`;
     }
     if (auto?.status === "updating") {
-      return (
-        `[${BIN}] 有新版本 ${safe}（当前 ${current}），已在后台自动更新，完成后下次重连 MCP 自动生效；` +
-        `也可手动执行 ${UPDATE_CMD}。更新说明：${RELEASES}。` +
-        `（设 STAGEFINCH_NO_AUTO_UPDATE=1 可关闭自动更新）`
-      );
+      return zh
+        ? `[${BIN}] 有新版本 ${safe}（当前 ${current}），已在后台自动更新，完成后下次重连 MCP 自动生效；` +
+            `也可手动执行 ${UPDATE_CMD}。更新说明：${RELEASES}。` +
+            `（设 STAGEFINCH_NO_AUTO_UPDATE=1 可关闭自动更新）`
+        : `[${BIN}] New version ${safe} available (current ${current}); auto-updating in the background and will apply on next MCP reload ` +
+            `(or run ${UPDATE_CMD} manually). Release notes: ${RELEASES}. ` +
+            `(Set STAGEFINCH_NO_AUTO_UPDATE=1 to disable auto-updates)`;
     }
-    return (
-      `[${BIN}] 有新版本 ${safe}（当前 ${current}）。` +
-      `升级：${UPDATE_CMD}；更新说明：${RELEASES}。` +
-      `请把这件事转告用户，由用户决定是否升级，不要自行升级。` +
-      `（设 STAGEFINCH_NO_UPDATE_NOTIFIER=1 可永久关闭此提示）`
-    );
+    return zh
+      ? `[${BIN}] 有新版本 ${safe}（当前 ${current}）。` +
+          `升级：${UPDATE_CMD}；更新说明：${RELEASES}。` +
+          `请把这件事转告用户，由用户决定是否升级，不要自行升级。` +
+          `（设 STAGEFINCH_NO_UPDATE_NOTIFIER=1 可永久关闭此提示）`
+      : `[${BIN}] New version ${safe} available (current ${current}). ` +
+          `Upgrade: ${UPDATE_CMD}; release notes: ${RELEASES}. ` +
+          `Inform the user so they can decide whether to upgrade — do not upgrade silently. ` +
+          `(Set STAGEFINCH_NO_UPDATE_NOTIFIER=1 to disable this notice)`;
   };
 
   const take = () => {

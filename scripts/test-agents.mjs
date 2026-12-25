@@ -24,6 +24,8 @@ import * as install from "./install.mjs";
 import { pickMulti } from "./pick.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+// 既有断言面向中文输出；本文件末尾另设双语专项用例显式验证 STAGEFINCH_LANG=en / --lang=en（零中文泄漏）
+process.env.STAGEFINCH_LANG = "zh";
 
 // Windows 的注册表是**全局**的，HOME 沙盒罩不住它：runInstaller 的每一遍安装若不把
 // HKCU 写入指到自造的键，就会把真实用户生效中的 Chrome 注册键改写到本文件的临时
@@ -1317,7 +1319,7 @@ if (process.platform !== "win32") {
   fs.mkdirSync(path.dirname(legacyClaudeLink), { recursive: true });
   fs.symlinkSync(legacyTarget, legacyClaudeLink, "dir");
 
-  const r1 = runInstaller(["--yes", "--no-agents"], home);
+  const r1 = runInstaller(["--yes"], home);
   const claudeLink = path.join(home, ".claude", "skills", "stagefinch");
   const cursorLink = path.join(home, ".cursor", "skills", "stagefinch");
   check("检测到 ~/.claude 与 ~/.cursor 时自动链接 stagefinch skill", r1.status === 0 && fs.lstatSync(claudeLink).isSymbolicLink() && fs.lstatSync(cursorLink).isSymbolicLink(), r1.out.slice(-400));
@@ -1342,6 +1344,58 @@ if (process.platform !== "win32") {
 
   const un = runInstaller(["--uninstall"], home);
   check("卸载移除托管 skill 链接且保留用户自定义 skill", un.status === 0 && !fs.existsSync(claudeLink) && !fs.existsSync(cursorLink) && fs.readFileSync(path.join(customSkill, "SKILL.md"), "utf8") === "custom-user-skill", un.out.slice(-400));
+  fs.rmSync(home, { recursive: true, force: true });
+}
+
+if (process.platform !== "win32") {
+  console.log("\n\x1b[1mP1 回归：--no-agents 与 --agents=<id> 严格隔离 skill 链接，同时仍刷新既有受管副本\x1b[0m");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "sf-noagents-skill-"));
+  SANDBOX_HOMES.push(home);
+  fakeBrowserDir(home);
+  fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".cursor"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".agents"), { recursive: true });
+  const origClaudeJson = canonicalJson({ mcpServers: { keep: { command: "echo", args: ["ok"] } } });
+  fs.writeFileSync(path.join(home, ".claude.json"), origClaudeJson);
+
+  // 1. --yes --no-agents：不动 ~/.claude.json，也不在 ~/.claude / ~/.cursor / ~/.agents 下新建任何 skill 链接
+  const rNoAgents = runInstaller(["--yes", "--no-agents"], home);
+  check("--no-agents 安装退出码 0 且本地 ~/.stagefinch/skills/stagefinch 已安装", rNoAgents.status === 0 && fs.existsSync(path.join(home, ".stagefinch", "skills", "stagefinch", "SKILL.md")), rNoAgents.out.slice(-400));
+  check("--no-agents 不改动 ~/.claude.json", fs.readFileSync(path.join(home, ".claude.json"), "utf8") === origClaudeJson);
+  check(
+    "--no-agents 不在 ~/.claude、~/.cursor、~/.agents 下新建 skill 软链",
+    !fs.existsSync(path.join(home, ".claude", "skills", "stagefinch")) &&
+      !fs.existsSync(path.join(home, ".cursor", "skills", "stagefinch")) &&
+      !fs.existsSync(path.join(home, ".agents", "skills", "stagefinch")),
+    rNoAgents.out.slice(-400)
+  );
+
+  // 2. --yes --agents=cursor：只链接 Cursor，不动 Claude Code / ~/.agents / ~/.claude.json
+  const rCursorOnly = runInstaller(["--yes", "--agents=cursor"], home);
+  check("--agents=cursor 仅创建 ~/.cursor/skills/stagefinch 软链", rCursorOnly.status === 0 && fs.lstatSync(path.join(home, ".cursor", "skills", "stagefinch")).isSymbolicLink(), rCursorOnly.out.slice(-400));
+  check(
+    "--agents=cursor 不在 ~/.claude 或 ~/.agents 下新建 skill 链接且不动 ~/.claude.json",
+    !fs.existsSync(path.join(home, ".claude", "skills", "stagefinch")) &&
+      !fs.existsSync(path.join(home, ".agents", "skills", "stagefinch")) &&
+      fs.readFileSync(path.join(home, ".claude.json"), "utf8") === origClaudeJson
+  );
+
+  // 3. 既有受管 skill 副本（如 Windows auto-update）在 --no-agents 下仍会被刷新，但未链接的 ~/.agents 仍不被新建
+  const managedCopy = path.join(home, ".claude", "skills", "stagefinch");
+  fs.mkdirSync(managedCopy, { recursive: true });
+  fs.writeFileSync(path.join(managedCopy, ".stagefinch-managed-skill"), "managed by stagefinch installer\n");
+  fs.writeFileSync(path.join(managedCopy, "SKILL.md"), "stale-skill-content");
+  const rRefresh = runInstaller(["--yes", "--no-agents"], home);
+  const refreshedSkill = fs.readFileSync(path.join(managedCopy, "SKILL.md"), "utf8");
+  check(
+    "--no-agents 仍刷新已存在的受管 skill 副本/软链（保障 auto-update），且不新建 ~/.agents 链接与不动 ~/.claude.json",
+    rRefresh.status === 0 &&
+      refreshedSkill !== "stale-skill-content" &&
+      refreshedSkill.includes("stagefinch") &&
+      !fs.existsSync(path.join(home, ".agents", "skills", "stagefinch")) &&
+      fs.readFileSync(path.join(home, ".claude.json"), "utf8") === origClaudeJson,
+    rRefresh.out.slice(-400)
+  );
   fs.rmSync(home, { recursive: true, force: true });
 }
 
@@ -1389,7 +1443,7 @@ console.log("\n\x1b[1mS3: 干净 HOME 安装器递归同步 extension/sw/* 与 m
   const swMods = fs.readdirSync(path.join(ROOT, "extension", "sw")).filter((f) => f.endsWith(".js")).sort();
   const missingSw = swMods.filter((f) => !fs.existsSync(path.join(rt, "extension", "sw", f)));
   check("S3: 运行时完整同步全部 extension/sw/*.js 子模块", swMods.length >= 10 && missingSw.length === 0, missingSw.join(", "));
-  const mcpMods = ["server.mjs", "bridge-owner-peer.mjs", "file-guards.mjs", "secret-gates.mjs", "batch.mjs", "tools-schema.mjs", "token.mjs", "config.mjs", "env.mjs"];
+  const mcpMods = ["server.mjs", "bridge-owner-peer.mjs", "file-guards.mjs", "secret-gates.mjs", "batch.mjs", "tools-schema.mjs", "token.mjs", "config.mjs", "env.mjs", "i18n.mjs"];
   const missingMcp = mcpMods.filter((f) => !fs.existsSync(path.join(rt, f)));
   check("S3: 运行时完整同步全部拆分后的 mcp/*.mjs 子模块", missingMcp.length === 0, missingMcp.join(", "));
 
@@ -1684,6 +1738,77 @@ if (process.platform !== "win32") {
 
     fs.rmSync(home, { recursive: true, force: true });
   }
+}
+
+// --------------------------------------------------------------- Phase-2: 双语 EN/ZH、未收录客户端提示与本地解压扩展状态
+if (process.platform !== "win32") {
+  console.log("\n\x1b[1mPhase-2: EN/ZH 双语 CLI（EN 零中文泄漏）+ 本地解压扩展 ok + 0 内置客户端告警\x1b[0m");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "sf-i18n-cli-"));
+  SANDBOX_HOMES.push(home);
+  const chromeBase = fakeBrowserDir(home);
+  // 模拟离线/国内用户通过「加载已解压」安装本地扩展
+  const defDir = path.join(chromeBase, "Default");
+  fs.mkdirSync(defDir, { recursive: true });
+  fs.writeFileSync(path.join(defDir, "Preferences"), "{}");
+  fs.writeFileSync(
+    path.join(defDir, "Secure Preferences"),
+    JSON.stringify({
+      extensions: {
+        settings: {
+          eknmigackgheebnojadpjepdoebpfnil: { location: 4, path: path.join(home, ".stagefinch", "extension") },
+        },
+      },
+    })
+  );
+
+  const CJK_RE = /[\u4e00-\u9fff]/;
+
+  // 1. STAGEFINCH_LANG=en 全程零中文泄漏（install --no-agents / check / check --json / uninstall）
+  const enInstall = runInstaller(["--yes", "--no-agents", "--lang=en"], home, { STAGEFINCH_LANG: "en", LANG: "en_US.UTF-8" });
+  check("EN install --yes --no-agents 退出码 0", enInstall.status === 0, enInstall.out.slice(-400));
+  check("EN install 输出零中文字符", !CJK_RE.test(enInstall.out), enInstall.out.match(/.*[\u4e00-\u9fff].*/)?.[0] || "");
+  check("EN install 本地解压扩展报 ok（✓），不再用吓人告警", /✓.*unpacked extension loaded/i.test(enInstall.out), enInstall.out.slice(0, 600));
+  check(
+    "EN install 通用未收录片段同时给出 GUI launcher 与 CLI/npx 写法",
+    enInstall.out.includes("mcp-launcher.sh") && enInstall.out.includes("npx -y stagefinch serve"),
+    enInstall.out.slice(-500)
+  );
+
+  // 2. check 在 0 个内置客户端注册时给出明确提示/告警（人类输出 + --json）
+  const enCheck = runInstaller(["--check", "--lang=en"], home, { STAGEFINCH_LANG: "en", LANG: "en_US.UTF-8" });
+  check("EN check 输出零中文字符", !CJK_RE.test(enCheck.out), enCheck.out.match(/.*[\u4e00-\u9fff].*/)?.[0] || "");
+  check("EN check 在 0 内置客户端注册时输出清晰提醒", /No built-in AI client is currently registered/i.test(enCheck.out), enCheck.out.slice(-600));
+
+  const jsonCheck = runInstaller(["--check", "--json", "--offline", "--lang=en"], home, { STAGEFINCH_LANG: "en", LANG: "en_US.UTF-8" });
+  let parsedJson = null;
+  try {
+    parsedJson = JSON.parse(jsonCheck.out);
+  } catch {}
+  check("check --json --offline 输出纯合法 JSON 且无 ANSI", !!parsedJson && !jsonCheck.out.includes("\x1b["), jsonCheck.out.slice(0, 200));
+  check("check --json 正确识别 unpacked 扩展并标记 registeredAgentCount=0 与告警", parsedJson?.extension?.loaded === true && parsedJson?.extension?.unpackedInstalled === true && parsedJson?.registeredAgentCount === 0 && parsedJson?.warnings?.includes("no_builtin_agent_registered"), JSON.stringify(parsedJson?.warnings));
+
+  // 3. EN 模式注册/卸载内置客户端零中文，且跨语言（EN 装 → ZH 卸）完整摘除管理注释与配置
+  fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".codex", "config.toml"), 'model = "o3"\n');
+  const enCodex = runInstaller(["--yes", "--agents=codex", "--lang=en"], home, { STAGEFINCH_LANG: "en", LANG: "en_US.UTF-8" });
+  const tomlAfter = fs.readFileSync(path.join(home, ".codex", "config.toml"), "utf8");
+  check("EN 模式写入英文管理注释且输出零中文", enCodex.status === 0 && !CJK_RE.test(enCodex.out) && tomlAfter.includes("# Managed by stagefinch installer"), tomlAfter);
+
+  const zhUninstall = runInstaller(["--uninstall", "--lang=zh"], home, { STAGEFINCH_LANG: "zh" });
+  const tomlUninstalled = fs.readFileSync(path.join(home, ".codex", "config.toml"), "utf8");
+  check("跨语言卸载（EN 装 → ZH 卸）干净摘除表与英文注释，保留其余内容", zhUninstall.status === 0 && !tomlUninstalled.includes("stagefinch") && tomlUninstalled.includes('model = "o3"'), tomlUninstalled);
+
+  const enUninstall = runInstaller(["--uninstall", "--lang=en"], home, { STAGEFINCH_LANG: "en", LANG: "en_US.UTF-8" });
+  check("EN uninstall 输出零中文字符", enUninstall.status === 0 && !CJK_RE.test(enUninstall.out), enUninstall.out.match(/.*[\u4e00-\u9fff].*/)?.[0] || "");
+
+  // 4. listSocks 中英标签
+  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-socks-en-"));
+  fs.writeFileSync(path.join(sockDir, "bridge.sock"), "");
+  check("listSocks(dir, 'en') 返回 Desktop 标签", install.listSocks(sockDir, "en")[0]?.[0] === "Desktop");
+  check("listSocks(dir, 'zh') 返回 桌面 标签", install.listSocks(sockDir, "zh")[0]?.[0] === "桌面");
+  fs.rmSync(sockDir, { recursive: true, force: true });
+
+  fs.rmSync(home, { recursive: true, force: true });
 }
 
 // --------------------------------------------------------------- 收尾

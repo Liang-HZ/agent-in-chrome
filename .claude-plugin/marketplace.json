@@ -1,0 +1,27 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "stagefinch",
+  "version": "0.65.0",
+  "description": "Official Stagefinch plugin marketplace for local AI browser automation & Chrome MCP.",
+  "owner": {
+    "name": "Liang",
+    "email": "liang@liangai.org"
+  },
+  "plugins": [
+    {
+      "name": "stagefinch",
+      "version": "0.65.0",
+      "description": "Local AI browser automation & Chrome MCP plugin — drive your real signed-in Chrome tabs with zero cloud relay and zero telemetry.",
+      "author": {
+        "name": "Liang",
+        "email": "liang@liangai.org",
+        "url": "https://liangai.org"
+      },
+      "homepage": "https://stagefinch.dev",
+      "repository": "https://github.com/Liang-HZ/stagefinch",
+      "license": "Apache-2.0",
+      "category": "development",
+      "source": "./"
+    }
+  ]
+}

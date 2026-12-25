@@ -594,7 +594,7 @@
 
     <div id="paneAgent">
       <div class="cmd-card">
-        <code class="cmd-code" id="agentCmd">帮我安装 Stagefinch，按 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md 执行</code>
+        <code class="cmd-code" id="agentCmd">帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。</code>
         <button class="btn-primary" id="copyAgent" type="button">复制</button>
       </div>
       <p class="hint" id="agentHint">直接发给 Claude Code、Cursor、Windsurf、Codex、Antigravity、Gemini CLI 等任意 AI 客户端，它会替你完成安装、注册 MCP 并配置 Skill。</p>
@@ -602,7 +602,7 @@
 
     <div id="paneCli" hidden>
       <div class="cmd-card">
-        <code class="cmd-code" id="cliCmd">npx stagefinch@latest install</code>
+        <code class="cmd-code" id="cliCmd">npx -y stagefinch@latest install</code>
         <button class="btn-primary" id="copyCli" type="button">复制</button>
       </div>
       <p class="hint" id="cliHint">需要 Node.js 18+。自动写入 native host、注册本机已装的 19 家客户端并同步 Skill（改前自动备份、全部可逆）。</p>
@@ -678,4 +678,5 @@
   <span>by Liang · <a href="https://liangai.org" target="_blank">liangai.org</a></span>
 </footer>
 
+<script src="i18n.js"></script>
 <script src="welcome.js"></script>

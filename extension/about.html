@@ -1,10 +1,10 @@
 <!doctype html>
 <meta charset="utf-8" />
-<title>Stagefinch — 属性与本机位置</title>
+<title data-zh="Stagefinch — 属性与本机位置" data-en="Stagefinch — Local Files &amp; Privacy">Stagefinch — 属性与本机位置</title>
 <!-- 扩展的属性页（chrome-extension://<id>/about.html）：说明这个扩展是什么、
      要哪些权限各做什么用、在本机写下哪些文件、以及此刻的版本与连接状态。
      纯静态说明页，动态那几处（版本、扩展 ID、连接状态、更新提示）由 about.js 填，
-     左侧目录高亮与状态胶囊配色由 about-toc.js 管。 -->
+     左侧目录高亮与状态胶囊配色由 about-toc.js 管，双语切换由 i18n.js 管。 -->
 <style>
   :root {
     color-scheme: light dark;
@@ -81,6 +81,18 @@
   .pill { flex: none; font-size: 12px; color: var(--mut); background: var(--code); border-radius: 99px; padding: 3px 10px; }
   .pill.state { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--ok); background: var(--ok-bg); }
   .pill.state .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .lang-btn {
+    flex: none;
+    border: 1px solid var(--bd);
+    background: var(--surf);
+    color: var(--mut);
+    border-radius: 99px;
+    padding: 4px 12px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .lang-btn:hover { border-color: var(--acc); color: var(--acc); }
 
   /* ---- 正文：左目录 + 单栏正文，不再是一列长卡片 ---- */
   .wrap { max-width: 1080px; margin: 0 auto; padding: 36px 32px 96px; display: grid; grid-template-columns: 200px 1fr; gap: 48px; align-items: start; }
@@ -142,103 +154,145 @@
     <img src="icons/icon-32.png" alt="" />
     <div class="brand">
       <div class="name">Stagefinch</div>
-      <div class="where">属性与本机位置</div>
+      <div class="where" data-zh="属性与本机位置" data-en="Local files &amp; privacy">属性与本机位置</div>
     </div>
-    <span class="pill state"><span class="dot"></span><span id="state">检查中…</span></span>
+    <span class="pill state"><span class="dot"></span><span id="state" data-connected="0">检查中…</span></span>
     <span class="pill">v<span id="version">…</span></span>
+    <button class="lang-btn" id="langToggle" type="button" data-zh="English" data-en="中文">English</button>
   </div>
 </div>
 
 <div class="wrap">
   <nav class="toc">
-    <div class="t">本页内容</div>
-    <a class="on" href="#files">它在你本机写什么</a>
-    <a href="#perms">扩展权限逐条</a>
-    <a href="#net">网络出站</a>
-    <a href="#blind">哪些东西读不到</a>
-    <a href="#update">更新与来源</a>
-    <div class="id">扩展 ID<br /><code id="extid">…</code></div>
+    <div class="t" data-zh="本页内容" data-en="On this page">本页内容</div>
+    <a class="on" href="#files" data-zh="它在你本机写什么" data-en="Local files">它在你本机写什么</a>
+    <a href="#perms" data-zh="扩展权限逐条" data-en="Permissions">扩展权限逐条</a>
+    <a href="#net" data-zh="网络出站" data-en="Network traffic">网络出站</a>
+    <a href="#blind" data-zh="哪些东西读不到" data-en="What is redacted">哪些东西读不到</a>
+    <a href="#update" data-zh="更新与来源" data-en="Updates &amp; source">更新与来源</a>
+    <div class="id"><span data-zh="扩展 ID" data-en="Extension ID">扩展 ID</span><br /><code id="extid">…</code></div>
   </nav>
 
   <div class="body">
-    <h1>它在你电脑上动了什么</h1>
-    <p class="lede">全部摊开讲：写到哪些文件、要哪些权限、什么时候联网、哪些内容它读不到。</p>
+    <h1 data-zh="它在你电脑上动了什么" data-en="What Stagefinch touches on your machine">它在你电脑上动了什么</h1>
+    <p class="lede" data-zh="全部摊开讲：写到哪些文件、要哪些权限、什么时候联网、哪些内容它读不到。" data-en="Full transparency: every local file written, every permission requested, when it connects to the network, and what stays redacted.">全部摊开讲：写到哪些文件、要哪些权限、什么时候联网、哪些内容它读不到。</p>
 
     <div class="note">
-      <b>想看你机器上的真实绝对路径？</b>终端跑 <code>npx stagefinch check</code>，
-      它会打印本机实际解析出的每个路径、权限位、以及连接令牌是否就位（不会打印令牌本身）。
+      <b data-zh="想看你机器上的真实绝对路径？" data-en="Want to see exact absolute paths on this machine?">想看你机器上的真实绝对路径？</b>
+      <span data-zh="终端跑 " data-en=" Run ">终端跑 </span><code>npx -y stagefinch@latest check</code><span data-zh="，它会打印本机实际解析出的每个路径、权限位、以及连接令牌是否就位（不会打印令牌本身）。" data-en=" in your terminal to print resolved paths, permissions, and bridge token status (the token value itself is never printed).">，它会打印本机实际解析出的每个路径、权限位、以及连接令牌是否就位（不会打印令牌本身）。</span>
     </div>
 
-    <h2 id="files">它在你本机写什么</h2>
-    <p class="say">八处，全部在你的 home 目录和 agent 自己的配置里。</p>
+    <h2 id="files" data-zh="它在你本机写什么" data-en="Local files written">它在你本机写什么</h2>
+    <p class="say" data-zh="全部落在你的 home 目录和 agent 自己的配置里，全部可逆。" data-en="Everything lives inside your home directory and your AI client's own config — fully reversible.">全部落在你的 home 目录和 agent 自己的配置里，全部可逆。</p>
     <div class="card">
       <table>
-        <tr><th>位置</th><th>内容</th><th>保留</th></tr>
-        <tr><td><code>~/.stagefinch/runtime/</code></td><td>运行时代码副本、启动脚本</td><td class="keep">卸载时删除</td></tr>
-        <tr><td><code>~/.stagefinch/token</code></td><td>本机连接令牌（<code>0600</code>）。没有它的本地进程连不上你的浏览器</td><td class="keep">卸载时删除</td></tr>
-        <tr><td><code>~/.stagefinch/traces/</code></td><td>操作留痕：每步工具名、打码后入参、当时页面 URL 与标题</td><td class="keep">40 会话 / 7 天</td></tr>
-        <tr><td><code>~/.stagefinch/screenshots/</code></td><td>agent 要求的截图</td><td class="keep">最近 100 张</td></tr>
-        <tr><td><code>~/.stagefinch/cookies/</code></td><td>你显式要求导出的 cookie（目录 <code>0700</code>、文件 <code>0600</code>）</td><td class="keep forever">不自动清理</td></tr>
-        <tr><td><code>~/.stagefinch/auto-update.*</code></td><td>后台自动更新状态、排他锁与日志（不含页面内容）</td><td class="keep">卸载时删除</td></tr>
-        <tr><td><code>~/.stagefinch/*.log</code></td><td>连接日志（不含页面内容，超过 2MB 轮转一代）</td><td class="keep">卸载时删除</td></tr>
-        <tr><td>各浏览器 <code>NativeMessagingHosts/</code></td><td>一份 host 注册清单 <code id="hostname">…</code></td><td class="keep">卸载时删除</td></tr>
-        <tr><td>你的 agent 的 MCP 配置</td><td>一条 server 注册（写前自动备份原文件）</td><td class="keep">卸载时移除</td></tr>
+        <tr>
+          <th data-zh="位置" data-en="Location">位置</th>
+          <th data-zh="内容" data-en="Contents">内容</th>
+          <th data-zh="保留" data-en="Retention">保留</th>
+        </tr>
+        <tr>
+          <td><code>~/.stagefinch/runtime/</code></td>
+          <td data-zh="运行时代码副本、启动脚本" data-en="Local runtime files and launchers">运行时代码副本、启动脚本</td>
+          <td class="keep" data-zh="卸载时删除" data-en="Removed on uninstall">卸载时删除</td>
+        </tr>
+        <tr>
+          <td><code>~/.stagefinch/token</code></td>
+          <td><span data-zh="本机连接令牌（" data-en="Per-machine bridge token (">本机连接令牌（</span><code>0600</code><span data-zh="）。没有它的本地进程连不上你的浏览器" data-en="). Local processes without it cannot connect to your browser">）。没有它的本地进程连不上你的浏览器</span></td>
+          <td class="keep" data-zh="卸载时删除" data-en="Removed on uninstall">卸载时删除</td>
+        </tr>
+        <tr>
+          <td><code>~/.stagefinch/traces/</code></td>
+          <td data-zh="操作留痕：每步工具名、打码后入参、当时页面 URL 与标题" data-en="Action traces: tool names, redacted args, page URL &amp; title">操作留痕：每步工具名、打码后入参、当时页面 URL 与标题</td>
+          <td class="keep" data-zh="40 会话 / 7 天" data-en="40 sessions / 7 days">40 会话 / 7 天</td>
+        </tr>
+        <tr>
+          <td><code>~/.stagefinch/screenshots/</code></td>
+          <td data-zh="agent 要求的截图" data-en="Screenshots requested by your AI agent">agent 要求的截图</td>
+          <td class="keep" data-zh="最近 100 张" data-en="Last 100 files">最近 100 张</td>
+        </tr>
+        <tr>
+          <td><code>~/.stagefinch/cookies/</code></td>
+          <td><span data-zh="你显式要求导出的 cookie（目录 " data-en="Explicitly exported cookies (dir ">你显式要求导出的 cookie（目录 </span><code>0700</code><span data-zh="、文件 " data-en=", file ">、文件 </span><code>0600</code><span data-zh="）" data-en=")">）</span></td>
+          <td class="keep forever" data-zh="请手动清理" data-en="Manual cleanup">请手动清理</td>
+        </tr>
+        <tr>
+          <td><code>~/.stagefinch/auto-update.*</code></td>
+          <td data-zh="后台自动更新状态、排他锁与日志（不含页面内容）" data-en="Background auto-update state, lock, and log (no page data)">后台自动更新状态、排他锁与日志（不含页面内容）</td>
+          <td class="keep" data-zh="卸载时删除" data-en="Removed on uninstall">卸载时删除</td>
+        </tr>
+        <tr>
+          <td><code>~/.stagefinch/*.log</code></td>
+          <td data-zh="连接日志（不含页面内容，超过 2MB 轮转一代）" data-en="Bridge connection logs (no page content, rotated at 2 MB)">连接日志（不含页面内容，超过 2MB 轮转一代）</td>
+          <td class="keep" data-zh="卸载时删除" data-en="Removed on uninstall">卸载时删除</td>
+        </tr>
+        <tr>
+          <td><span data-zh="各浏览器 " data-en="Browser ">各浏览器 </span><code>NativeMessagingHosts/</code></td>
+          <td><span data-zh="一份 host 注册清单 " data-en="Native host manifest ">一份 host 注册清单 </span><code id="hostname">…</code></td>
+          <td class="keep" data-zh="卸载时删除" data-en="Removed on uninstall">卸载时删除</td>
+        </tr>
+        <tr>
+          <td data-zh="你的 agent 的 MCP 配置" data-en="Your AI client's MCP config">你的 agent 的 MCP 配置</td>
+          <td><span data-zh="一条 " data-en="Single ">一条 </span><code>stagefinch</code><span data-zh=" server 注册（写前自动备份原文件）" data-en=" server entry (original file backed up first)"> server 注册（写前自动备份原文件）</span></td>
+          <td class="keep" data-zh="卸载时移除" data-en="Removed on uninstall">卸载时移除</td>
+        </tr>
       </table>
     </div>
 
     <div class="note warn" style="margin-top: 16px">
-      <b>cookie 导出是明文凭据</b><br />
-      只有你（或你让 agent）显式调用 <code>browser_cookies_export</code> 才会产生，用途是把登录态搬到另一个浏览器实例。默认只把文件路径返回给模型，不返回明文。<b>用完请自己删掉那个文件</b>——它不会自动过期。
+      <b data-zh="cookie 导出是明文凭据" data-en="Exported cookies are plaintext credentials">cookie 导出是明文凭据</b><br />
+      <span data-zh="只有你（或你让 agent）显式调用 " data-en="Created only when you explicitly approve ">只有你（或你让 agent）显式调用 </span><code>browser_cookies_export</code><span data-zh=" 才会产生，用途是把登录态搬到另一个浏览器实例。默认只把文件路径返回给模型，不返回明文。" data-en=" to transfer login state to another browser instance. By default only the file path is returned to the model, never plaintext values. "> 才会产生，用途是把登录态搬到另一个浏览器实例。默认只把文件路径返回给模型，不返回明文。</span><b data-zh="用完请自己删掉那个文件" data-en="Delete custom exported files once done">用完请自己删掉那个文件</b><span data-zh="——自定义路径导出的文件不会自动过期。" data-en=" — files exported to custom paths do not auto-expire.">——自定义路径导出的文件不会自动过期。</span>
     </div>
 
-    <h2 id="perms">扩展权限逐条</h2>
-    <p class="say">manifest 里申请的每一项，以及它到底用来干什么。</p>
+    <h2 id="perms" data-zh="扩展权限逐条" data-en="Chrome extension permissions">扩展权限逐条</h2>
+    <p class="say" data-zh="manifest 里申请的每一项，以及它到底用来干什么。" data-en="Every permission declared in manifest.json and why it is needed.">manifest 里申请的每一项，以及它到底用来干什么。</p>
     <div class="card rows">
-      <div><code>debugger</code><div class="why">核心机制：通过 Chrome 调试协议读页面、发可信输入事件。<b>接管期间页面顶部有关不掉的提示条</b>，这是 Chrome 的安全设计。</div></div>
-      <div><code>nativeMessaging</code><div class="why">与本机 MCP server 之间的唯一通道。</div></div>
-      <div><code>tabs</code> / <code>tabGroups</code><div class="why">列标签页；把 agent 开的页收进可见的彩色标签组。</div></div>
-      <div><code>scripting</code><div class="why">页面快照与元素定位的注入式管线。</div></div>
-      <div><code>storage</code><div class="why">会话-标签页归属表（浏览器会话存储，关浏览器即清）。</div></div>
-      <div><code>alarms</code><div class="why">service worker 被回收后自动拉起重连。</div></div>
-      <div><code>&lt;all_urls&gt;</code><div class="why">agent 要能操作你指定的任意站点；去哪由你的指令决定。</div></div>
+      <div><code>debugger</code><div class="why"><span data-zh="核心机制：通过 Chrome 调试协议读页面、发可信输入事件。" data-en="Core engine: reads pages and sends trusted input via Chrome DevTools Protocol. ">核心机制：通过 Chrome 调试协议读页面、发可信输入事件。</span><b data-zh="接管期间页面顶部有关不掉的提示条" data-en="Chrome always displays a banner while attached">接管期间页面顶部有关不掉的提示条</b><span data-zh="，这是 Chrome 的安全设计。" data-en=" as a built-in security guarantee.">，这是 Chrome 的安全设计。</span></div></div>
+      <div><code>nativeMessaging</code><div class="why" data-zh="与本机 MCP server 之间的唯一通道。" data-en="The sole local IPC channel to your MCP server.">与本机 MCP server 之间的唯一通道。</div></div>
+      <div><code>tabs</code> / <code>tabGroups</code><div class="why" data-zh="列标签页；把 agent 开的页收进可见的彩色标签组。" data-en="Lists tabs and isolates agent tabs into visible colored tab groups.">列标签页；把 agent 开的页收进可见的彩色标签组。</div></div>
+      <div><code>scripting</code><div class="why" data-zh="页面快照与元素定位的注入式管线。" data-en="Injected snapshot and element indexing pipeline.">页面快照与元素定位的注入式管线。</div></div>
+      <div><code>storage</code><div class="why" data-zh="会话-标签页归属表（浏览器会话存储，关浏览器即清）与偏好设置。" data-en="Session tab ownership (cleared on browser exit), preferences, and per-domain cookie approvals.">会话-标签页归属表（浏览器会话存储，关浏览器即清）与偏好设置。</div></div>
+      <div><code>alarms</code><div class="why" data-zh="service worker 被回收后自动拉起重连。" data-en="Wakes the MV3 service worker to reconnect after idle suspension.">service worker 被回收后自动拉起重连。</div></div>
+      <div><code>&lt;all_urls&gt;</code><div class="why" data-zh="agent 要能操作你指定的任意站点；去哪由你的指令决定。" data-en="Allows operating on whichever sites you ask your AI agent to visit.">agent 要能操作你指定的任意站点；去哪由你的指令决定。</div></div>
     </div>
 
-    <h2 id="net">网络出站</h2>
-    <p class="prose">产品自身<b>不向任何服务器发送数据</b>：没有遥测、没有统计、没有崩溃上报，全部是本机进程间通信。唯一例外是版本更新检查与后台同主版本自动更新（向 npm 查询最新版本号并在发现同主版本新版时静默同步本机运行时），不携带任何本机信息；设 <code>STAGEFINCH_NO_AUTO_UPDATE=1</code> 可关闭自动更新，设 <code>STAGEFINCH_NO_UPDATE_NOTIFIER=1</code> 或 CI 环境下完全不查。agent 访问哪些网页，完全由你的指令决定。</p>
+    <h2 id="net" data-zh="网络出站" data-en="Network traffic">网络出站</h2>
+    <p class="prose"><span data-zh="产品自身" data-en="Stagefinch itself ">产品自身</span><b data-zh="不向任何服务器发送数据" data-en="sends zero data to any server">不向任何服务器发送数据</b><span data-zh="：没有遥测、没有统计、没有崩溃上报，全部是本机进程间通信。唯一例外是版本更新检查与后台同主版本自动更新（向 npm 查询最新版本号并在发现同主版本新版时静默同步本机运行时），不携带任何本机信息；设 " data-en=": no telemetry, no analytics, no crash reports — 100% local IPC. The only outbound request is a version check (and optional same-major background runtime update) against registry.npmjs.org carrying zero machine info. Set ">：没有遥测、没有统计、没有崩溃上报，全部是本机进程间通信。唯一例外是版本更新检查与后台同主版本自动更新（向 npm 查询最新版本号并在发现同主版本新版时静默同步本机运行时），不携带任何本机信息；设 </span><code>STAGEFINCH_NO_AUTO_UPDATE=1</code><span data-zh=" 可关闭自动更新，设 " data-en=" to disable auto-updates, or "> 可关闭自动更新，设 </span><code>STAGEFINCH_NO_UPDATE_NOTIFIER=1</code><span data-zh=" 或 CI 环境下完全不查。agent 访问哪些网页，完全由你的指令决定。" data-en=" (or CI) to disable version checks completely. Which websites your agent visits depends solely on your prompts."> 或 CI 环境下完全不查。agent 访问哪些网页，完全由你的指令决定。</span></p>
 
-    <h2 id="blind">哪些东西读不到</h2>
+    <h2 id="blind" data-zh="哪些东西读不到" data-en="What is redacted by default">哪些东西读不到</h2>
     <ul class="prose">
-      <li>密码框、信用卡号、CVV、短信验证码的<b>值</b>不会出现在任何页面读取结果里，只报「已填写（N 字符）」。</li>
-      <li>操作留痕里输入的文本<b>只记长度</b>；Cookie、Authorization、token、api key 等字段一律打码。</li>
+      <li><span data-zh="密码框、信用卡号、CVV、短信验证码的" data-en="Values of password, card number, CVV, and OTP inputs are ">密码框、信用卡号、CVV、短信验证码的</span><b data-zh="值" data-en="never returned">值</b><span data-zh="不会出现在任何页面读取结果里，只报「已填写（N 字符）」。" data-en=" in page reads — only their length is reported.">不会出现在任何页面读取结果里，只报「已填写（N 字符）」。</span></li>
+      <li><span data-zh="操作留痕里输入的文本" data-en="Typed text in traces records ">操作留痕里输入的文本</span><b data-zh="只记长度" data-en="length only">只记长度</b><span data-zh="；Cookie、Authorization、token、api key 等字段一律打码。" data-en="; Cookie, Authorization, token, and API key fields are redacted by default.">；Cookie、Authorization、token、api key 等字段一律打码。</span></li>
     </ul>
-    <p class="aside">如实告知的边界：打码认的是「字段名像凭据」。agent 主动执行 JS 把 <code>document.cookie</code> 读进普通变量时，打码认不出来。</p>
+    <p class="aside"><span data-zh="如实告知的边界：打码认的是「字段名像凭据」。agent 主动执行 JS 把 " data-en="Honest boundary: field redaction matches credential-like keys and known secret shapes. If an agent runs JS to copy ">如实告知的边界：打码认的是「字段名像凭据」。agent 主动执行 JS 把 </span><code>document.cookie</code><span data-zh=" 读进普通变量时，打码可能认不出来（可在弹窗「偏好」切换到「观察」档关闭 eval）。" data-en=" into an ordinary variable, redaction may not detect it (switch to Observe tier in popup Settings to disable eval)."> 读进普通变量时，打码可能认不出来（可在弹窗「偏好」切换到「观察」档关闭 eval）。</span></p>
 
-    <h2 id="update">更新与来源</h2>
+    <h2 id="update" data-zh="更新与来源" data-en="Updates &amp; source">更新与来源</h2>
     <div class="duo">
       <div class="card">
-        <div class="k">版本状态</div>
+        <div class="k" data-zh="版本状态" data-en="Version status">版本状态</div>
         <p class="v muted" id="updateLine">检查中…</p>
       </div>
       <div class="card">
-        <div class="k">怎么更新</div>
+        <div class="k" data-zh="怎么更新" data-en="How updates work">怎么更新</div>
         <div class="v">
-          商店装的扩展：Chrome 自动更新。<br />
-          本机组件：同主版本更新会在后台自动预装（下次重连 MCP 生效），也可随时手动跑 <code>npx stagefinch@latest update</code>。
-          <div style="margin-top: 8px; font-weight: 600">跨主版本不自动覆盖；设 <code>STAGEFINCH_NO_AUTO_UPDATE=1</code> 可随时关闭自动更新。</div>
+          <span data-zh="商店装的扩展：Chrome 自动更新。" data-en="Chrome Web Store extension: auto-updated by Chrome.">商店装的扩展：Chrome 自动更新。</span><br />
+          <span data-zh="本机组件：同主版本更新会在后台自动预装（下次重连 MCP 生效），也可随时手动跑 " data-en="Local bridge: same-major updates stage silently in the background (active on next MCP reload), or run ">本机组件：同主版本更新会在后台自动预装（下次重连 MCP 生效），也可随时手动跑 </span><code>npx -y stagefinch@latest update</code><span data-zh="。" data-en=" anytime.">。</span>
+          <div style="margin-top: 8px; font-weight: 600"><span data-zh="跨主版本不自动覆盖；设 " data-en="Major upgrades never auto-overwrite; set ">跨主版本不自动覆盖；设 </span><code>STAGEFINCH_NO_AUTO_UPDATE=1</code><span data-zh=" 可随时关闭自动更新。" data-en=" to opt out."> 可随时关闭自动更新。</span></div>
         </div>
       </div>
     </div>
     <div class="links">
-      <a href="https://github.com/Liang-HZ/stagefinch" target="_blank">源码仓库 ↗</a>
-      <a href="https://stagefinch.dev/privacy" target="_blank">完整隐私政策 ↗</a>
-      <a href="https://github.com/Liang-HZ/stagefinch/releases" target="_blank">更新说明 / Releases ↗</a>
-      <a href="https://github.com/Liang-HZ/stagefinch/issues" target="_blank">报告问题 ↗</a>
+      <a href="https://github.com/Liang-HZ/stagefinch" target="_blank" data-zh="源码仓库 ↗" data-en="Source repository ↗">源码仓库 ↗</a>
+      <a href="https://stagefinch.dev/privacy" data-href-zh="https://stagefinch.dev/privacy" data-href-en="https://stagefinch.dev/privacy#en" target="_blank" data-zh="完整隐私政策 ↗" data-en="Full privacy policy ↗">完整隐私政策 ↗</a>
+      <a href="https://github.com/Liang-HZ/stagefinch/releases" target="_blank" data-zh="更新说明 / Releases ↗" data-en="Release notes ↗">更新说明 / Releases ↗</a>
+      <a href="https://github.com/Liang-HZ/stagefinch/issues" target="_blank" data-zh="报告问题 ↗" data-en="Report an issue ↗">报告问题 ↗</a>
     </div>
-    <p class="muted" style="margin-top: 14px; font-size: 12px">Apache-2.0，全部开源可审计。 · by Liang ·
+    <p class="muted" style="margin-top: 14px; font-size: 12px"><span data-zh="Apache-2.0，全部开源可审计。" data-en="Apache-2.0, 100% open source and auditable.">Apache-2.0，全部开源可审计。</span> · by Liang ·
       <a href="https://liangai.org" target="_blank">liangai.org</a></p>
   </div>
 </div>
 
+<script src="i18n.js"></script>
 <script src="update-check.js"></script>
 <script src="about.js"></script>
 <script src="about-toc.js"></script>

@@ -1,15 +1,32 @@
 /*
  * 扩展弹窗（popup.html）的脚本：显示与 agent 的连接状态、按会话列出 agent 正开着的
  * 标签页，并给出接管/交还、关页、解除全部托管、操作光标与独立窗口开关、工具档位、
- * 凭据借出授权这几个入口。
+ * 凭据借出授权这几个入口。支持中英双语（经 extension/i18n.js 持久化与同步）。
  * 数据一律经 chrome.runtime.sendMessage 向 service worker 要（popup-* 系列消息），
  * 弹窗自己不持有状态：状态 1.5s 轮询一轮，待授权列表 2s 一轮。
  */
 const $ = (id) => document.getElementById(id);
+const SF_I18N = window.stagefinchI18n;
+const isZh = () => (SF_I18N ? SF_I18N.isZh() : /^zh\b/i.test((typeof navigator !== "undefined" && navigator.language) || ""));
+const L = (zh, en) => (isZh() ? zh : en);
+
+const INSTALL_CMD = SF_I18N?.INSTALL_CMD || "npx -y stagefinch@latest install";
+const agentPromptText = () =>
+  SF_I18N
+    ? SF_I18N.agentPrompt()
+    : L(
+        "帮我安装 Stagefinch：执行 `npx -y stagefinch@latest guide`（若无终端则读取 https://stagefinch.dev/agent-install.md 或 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md ），按指引完成安装。",
+        "Install Stagefinch for me: run `npx -y stagefinch@latest guide` (or if you have no terminal, read https://stagefinch.dev/agent-install.md or https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md) and follow it."
+      );
 
 // 状态在标签条上是靠**组的颜色**表达的（0.41.0 起不再用 emoji 前缀），这里跟着走：
 // 卡片上那个小圆点就是那个颜色。文字只在异常态出现——「进行中」是默认，不值得占一行。
-const CHIP_TEXT = { attention: "需要你", failed: "失败" };
+function chipText(state) {
+  if (state === "attention") return L("需要你", "Needs you");
+  if (state === "failed") return L("失败", "Failed");
+  return null;
+}
+
 // 标签组的 Chrome 官方色值，卡片左侧色条要跟标签组颜色对得上
 const GROUP_CSS = {
   grey: "#5f6368",
@@ -52,28 +69,23 @@ function fallbackFav() {
   return d;
 }
 
-const SURFACE_TEXT = { cli: "CLI", app: "桌面端" };
+function surfaceText(s) {
+  if (s === "cli") return "CLI";
+  if (s === "app") return L("桌面端", "Desktop");
+  return null;
+}
 
 /*
  * 「谁在开这一组」——四段身份，最多占两行：
  *
- *   Claude Code · 桌面端 · agent-in-chrome     ← 谁、什么形态、开在哪
+ *   Claude Code · 桌面端 · stagefinch          ← 谁、什么形态、开在哪
  *   修 sid 漂移与组认领                         ← 这段对话叫什么
  *
  * 每一段都是别人给的任意字符串，只用 textContent，不拼 HTML。
  */
-/**
- * 为什么这么分行：前一行是「定位到哪个窗口」用的，三段都短，合起来还没有任务名长；
- * 会话标题是句自然语言，长度不可控，跟它们挤在一行会把品牌顶出可视区——而品牌
- * **绝不能截断**（「Claude De…」分不出 Claude Code 还是 Claude 桌面端，那就白显示了）。
- * 所以第一行里只有工作区名可以省略号，第二行整行可以省略号，品牌和形态永远完整。
- *
- * 做成静音文字而不是彩色 chip：它是身份，不是状态。状态那几个 chip（失败 / 需要你 /
- * 休眠）要能在一列卡片里跳出来，多一个同样醒目的东西就没人跳得出来了。
- */
 function agentTag(t) {
   const frag = document.createDocumentFragment();
-  const surface = SURFACE_TEXT[t.agentSurface] || null;
+  const surface = surfaceText(t.agentSurface);
   const who = [t.agent, surface].filter(Boolean).join(" · ");
   if (who || t.agentWorkspace) {
     const line = document.createElement("div");
@@ -87,34 +99,35 @@ function agentTag(t) {
     if (t.agentWorkspace) {
       const ws = document.createElement("span");
       ws.className = "ws";
-      // 分隔点跟工作区同一个文本节点，前面那格空白由 flex 的 gap 给：
-      // 写成 " · xxx" 的话，行首那个空格会被折叠掉，显示成「CLI· xxx」
       ws.textContent = (who ? "· " : "") + t.agentWorkspace;
       line.append(ws);
     }
-    // 悬浮层只放卡片上**没有**的信息：版本号，和工作区的完整名字（卡片上可能被
-    // 省略号截断）连同它是仓库还是普通目录。品牌/形态/自报原文都不进来——前两样
-    // 卡片上就写着，自报原文是排查素材不是给用户的信息（要查去 popup-status 里看）
     const tip = [];
-    if (t.agentVersion) tip.push(`版本 ${t.agentVersion}`);
+    if (t.agentVersion) tip.push(L(`版本 ${t.agentVersion}`, `Version ${t.agentVersion}`));
     if (t.agentWorkspace) {
-      tip.push(`${t.agentWorkspaceKind === "git" ? "Git 仓库" : "工作目录"}：${t.agentWorkspace}`);
+      tip.push(
+        t.agentWorkspaceKind === "git"
+          ? L(`Git 仓库：${t.agentWorkspace}`, `Git repo: ${t.agentWorkspace}`)
+          : L(`工作目录：${t.agentWorkspace}`, `Workspace: ${t.agentWorkspace}`)
+      );
     }
     if (tip.length) line.title = tip.join("\n");
     frag.append(line);
   }
-  // 会话名这一行还带上「这会儿是谁在动」：主会话派出去的 subagent 和主会话共用同一个
-  // 会话（客户端不给 subagent 单独的会话 id），卡片上只写主会话名的话，用户看到的是
-  // 一张永远显示着主会话名的卡，分不出正在开页的是主会话还是哪一路子任务。
-  // 两段一起写成「主会话名 › 子任务名」：前面那段回答「我哪个窗口的对话」，
-  // 后面那段回答「那段对话里的哪一路」。哪一段没有就只写另一段。
   if (t.agentSession || t.agentTask) {
     const line = document.createElement("div");
     line.className = "agent asess";
     line.textContent = [t.agentSession, t.agentTask].filter(Boolean).join(" › ");
     const tip = [];
-    if (t.agentSession) tip.push(`这段对话的标题：${t.agentSession}`);
-    if (t.agentTask) tip.push(`正在动手的子任务：${t.agentTask}${t.agentTaskType ? `（${t.agentTaskType}）` : ""}`);
+    if (t.agentSession) tip.push(L(`这段对话的标题：${t.agentSession}`, `Session: ${t.agentSession}`));
+    if (t.agentTask) {
+      tip.push(
+        L(
+          `正在动手的子任务：${t.agentTask}${t.agentTaskType ? `（${t.agentTaskType}）` : ""}`,
+          `Active subagent: ${t.agentTask}${t.agentTaskType ? ` (${t.agentTaskType})` : ""}`
+        )
+      );
+    }
     line.title = tip.join("\n");
     frag.append(line);
   }
@@ -143,7 +156,8 @@ function profileDotColor(profileId) {
 function profileDisplayName(p) {
   const label = typeof p?.label === "string" ? p.label.trim() : "";
   if (label) return label;
-  return p?.profileId ? `未命名 · ${p.profileId}` : "未命名";
+  const unnamed = L("未命名", "Unnamed");
+  return p?.profileId ? `${unnamed} · ${p.profileId}` : unnamed;
 }
 
 function profileActivityText(p) {
@@ -152,9 +166,12 @@ function profileActivityText(p) {
   const open = Number(p?.openTabCount) || 0;
   if (active > 0) {
     const pages = Number.isFinite(held) && held > 0 ? held : open;
-    return pages > 0 ? `${active} 任务 · ${pages} 页` : `${active} 任务`;
+    if (isZh()) return pages > 0 ? `${active} 任务 · ${pages} 页` : `${active} 任务`;
+    const tLbl = active === 1 ? "1 task" : `${active} tasks`;
+    const pLbl = pages === 1 ? "1 tab" : `${pages} tabs`;
+    return pages > 0 ? `${tLbl} · ${pLbl}` : tLbl;
   }
-  return "空闲";
+  return L("空闲", "Idle");
 }
 
 function isInputFocused(el) {
@@ -164,11 +181,12 @@ function isInputFocused(el) {
 function setDefaultProfile(profileId) {
   chrome.runtime.sendMessage({ type: "popup-profile-set-default", profileId }, (r) => {
     if (chrome.runtime.lastError || !r || !r.ok) {
-      toast(`设置默认失败：${r?.error || chrome.runtime.lastError?.message || "未知错误"}`);
+      const err = r?.error || chrome.runtime.lastError?.message || L("未知错误", "unknown error");
+      toast(L(`设置默认失败：${err}`, `Failed to set default: ${err}`));
       setTimeout(() => toast(""), 4000);
       return;
     }
-    toast(profileId ? "已更新默认配置文件" : "已取消默认配置文件");
+    toast(profileId ? L("已更新默认配置文件", "Default profile updated") : L("已取消默认配置文件", "Default profile cleared"));
     setTimeout(() => toast(""), 3000);
     refresh();
   });
@@ -180,9 +198,9 @@ function saveSelfProfile(label, note, onDone) {
     profPrefsSaving = false;
     const hint = $("prof-prefs-hint");
     if (chrome.runtime.lastError || !r) {
-      const msg = chrome.runtime.lastError?.message || "未知错误";
-      if (hint) hint.textContent = `保存失败：${msg}`;
-      toast(`保存失败：${msg}`);
+      const msg = chrome.runtime.lastError?.message || L("未知错误", "unknown error");
+      if (hint) hint.textContent = L(`保存失败：${msg}`, `Save failed: ${msg}`);
+      toast(L(`保存失败：${msg}`, `Save failed: ${msg}`));
       setTimeout(() => toast(""), 4000);
       if (onDone) onDone(false);
       return;
@@ -190,23 +208,24 @@ function saveSelfProfile(label, note, onDone) {
     profPrefsDirty = false;
     if (r.ok) {
       if (r.value?.chromeProfiles) profConfigCache = r.value.chromeProfiles;
-      if (hint) hint.textContent = "已保存";
-      toast("配置文件信息已保存");
+      const savedTxt = L("已保存", "Saved");
+      if (hint) hint.textContent = savedTxt;
+      toast(L("配置文件信息已保存", "Profile saved"));
       setTimeout(() => {
-        if (hint && hint.textContent === "已保存") hint.textContent = "";
+        if (hint && hint.textContent === savedTxt) hint.textContent = "";
         toast("");
       }, 3000);
       if (onDone) onDone(true);
       refresh();
     } else if (r.savedLocalOnly) {
-      if (hint) hint.textContent = "已暂存本机，连上后同步";
-      toast("已暂存本机（未连上本机组件，连上后自动同步）");
+      if (hint) hint.textContent = L("已暂存本机，连上后同步", "Saved locally; will sync once connected");
+      toast(L("已暂存本机（未连上本机组件，连上后自动同步）", "Saved locally (will sync when local bridge connects)"));
       setTimeout(() => toast(""), 4000);
       if (onDone) onDone(true);
       refresh();
     } else {
-      if (hint) hint.textContent = r.error || "保存失败";
-      toast(`保存失败：${r.error || "未知错误"}`);
+      if (hint) hint.textContent = r.error || L("保存失败", "Save failed");
+      toast(L(`保存失败：${r.error || "未知错误"}`, `Save failed: ${r.error || "unknown error"}`));
       setTimeout(() => toast(""), 4000);
       if (onDone) onDone(false);
     }
@@ -256,7 +275,7 @@ function renderProfiles(s) {
 
   // 偏好页的「当前配置文件」区块（单配置下也可用，方便提前命名）
   const prefsName = $("prof-prefs-name");
-  if (prefsName) prefsName.textContent = selfLabel || "未命名";
+  if (prefsName) prefsName.textContent = selfLabel || L("未命名", "Unnamed");
   const prefsId = $("prof-prefs-id");
   if (prefsId) prefsId.textContent = selfId || "";
   const labelInput = $("prof-prefs-label");
@@ -299,7 +318,7 @@ function renderProfiles(s) {
   if (selfIsDefault) {
     const defChip = document.createElement("span");
     defChip.className = "pchip";
-    defChip.textContent = "默认";
+    defChip.textContent = L("默认", "Default");
     strip.append(defChip);
   }
   const toggle = document.createElement("button");
@@ -307,7 +326,10 @@ function renderProfiles(s) {
   toggle.className = "prof-toggle";
   toggle.setAttribute("aria-expanded", String(profDrawerOpen));
   toggle.setAttribute("aria-controls", "prof-drawer");
-  toggle.textContent = `共 ${online.length} 个在线 ${profDrawerOpen ? "▴" : "▾"}`;
+  toggle.textContent = L(
+    `共 ${online.length} 个在线 ${profDrawerOpen ? "▴" : "▾"}`,
+    `${online.length} online ${profDrawerOpen ? "▴" : "▾"}`
+  );
   toggle.addEventListener("click", () => {
     profDrawerOpen = !profDrawerOpen;
     if (!profDrawerOpen) profDrawerEditing = false;
@@ -353,13 +375,16 @@ function renderProfiles(s) {
     if (isSelf) {
       const curChip = document.createElement("span");
       curChip.className = "pchip cur";
-      curChip.textContent = "当前";
+      curChip.textContent = L("当前", "Current");
       top.append(curChip);
     } else if (p.version && selfVersion && p.version !== selfVersion) {
       const warnChip = document.createElement("span");
       warnChip.className = "pchip warn";
       warnChip.textContent = `v${p.version}`;
-      warnChip.title = `该配置文件扩展版本为 v${p.version}，与当前 v${selfVersion} 不一致`;
+      warnChip.title = L(
+        `该配置文件扩展版本为 v${p.version}，与当前 v${selfVersion} 不一致`,
+        `This profile runs extension v${p.version} (current profile is v${selfVersion})`
+      );
       top.append(warnChip);
     }
 
@@ -368,13 +393,13 @@ function renderProfiles(s) {
     if (isDef) {
       const defChip = document.createElement("span");
       defChip.className = "pchip";
-      defChip.textContent = "默认";
+      defChip.textContent = L("默认", "Default");
       acts.append(defChip);
     } else if (p.profileId) {
       const defBtn = document.createElement("button");
       defBtn.type = "button";
       defBtn.className = "prof-btn";
-      defBtn.textContent = "设为默认";
+      defBtn.textContent = L("设为默认", "Set default");
       defBtn.addEventListener("click", () => setDefaultProfile(p.profileId));
       acts.append(defBtn);
     }
@@ -382,7 +407,7 @@ function renderProfiles(s) {
       const editBtn = document.createElement("button");
       editBtn.type = "button";
       editBtn.className = "prof-btn";
-      editBtn.textContent = "编辑";
+      editBtn.textContent = L("编辑", "Edit");
       editBtn.addEventListener("click", () => {
         profDrawerEditing = true;
         profDrawerDraft = { label: p.label || "", note: p.note || "" };
@@ -401,7 +426,7 @@ function renderProfiles(s) {
       inLabel.type = "text";
       inLabel.className = "prof-input";
       inLabel.maxLength = 40;
-      inLabel.placeholder = "配置文件名称（建议 ≤24 字）";
+      inLabel.placeholder = L("配置文件名称（建议 ≤24 字）", "Profile name (e.g. Work / Personal)");
       inLabel.value = profDrawerDraft.label;
       inLabel.addEventListener("input", () => {
         profDrawerDraft.label = inLabel.value;
@@ -410,7 +435,7 @@ function renderProfiles(s) {
       inNote.type = "text";
       inNote.className = "prof-input";
       inNote.maxLength = 120;
-      inNote.placeholder = "用途备注（建议 ≤80 字）";
+      inNote.placeholder = L("用途备注（建议 ≤80 字）", "Purpose note (e.g. Jira, corporate email)");
       inNote.value = profDrawerDraft.note;
       inNote.addEventListener("input", () => {
         profDrawerDraft.note = inNote.value;
@@ -439,7 +464,7 @@ function renderProfiles(s) {
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.className = "prof-btn";
-      cancelBtn.textContent = "取消";
+      cancelBtn.textContent = L("取消", "Cancel");
       cancelBtn.addEventListener("click", () => {
         profDrawerEditing = false;
         drawer.innerHTML = "";
@@ -448,7 +473,7 @@ function renderProfiles(s) {
       const saveBtn = document.createElement("button");
       saveBtn.type = "button";
       saveBtn.className = "prof-btn pri";
-      saveBtn.textContent = "保存";
+      saveBtn.textContent = L("保存", "Save");
       saveBtn.addEventListener("click", submitEdit);
       editActs.append(cancelBtn, saveBtn);
       form.append(inLabel, inNote, editActs);
@@ -465,7 +490,7 @@ function renderProfiles(s) {
       meta.className = "prof-meta";
       const parts = [profileActivityText(p)];
       if (p.browser) parts.push(p.browser);
-      if (Number(p.cookieAsks) > 0) parts.push(`${p.cookieAsks} 待授权`);
+      if (Number(p.cookieAsks) > 0) parts.push(L(`${p.cookieAsks} 待授权`, `${p.cookieAsks} pending`));
       if (p.profileId) parts.push(p.profileId);
       meta.textContent = parts.join(" · ");
       row.append(meta);
@@ -484,16 +509,16 @@ function renderProfiles(s) {
     rdot.style.setProperty("--pc", profileDotColor(od.profileId));
     const rname = document.createElement("span");
     rname.className = "pname";
-    rname.textContent = `${profileDisplayName(od)} · 当前离线`;
+    rname.textContent = L(`${profileDisplayName(od)} · 当前离线`, `${profileDisplayName(od)} · Offline`);
     const defChip = document.createElement("span");
     defChip.className = "pchip";
-    defChip.textContent = "默认";
+    defChip.textContent = L("默认", "Default");
     const acts = document.createElement("div");
     acts.className = "prof-acts";
     const clearBtn = document.createElement("button");
     clearBtn.type = "button";
     clearBtn.className = "prof-btn";
-    clearBtn.textContent = "取消默认";
+    clearBtn.textContent = L("取消默认", "Clear default");
     clearBtn.addEventListener("click", () => setDefaultProfile(null));
     acts.append(defChip, clearBtn);
     top.append(rdot, rname, acts);
@@ -502,19 +527,38 @@ function renderProfiles(s) {
   }
 }
 
-// 最近一次的状态，勾选交互要立刻重画，不等下一轮轮询
-let lastStatus = null;
+function makeCopyBtn(label, text) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.textContent = label;
+  b.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      b.textContent = L("已复制", "Copied");
+      setTimeout(() => (b.textContent = label), 1500);
+    } catch {
+      b.textContent = L("复制失败", "Copy failed");
+    }
+  });
+  return b;
+}
+
+// 最近一次的状态，勾选与语言切换要立刻重画，不等下一轮轮询
+let lastStatus = undefined;
 function rerender() {
   if (lastStatus !== undefined) render(lastStatus);
 }
 
 function render(s) {
   lastStatus = s;
-  const ok = s && s.connected;
+  const ok = !!(s && s.connected);
   $("status").className = "status " + (ok ? "on" : "off");
-  // 文案与 about.js 保持一字不差：同一个 popup-status.connected，两处说法不同
-  // 只会让人以为是两回事。「链路未通」把 host 起来了但连不上 agent 那种情况也罩住了
-  $("state").textContent = ok ? "已连接 agent" : "未连接（agent 未运行或链路未通）";
+  // 与 about.js 共用同一套状态文案（i18n.js 的 statusText）
+  $("state").textContent = SF_I18N
+    ? SF_I18N.statusText(s)
+    : ok
+      ? "已连接 agent"
+      : "未连接（agent 未运行或链路未通）";
   // 修理动作只在坏的时候出现：连接正常时「立即重连」是空操作，不该占人的注意力
   $("reconnect").hidden = !!ok;
   // 版本号照实显示：重载完看它变没变，是确认「这次改动生效了没有」最直接的办法
@@ -535,7 +579,6 @@ function render(s) {
   for (const key of [...selecting.keys()]) if (!groups.has(key)) selecting.delete(key);
 
   // 孤儿组：账本上没有、但还开着的 agent 标签组（扩展重载/浏览器重启后遗留）。
-  // 不显示它们，用户看到的就是「列表空了页面还在」——那正是要消灭的状态不一致
   const orphans = (s && s.orphans) || [];
   // 有专属窗口才给「打开 agent 窗口」这个入口——没有的时候按钮点了也没意义
   const openWin = $("openwin");
@@ -544,20 +587,23 @@ function render(s) {
   if (groups.size || orphans.length) {
     const head = document.createElement("div");
     head.className = "sec-title";
-    head.append("接管中");
+    head.append(L("接管中", "Active"));
     const count = document.createElement("span");
     count.className = "count";
-    // 页数和任务数是两个不同的量，只报一个数用户会拿它当另一个
     const nTabs = list.length + orphans.reduce((n, g) => n + g.tabs.length, 0);
-    count.textContent = `${nTabs} 个页面 · ${groups.size + orphans.length} 个任务`;
+    const nTasks = groups.size + orphans.length;
+    // 结构化属性供 popup-ui.js 读取，不靠中文正则抓取
+    count.dataset.taskCount = String(nTasks);
+    count.setAttribute("data-task-count", String(nTasks));
+    count.textContent = isZh()
+      ? `${nTabs} 个页面 · ${nTasks} 个任务`
+      : `${nTabs} ${nTabs === 1 ? "tab" : "tabs"} · ${nTasks} ${nTasks === 1 ? "task" : "tasks"}`;
     head.append(count);
     target.append(head);
 
     for (const [key, tabs] of groups.entries()) {
       const first = tabs[0];
       const card = document.createElement("div");
-      // 异常态整卡染色：一个小 chip 在一列卡片里根本跳不出来。休眠不染色——
-      // 它不是问题，只是「这里暂时没人」，褪色的圆点已经说清楚了
       card.className =
         "sess" + (first.state === "failed" ? " bad" : first.state === "attention" ? " warn" : "") + (first.dormant ? " dormant" : "");
       if (GROUP_CSS[first.color]) card.style.setProperty("--sc", GROUP_CSS[first.color]);
@@ -565,73 +611,74 @@ function render(s) {
       const sel = selecting.get(key);
       if (sel) {
         card.classList.add("selecting");
-        // 勾选期间冒出来的新标签页默认勾上（和进入勾选模式时的默认全选一致）
         for (const t of tabs) if (!sel.has(t.tabId)) sel.set(t.tabId, true);
       }
 
       const headRow = document.createElement("div");
       headRow.className = "sess-head";
       if (sel) {
-        // 会话旁边的复选框 = 全选开关：勾它全选，任何一个页面取消它就跟着取消
         const allCb = document.createElement("input");
         allCb.type = "checkbox";
         allCb.checked = tabs.every((t) => sel.get(t.tabId) !== false);
-        allCb.title = "全选/全不选这个任务的页面";
+        allCb.title = L("全选/全不选这个任务的页面", "Select / deselect all tabs in this task");
         allCb.addEventListener("change", () => {
           for (const t of tabs) sel.set(t.tabId, allCb.checked);
           rerender();
         });
         headRow.append(allCb);
       }
-      // 状态色点：和标签条上那个胶囊同色，两处一眼对得上
       const dot = document.createElement("span");
       dot.className = "sdot";
       const label = document.createElement("span");
       label.className = "label";
-      label.textContent = first.label || first.title || "(无标题)";
+      label.textContent = first.label || first.title || L("(无标题)", "(Untitled)");
       label.title = first.label || "";
-      // 任务名底下挂一行「谁在开」：标签条上只有颜色和任务名，同时开着 Claude Code
-      // 和 Cursor 时那两样都答不了这个问题
       const titleCol = document.createElement("div");
       titleCol.className = "sess-title";
       titleCol.append(label);
       titleCol.append(agentTag(first));
       headRow.append(dot, titleCol);
-      // 休眠的说清楚，否则用户只看到一个褪色的点，不知道是坏了还是没人管
+
       if (first.dormant) {
         const chip = document.createElement("span");
         chip.className = "chip dormant";
-        chip.textContent = "休眠";
-        chip.title = "这个任务的 agent 进程已经退出。页面先留着（对话可能还没结束），闲置一段时间后自动回收；你还在看的页不会被关。";
+        chip.textContent = L("休眠", "Dormant");
+        chip.title = L(
+          "这个任务的 agent 进程已经退出。页面先留着（对话可能还没结束），闲置一段时间后自动回收；你还在看的页不会被关。",
+          "This task's MCP server exited. Tabs stay open in case the chat resumes and auto-clean after 15 minutes idle; tabs you view are never closed."
+        );
         headRow.append(chip);
-      } else if (CHIP_TEXT[first.state]) {
-        const chip = document.createElement("span");
-        chip.className = "chip " + first.state;
-        chip.textContent = CHIP_TEXT[first.state];
-        headRow.append(chip);
+      } else {
+        const cTxt = chipText(first.state);
+        if (cTxt) {
+          const chip = document.createElement("span");
+          chip.className = "chip " + first.state;
+          chip.textContent = cTxt;
+          headRow.append(chip);
+        }
       }
       if (!sel) {
-        // 页数放在这里而不是数下面几行：卡片折起来看不见行数，这个数是唯一的线索
         const n = document.createElement("span");
         n.className = "tabn";
-        n.textContent = `${tabs.length} 页`;
+        n.textContent = isZh() ? `${tabs.length} 页` : `${tabs.length} ${tabs.length === 1 ? "tab" : "tabs"}`;
         headRow.append(n);
-        // 你接管中的页给一个「交还」的出口；其余的给「手动接管」的入口。
-        // 这对按钮取代了旧的「放开」：接管是暂停不是放弃——页面留在会话里，
-        // AI 再碰它会被明确叫停，你点「交给AI接管」（或直接叫它继续）就恢复
         const heldIds = tabs.filter((t) => t.held).map((t) => t.tabId);
         if (heldIds.length) {
           const back = document.createElement("button");
           back.className = "rel-btn";
-          back.textContent = "交给AI接管";
-          back.title = "把你接管中的页面立即交还给 agent：调试提示条和光晕马上回来，它可以继续操作。";
+          back.textContent = L("交给AI接管", "Hand back to AI");
+          back.title = L(
+            "把你接管中的页面立即交还给 agent：调试提示条和光晕马上回来，它可以继续操作。",
+            "Hand your controlled tab(s) back to the AI agent immediately so it can resume."
+          );
           back.addEventListener("click", () => {
             chrome.runtime.sendMessage({ type: "popup-unhold-tabs", tabIds: heldIds }, (r) => {
               if (chrome.runtime.lastError || !r || r.error) {
-                toast(`失败：${r?.error || chrome.runtime.lastError?.message || "未知错误"}`);
+                const err = r?.error || chrome.runtime.lastError?.message || L("未知错误", "unknown error");
+                toast(L(`失败：${err}`, `Failed: ${err}`));
                 return;
               }
-              toast(`已交还 ${r.count} 个标签页`);
+              toast(L(`已交还 ${r.count} 个标签页`, `Handed back ${r.count} tab(s)`));
               setTimeout(() => toast(""), 4000);
               refresh();
             });
@@ -640,19 +687,21 @@ function render(s) {
         }
         const takeable = tabs.filter((t) => !t.held);
         if (takeable.length === 1) {
-          // 只有一页可接：直接接管，不摆一个只有一项可勾的选择题
           const rel = document.createElement("button");
           rel.className = "rel-btn";
-          rel.textContent = "手动接管";
-          rel.title =
-            "暂时从 agent 手里接过这个页面：调试提示条立刻消失，你可以随意操作；agent 再碰它会被明确告知「用户接管中，等他说继续」。页面留在会话里，随时可以交还。";
+          rel.textContent = L("手动接管", "Take over");
+          rel.title = L(
+            "暂时从 agent 手里接过这个页面：调试提示条立刻消失，你可以随意操作；agent 再碰它会被明确告知「用户接管中，等他说继续」。页面留在会话里，随时可以交还。",
+            "Temporarily take over this tab: the debugger banner disappears and agent actions pause until you hand it back."
+          );
           rel.addEventListener("click", () => {
             chrome.runtime.sendMessage({ type: "popup-hold-tabs", tabIds: [takeable[0].tabId] }, (r) => {
               if (chrome.runtime.lastError || !r || r.error) {
-                toast(`失败：${r?.error || chrome.runtime.lastError?.message || "未知错误"}`);
+                const err = r?.error || chrome.runtime.lastError?.message || L("未知错误", "unknown error");
+                toast(L(`失败：${err}`, `Failed: ${err}`));
                 return;
               }
-              toast("已接管，agent 会被告知等你交还");
+              toast(L("已接管，agent 会被告知等你交还", "Tab taken over — agent paused until you hand it back"));
               setTimeout(() => toast(""), 4000);
               refresh();
             });
@@ -661,12 +710,12 @@ function render(s) {
         } else if (takeable.length > 1) {
           const rel = document.createElement("button");
           rel.className = "rel-btn";
-          // 省略号 = 这一步只是打开勾选，还没接管任何页面
-          rel.textContent = "手动接管…";
-          rel.title =
-            "暂时从 agent 手里接过页面：点击后勾选要接管的页，再点「手动接管已选页面」生效。接管后调试提示条消失、你可以随意操作，agent 会被明确告知「用户接管中，等他说继续」。页面留在会话里，随时可以交还。";
+          rel.textContent = L("手动接管…", "Take over…");
+          rel.title = L(
+            "暂时从 agent 手里接过页面：点击后勾选要接管的页，再点「手动接管已选页面」生效。接管后调试提示条消失、你可以随意操作，agent 会被明确告知「用户接管中，等他说继续」。页面留在会话里，随时可以交还。",
+            "Choose which tabs to take over from the AI agent. Controlled tabs pause agent actions until you hand them back."
+          );
           rel.addEventListener("click", () => {
-            // 默认一页都不勾：接管是明确的意图，让用户自己点名，而不是替他全选
             selecting.set(key, new Map(tabs.map((t) => [t.tabId, false])));
             rerender();
           });
@@ -682,40 +731,39 @@ function render(s) {
           const cb = document.createElement("input");
           cb.type = "checkbox";
           cb.checked = !t.held && sel.get(t.tabId) !== false;
-          cb.disabled = !!t.held; // 已经在你手上的页没有再接管一说
+          cb.disabled = !!t.held;
           cb.addEventListener("change", () => {
             sel.set(t.tabId, cb.checked);
             rerender();
           });
           row.append(cb);
         }
-        // 标题和域名并成一行：两行一页时三五个页就把弹窗撑到要滚动，
-        // 而域名只是佐证，不值得单占一行的高度
         const meta = document.createElement("div");
         meta.className = "tmeta";
         const title = document.createElement("span");
         title.className = "ttitle";
-        title.textContent = t.title || "(无标题)";
+        title.textContent = t.title || L("(无标题)", "(Untitled)");
         const h = document.createElement("span");
         h.className = "thost";
         h.textContent = host(t.url);
         meta.title = `${t.title || ""}\n${t.url || ""}`;
         meta.append(title, h);
-        // 这一页当初是哪个子任务开的。并行子任务共用一张卡时，这是唯一分得清
-        // 「哪几页是谁的」的地方——卡头那行只说得出此刻在动手的那个
         if (t.openedBy) {
           const by = document.createElement("span");
           by.className = "tby";
           by.textContent = `· ${t.openedBy}`;
-          by.title = `这个页面由子任务「${t.openedBy}」打开`;
+          by.title = L(`这个页面由子任务「${t.openedBy}」打开`, `Opened by subagent "${t.openedBy}"`);
           meta.append(by);
         }
         row.append(favicon(t), meta);
         if (t.held) {
           const chip = document.createElement("span");
           chip.className = "chip held";
-          chip.textContent = "你接管中";
-          chip.title = "你正在手动操作这个页面，agent 对它的操作会被叫停。点上方「交给AI接管」交还。";
+          chip.textContent = L("你接管中", "You're in control");
+          chip.title = L(
+            "你正在手动操作这个页面，agent 对它的操作会被叫停。点上方「交给AI接管」交还。",
+            "You control this tab; agent actions are paused. Click Hand back to AI above to resume."
+          );
           row.append(chip);
         }
         card.append(row);
@@ -727,23 +775,29 @@ function render(s) {
         actions.className = "sel-actions";
         const go = document.createElement("button");
         go.className = "go";
-        go.textContent = picked.length ? `手动接管已选页面（${picked.length}）` : "先勾选要接管的页面";
-        go.title = "从 agent 手里接过勾选的页面：页面保持打开、留在会话里，agent 的操作会被叫停，直到你交还";
+        go.textContent = picked.length
+          ? L(`手动接管已选页面（${picked.length}）`, `Take over selected (${picked.length})`)
+          : L("先勾选要接管的页面", "Select tabs to take over");
+        go.title = L(
+          "从 agent 手里接过勾选的页面：页面保持打开、留在会话里，agent 的操作会被叫停，直到你交还",
+          "Take over selected tabs: tabs stay open in the session while agent actions pause until handed back"
+        );
         go.disabled = picked.length === 0;
         go.addEventListener("click", () => {
           chrome.runtime.sendMessage({ type: "popup-hold-tabs", tabIds: picked }, (r) => {
             if (chrome.runtime.lastError || !r || r.error) {
-              toast(`失败：${r?.error || chrome.runtime.lastError?.message || "未知错误"}`);
+              const err = r?.error || chrome.runtime.lastError?.message || L("未知错误", "unknown error");
+              toast(L(`失败：${err}`, `Failed: ${err}`));
               return;
             }
             selecting.delete(key);
-            toast(`已接管 ${r.count} 个标签页，agent 会被告知等你交还`);
+            toast(L(`已接管 ${r.count} 个标签页，agent 会被告知等你交还`, `Took over ${r.count} tab(s) — agent paused`));
             setTimeout(() => toast(""), 4000);
             refresh();
           });
         });
         const cancel = document.createElement("button");
-        cancel.textContent = "取消";
+        cancel.textContent = L("取消", "Cancel");
         cancel.addEventListener("click", () => {
           selecting.delete(key);
           rerender();
@@ -763,26 +817,24 @@ function render(s) {
       headRow.className = "sess-head";
       const label = document.createElement("span");
       label.className = "label";
-      label.textContent = g.title || "(无标题)";
+      label.textContent = g.title || L("(无标题)", "(Untitled)");
       const dot = document.createElement("span");
       dot.className = "sdot";
       const chip = document.createElement("span");
       chip.className = "chip orphan";
-      // 「遗留」和「待认领」是两种处境，混成一个词会让人以为扩展重载后组就废了：
-      // 账本上还记着是谁开的、又在认回窗口期内的，原主下一次调用就会把它连同
-      // 里面的页认回去（见 sw.js 的 reclaimForSid）。这时候自动解散那条路也让着它，
-      // 所以它会在列表里多待一会儿——不说清楚，用户看到的就是「遗留组变多了」
-      chip.textContent = g.reclaimable ? "待认领" : "遗留";
+      chip.textContent = g.reclaimable ? L("待认领", "Reclaiming") : L("遗留", "Orphan");
       chip.title = g.reclaimable
-        ? "扩展重载过，会话表清空了；这组的 agent 只要再有一次调用就会把它认回去。等不及就用下面两个按钮自己处置。"
-        : "扩展重载或浏览器重启前留下的 agent 标签组，现在没有会话在管它";
-      // 会话表已经空了，名字是建组时记在组账本上的——「这组是谁留下的」往往
-      // 正是用户决定解散还是关掉时想知道的那一条
+        ? L(
+            "扩展重载过，会话表清空了；这组的 agent 只要再有一次调用就会把它认回去。等不及就用下面两个按钮自己处置。",
+            "The extension reloaded; the original agent session will reclaim this group on its next call."
+          )
+        : L(
+            "扩展重载或浏览器重启前留下的 agent 标签组，现在没有会话在管它",
+            "Leftover agent tab group from before a reload or restart, no longer owned by an active session"
+          );
       const titleCol = document.createElement("div");
       titleCol.className = "sess-title";
       titleCol.append(label);
-      // 身份四段全从组账本上取（会话表早空了）。老账本条目只记过品牌那一行，
-      // 缺的几段就整段不出现——跟活会话卡是同一个渲染函数、同一条「没证据就不显示」的规矩
       if (g.agent || g.agentWorkspace || g.agentSession) {
         titleCol.append(
           agentTag({
@@ -804,7 +856,7 @@ function render(s) {
         meta.className = "tmeta";
         const title = document.createElement("span");
         title.className = "ttitle";
-        title.textContent = t.title || "(无标题)";
+        title.textContent = t.title || L("(无标题)", "(Untitled)");
         const h = document.createElement("span");
         h.className = "thost";
         h.textContent = host(t.url);
@@ -817,41 +869,42 @@ function render(s) {
       const actions = document.createElement("div");
       actions.className = "sel-actions";
       const ungroup = document.createElement("button");
-      ungroup.textContent = "解散分组";
-      ungroup.title = "把这组拆掉：页面全部保留，只是移出分组、变回普通标签页";
+      ungroup.textContent = L("解散分组", "Ungroup");
+      ungroup.title = L("把这组拆掉：页面全部保留，只是移出分组、变回普通标签页", "Ungroup tabs without closing them");
       ungroup.addEventListener("click", () => {
         chrome.runtime.sendMessage({ type: "popup-ungroup-group", groupId: g.groupId }, (r) => {
           if (chrome.runtime.lastError || !r || r.error) {
-            toast(`失败：${r?.error || chrome.runtime.lastError?.message || "未知错误"}`);
+            const err = r?.error || chrome.runtime.lastError?.message || L("未知错误", "unknown error");
+            toast(L(`失败：${err}`, `Failed: ${err}`));
             return;
           }
-          toast(`已解散，${r.count} 个页面保留`);
+          toast(L(`已解散，${r.count} 个页面保留`, `Ungrouped — kept ${r.count} tab(s)`));
           setTimeout(() => toast(""), 4000);
           refresh();
         });
       });
       const close = document.createElement("button");
       close.className = "go";
-      close.title = "关闭这组里的所有页面（不可撤销，要点两次确认）";
-      close.textContent = "关闭这组";
-      // 关页面不可撤销，和全局红按钮一样要点两次
+      close.title = L("关闭这组里的所有页面（不可撤销，要点两次确认）", "Close all tabs in this group (cannot be undone; click twice)");
+      close.textContent = L("关闭这组", "Close group");
       let closeArmed = false;
       close.addEventListener("click", () => {
         if (!closeArmed) {
           closeArmed = true;
-          close.textContent = "再点一次确认";
+          close.textContent = L("再点一次确认", "Click again to confirm");
           setTimeout(() => {
             closeArmed = false;
-            close.textContent = "关闭这组";
+            close.textContent = L("关闭这组", "Close group");
           }, 4000);
           return;
         }
         chrome.runtime.sendMessage({ type: "popup-close-group", groupId: g.groupId }, (r) => {
           if (chrome.runtime.lastError || !r || r.error) {
-            toast(`失败：${r?.error || chrome.runtime.lastError?.message || "未知错误"}`);
+            const err = r?.error || chrome.runtime.lastError?.message || L("未知错误", "unknown error");
+            toast(L(`失败：${err}`, `Failed: ${err}`));
             return;
           }
-          toast(`已关闭 ${r.count} 个页面`);
+          toast(L(`已关闭 ${r.count} 个页面`, `Closed ${r.count} tab(s)`));
           setTimeout(() => toast(""), 4000);
           refresh();
         });
@@ -861,18 +914,20 @@ function render(s) {
       target.append(card);
     }
 
-    // 「拖 = 授权」一直只写在给模型看的说明里，用户在 UI 上得能看到
     const hint = document.createElement("div");
     hint.className = "drag-hint";
-    hint.textContent = "提示：把标签页拖进某个会话的标签组，等于允许该会话使用它。";
+    hint.textContent = L(
+      "提示：把标签页拖进某个会话的标签组，等于允许该会话使用它。",
+      "Tip: drag any tab into a session's tab group to grant that session access."
+    );
     target.append(hint);
   } else if (ok) {
     const head = document.createElement("div");
     head.className = "sec-title";
-    head.textContent = "接管中的页面";
+    head.textContent = L("接管中的页面", "Active tabs");
     const d = document.createElement("div");
     d.className = "empty";
-    d.textContent = "当前没有会话在操作标签页";
+    d.textContent = L("当前没有会话在操作标签页", "No active AI sessions controlling tabs");
     const online = Array.isArray(s?.cluster?.profiles) ? s.cluster.profiles.filter(Boolean) : [];
     const selfId = s?.selfProfile?.profileId || null;
     if (online.length >= 2) {
@@ -883,51 +938,67 @@ function render(s) {
         const note = document.createElement("div");
         note.id = "prof-other-note";
         note.className = "prof-other-note";
-        note.textContent = `当前配置文件空闲（其他在线配置文件正有 ${otherActive} 个活跃任务）`;
+        note.textContent = L(
+          `当前配置文件空闲（其他在线配置文件正有 ${otherActive} 个活跃任务）`,
+          `This profile is idle (${otherActive} active ${otherActive === 1 ? "task" : "tasks"} in other online profiles)`
+        );
         d.append(note);
       }
     }
     target.append(head, d);
   }
 
-  if (!ok && s && s.lastDisconnect) {
+  // 本机桥接已就绪、但还没有 AI 客户端连入（S.port !== null && !agentUp）：
+  // 此前这一支什么都不渲染（#target 空白），现在给出明确的双语下一步提示。
+  if (!ok && s && s.nativeInstalled && !s.lastDisconnect) {
+    const box = document.createElement("div");
+    box.className = "diag info";
+    box.id = "native-ready-card";
+    const title = document.createElement("b");
+    title.textContent = L(
+      "本机桥接已就绪，等待 AI 客户端连接",
+      "Local bridge installed — waiting for your AI client"
+    );
+    const body = document.createElement("div");
+    body.textContent = L(
+      "本机组件已正常启动。请在 AI 客户端中重连 MCP（如 Claude Code 输入 /mcp）或开启新对话，连上后此处会自动变为「已连接」。",
+      "Your local native host is running. Reload MCP in your AI client (e.g. /mcp in Claude Code) or start a new chat — this page updates automatically once connected."
+    );
+    const acts = document.createElement("div");
+    acts.className = "diag-acts";
+    acts.append(makeCopyBtn(L("复制给 Agent 的指令", "Copy prompt for Agent"), agentPromptText()));
+    const guide = document.createElement("a");
+    guide.href = "welcome.html";
+    guide.target = "_blank";
+    guide.textContent = L("打开引导页 ↗", "Open setup guide ↗");
+    acts.append(guide);
+    box.append(title, body, acts);
+    target.append(box);
+  } else if (!ok && s && s.lastDisconnect) {
     // 没连上时，把断开原因和下一步直接摆出来，别让人对着"未连接"发呆
+    const exp = SF_I18N ? SF_I18N.explainDisconnect(s.lastDisconnect) : s.lastDisconnect;
     const box = document.createElement("div");
     box.className = "diag";
     const why = document.createElement("b");
-    why.textContent = s.lastDisconnect.why;
+    why.textContent = exp.why;
     const fix = document.createElement("div");
-    fix.textContent = s.lastDisconnect.fix;
+    fix.textContent = exp.fix;
     box.append(why, fix);
-    if (s.lastDisconnect.code === "not-found" || s.lastDisconnect.code === "forbidden") {
+    if (
+      s.lastDisconnect.code === "not-found" ||
+      s.lastDisconnect.code === "forbidden" ||
+      s.lastDisconnect.code === "exited"
+    ) {
       const acts = document.createElement("div");
       acts.className = "diag-acts";
-      const copyBtn = (label, text) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.textContent = label;
-        b.addEventListener("click", async () => {
-          try {
-            await navigator.clipboard.writeText(text);
-            b.textContent = "已复制";
-            setTimeout(() => (b.textContent = label), 1500);
-          } catch {
-            b.textContent = "复制失败";
-          }
-        });
-        return b;
-      };
       acts.append(
-        copyBtn("复制安装命令", "npx stagefinch@latest install"),
-        copyBtn(
-          "复制给 Agent 的指令",
-          "帮我安装 Stagefinch，按 https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md 执行"
-        )
+        makeCopyBtn(L("复制安装命令", "Copy install command"), INSTALL_CMD),
+        makeCopyBtn(L("复制给 Agent 的指令", "Copy prompt for Agent"), agentPromptText())
       );
       const guide = document.createElement("a");
       guide.href = "welcome.html";
       guide.target = "_blank";
-      guide.textContent = "打开引导页 ↗";
+      guide.textContent = L("打开引导页 ↗", "Open setup guide ↗");
       acts.append(guide);
       box.append(acts);
     }
@@ -937,9 +1008,32 @@ function render(s) {
       box.append(raw);
     }
     target.append(box);
+  } else if (!ok && s) {
+    // 兜底：尚未收到 lastDisconnect 且 nativeInstalled 为 false 时，仍给出引导入口，避免空白弹窗
+    const box = document.createElement("div");
+    box.className = "diag";
+    const why = document.createElement("b");
+    why.textContent = L("未连接到本机桥接组件", "Local bridge not connected");
+    const fix = document.createElement("div");
+    fix.textContent = L(
+      "请确认已安装本机组件，或点击下方按钮复制安装命令 / 打开引导页。",
+      "Make sure the local bridge is installed, or copy the setup command / open the setup guide below."
+    );
+    const acts = document.createElement("div");
+    acts.className = "diag-acts";
+    acts.append(
+      makeCopyBtn(L("复制安装命令", "Copy install command"), INSTALL_CMD),
+      makeCopyBtn(L("复制给 Agent 的指令", "Copy prompt for Agent"), agentPromptText())
+    );
+    const guide = document.createElement("a");
+    guide.href = "welcome.html";
+    guide.target = "_blank";
+    guide.textContent = L("打开引导页 ↗", "Open setup guide ↗");
+    acts.append(guide);
+    box.append(why, fix, acts);
+    target.append(box);
   }
 }
-
 
 // SW 里存的 title/url 是接管那一刻的快照；标签页此后可能导航过。
 // 弹窗有 tabs 权限，直接问浏览器要当下的标题和图标，问不到（标签页已关）就用快照。
@@ -965,28 +1059,36 @@ function refresh() {
   chrome.runtime.sendMessage({ type: "popup-status" }, async (s) => {
     if (chrome.runtime.lastError) return render(null);
     await enrich(s);
-    // 1.5s 轮询 + 异步补数据：只让最新一轮上屏，旧轮次迟到的结果直接扔掉
     if (seq === renderSeq) render(s);
   });
 }
 
-// 有新版才显示（结果缓存 6 小时，见 update-check.js）。商店版会自动更，
-// 「加载已解压」装的用户没有任何更新信号——这一行就是给他们的。
-(async () => {
-  const current = chrome.runtime.getManifest().version;
-  const { latest, hasUpdate, channel } = await window.aicUpdateCheck.check(current);
-  if (!hasUpdate) return;
+let lastUpdateCheck = null;
+function renderUpdateBadge() {
+  const hostEl = $("update");
+  if (!hostEl) return;
+  hostEl.innerHTML = "";
+  if (!lastUpdateCheck || !lastUpdateCheck.hasUpdate) return;
+  const { current, latest, channel } = lastUpdateCheck;
   const a = document.createElement("a");
   a.href = "https://github.com/Liang-HZ/stagefinch/releases";
   a.target = "_blank";
-  a.textContent = `新版 ${latest} →`;
-  // 商店渠道只在落后 2 个 minor 以上才走到这里：那多半是商店更新卡住了，
-  // 提示的动作也不同——用户该去商店页看，而不是被指去装 npm 版
+  a.textContent = L(`新版 ${latest} →`, `v${latest} available →`);
   a.title =
     channel === "store"
-      ? `当前 ${current}，落后较多——商店更新可能卡住了，去 chrome://extensions 开自动更新或重装商店版`
-      : `当前 ${current}，点击查看更新说明`;
-  $("update").append(a);
+      ? L(
+          `当前 ${current}，落后较多——商店更新可能卡住了，去 chrome://extensions 开自动更新或重装商店版`,
+          `Installed v${current} (behind multiple releases) — Chrome Web Store update may be stalled; check chrome://extensions or reinstall from store`
+        )
+      : L(`当前 ${current}，点击查看更新说明`, `Installed v${current} — click to view release notes`);
+  hostEl.append(a);
+}
+
+(async () => {
+  const current = chrome.runtime.getManifest().version;
+  const res = await window.aicUpdateCheck.check(current);
+  lastUpdateCheck = { ...res, current };
+  renderUpdateBadge();
 })();
 
 // 关标签页不可撤销，要求点两次
@@ -996,7 +1098,7 @@ function disarm() {
   armed = false;
   clearTimeout(armTimer);
   $("closeall").classList.remove("confirm");
-  $("closeall").textContent = "关闭 agent 开的所有标签页";
+  $("closeall").textContent = L("关闭 agent 开的所有标签页", "Close all agent-opened tabs");
 }
 function toast(text) {
   const t = $("toast");
@@ -1008,20 +1110,23 @@ $("closeall").addEventListener("click", () => {
   if (!armed) {
     armed = true;
     $("closeall").classList.add("confirm");
-    $("closeall").textContent = "确定要关闭？再点一次";
+    $("closeall").textContent = L("确定要关闭？再点一次", "Confirm close? Click again");
     armTimer = setTimeout(disarm, 4000);
     return;
   }
   disarm();
-  toast("清理中…");
+  toast(L("清理中…", "Closing tabs…"));
   chrome.runtime.sendMessage({ type: "popup-close-all" }, (r) => {
     if (chrome.runtime.lastError || !r || r.error) {
-      toast(`失败：${r?.error || chrome.runtime.lastError?.message || "未知错误"}`);
+      const err = r?.error || chrome.runtime.lastError?.message || L("未知错误", "unknown error");
+      toast(L(`失败：${err}`, `Failed: ${err}`));
       return;
     }
-    const parts = [`已关闭 ${r.closedCount || 0} 个标签页`];
-    if (r.releasedCount) parts.push(`${r.releasedCount} 个你拖进来的已还给你`);
-    toast(parts.join("，"));
+    const parts = [L(`已关闭 ${r.closedCount || 0} 个标签页`, `Closed ${r.closedCount || 0} tab(s)`)];
+    if (r.releasedCount) {
+      parts.push(L(`${r.releasedCount} 个你拖进来的已还给你`, `${r.releasedCount} borrowed tab(s) ungrouped`));
+    }
+    toast(parts.join(L("，", ", ")));
     setTimeout(() => toast(""), 4000);
     refresh();
   });
@@ -1035,19 +1140,29 @@ $("reconnect").addEventListener("click", () => {
 // 误触面变大了，跟 closeall 一样要点两次——但状态各自独立，别互相解除武装
 let releaseArmed = false;
 let releaseTimer = null;
-const RELEASE_TITLE = $("release").title;
+function releaseDefaultTitle() {
+  return L(
+    "解除全部托管：所有页面从所有会话解除接管，页面全保留；agent 需要重新接管才能继续",
+    "Release all controlled tabs across sessions (tabs stay open; agents must reclaim them)"
+  );
+}
 function disarmRelease() {
   releaseArmed = false;
   clearTimeout(releaseTimer);
   $("release").classList.remove("confirm");
-  $("release").title = RELEASE_TITLE;
+  $("release").title = releaseDefaultTitle();
 }
 $("release").addEventListener("click", () => {
   if (!releaseArmed) {
     releaseArmed = true;
     $("release").classList.add("confirm");
-    $("release").title = "再点一次确认：解除全部托管";
-    toast("再点一次「解除全部托管」确认：页面全保留，agent 需重新接管");
+    $("release").title = L("再点一次确认：解除全部托管", "Click again to confirm: release all controlled tabs");
+    toast(
+      L(
+        "再点一次「解除全部托管」确认：页面全保留，agent 需重新接管",
+        "Click Release all again to confirm: tabs stay open, agents must reclaim"
+      )
+    );
     releaseTimer = setTimeout(() => {
       disarmRelease();
       toast("");
@@ -1056,16 +1171,14 @@ $("release").addEventListener("click", () => {
   }
   disarmRelease();
   chrome.runtime.sendMessage({ type: "popup-release" }, () => {
-    toast("已解除全部托管");
+    toast(L("已解除全部托管", "Released all controlled tabs"));
     setTimeout(() => toast(""), 3000);
     setTimeout(refresh, 200);
   });
 });
 $("reload").addEventListener("click", () => {
-  toast("重载中…约 1-2 秒");
+  toast(L("重载中…约 1-2 秒", "Reloading… (~1-2s)"));
   chrome.runtime.sendMessage({ type: "popup-reload" }, () => {
-    // 重载会把整个扩展卸掉重装，这个弹窗自己也是扩展页面，多半跟着一起关掉；
-    // 万一没关，这次刷新会把新版本号显示出来——版本号变了才算真的生效。
     setTimeout(() => {
       toast("");
       refresh();
@@ -1076,7 +1189,6 @@ $("reload").addEventListener("click", () => {
 // 操作光标开关。只在这里改，不做成 MCP 工具——它是给人调的偏好，不是模型该决定的事
 $("cursor").addEventListener("change", (e) => {
   chrome.runtime.sendMessage({ type: "popup-cursor", on: e.target.checked }, (r) => {
-    // 以 SW 回报的状态为准：写 storage 失败时复选框不该停在一个假的状态上
     if (!chrome.runtime.lastError && r) $("cursor").checked = !!r.on;
   });
 });
@@ -1084,8 +1196,7 @@ chrome.runtime.sendMessage({ type: "popup-cursor" }, (r) => {
   if (!chrome.runtime.lastError && r) $("cursor").checked = !!r.on;
 });
 
-// 「打开 agent 窗口」：只有用户点了才 focus + 全屏化。这是全代码里唯一一处主动把窗口
-// 拿到用户眼前的地方——自动路径上做这件事就是把人从他正看的画面上拽走（实测栽过）。
+// 「打开 agent 窗口」：只有用户点了才 focus + 全屏化。
 $("openwin").addEventListener("click", () => {
   chrome.runtime.sendMessage({ type: "popup-open-agent-window" }, () => window.close());
 });
@@ -1100,15 +1211,15 @@ chrome.runtime.sendMessage({ type: "popup-sepwin" }, (r) => {
   if (!chrome.runtime.lastError && r) $("sepwin").checked = !!r.on;
 });
 
-// 工具档位。真源是 ~/.agent-in-chrome/config.json（经 SW → host 落盘），这里不留副本。
-// 档位决定哪些工具出现在 agent 的工具列表里；改完 server 靠 fs.watch 立即热更新，
-// 客户端那侧没跟上的话提示重启客户端（README「配置」一节的口径）。
+// 工具档位。真源是 ~/.stagefinch/config.json（经 SW → host 落盘），这里不留副本。
+let lastCfgState = null;
 function cfgShow(r, changed) {
+  lastCfgState = { r, changed };
   const hint = $("cfghint");
   const tiers = document.getElementById("profile");
   if (!r || !r.ok) {
     tiers.classList.add("off");
-    hint.textContent = (r && r.error) || "读不到配置";
+    hint.textContent = (r && r.error) || L("读不到配置", "Unable to read config");
     return;
   }
   tiers.classList.remove("off");
@@ -1120,14 +1231,16 @@ function cfgShow(r, changed) {
   for (const el of tiers.querySelectorAll("input")) el.checked = el.value === cur;
   const extras = (r.value?.tools?.disable || []).length;
   hint.textContent = changed
-    ? "已保存，立即生效。agent 那边没跟上的话，重启那个客户端。"
+    ? L(
+        "已保存，立即生效。agent 那边没跟上的话，重启那个客户端。",
+        "Saved and active immediately. If your AI client still lists old tools, reload MCP or restart it."
+      )
     : extras
-      ? `另有 ${extras} 个工具在 config.json 里被单独关掉`
+      ? L(`另有 ${extras} 个工具在 config.json 里被单独关掉`, `${extras} additional tool(s) disabled in config.json`)
       : "";
 }
 document.getElementById("profile").addEventListener("change", (e) => {
   chrome.runtime.sendMessage({ type: "popup-config", patch: { tools: { profile: e.target.value } } }, (r) => {
-    // 以落盘后的回读为准：写失败时单选钮不该停在一个假的状态上（同光标开关的讲究）
     if (!chrome.runtime.lastError) cfgShow(r, true);
   });
 });
@@ -1156,7 +1269,8 @@ if ($("prof-share-hosts")) {
     chrome.runtime.sendMessage({ type: "popup-profile-share-hosts", enabled: want }, (r) => {
       if (chrome.runtime.lastError || !r || !r.ok) {
         e.target.checked = !want;
-        toast(`保存失败：${r?.error || chrome.runtime.lastError?.message || "未知错误"}`);
+        const err = r?.error || chrome.runtime.lastError?.message || L("未知错误", "unknown error");
+        toast(L(`保存失败：${err}`, `Save failed: ${err}`));
         setTimeout(() => toast(""), 4000);
         return;
       }
@@ -1166,13 +1280,7 @@ if ($("prof-share-hosts")) {
   });
 }
 
-// 凭据借出：cookie 导出的按域授权面板。真源是扩展自己的 storage.local（见 sw.js 的
-// cookieLoanGate），不经 host、不进 config.json——闸在扩展里执行，判据就得在扩展手边，
-// 否则 host 一断就成了失败开放。
-//
-// 这个面板是**授权的唯一入口**：agent 那边只有「被拒 + 一条待授权记录」，点是用户点的。
-// 每一段文字都用 textContent 落地：域名来自 cookie 存储，那是页面能影响的内容，
-// 拼进 innerHTML 就是把页面的字当标记执行。
+// 凭据借出：cookie 导出的按域授权面板。
 function cgRow(cls) {
   const d = document.createElement("div");
   d.className = "cg-row" + (cls ? " " + cls : "");
@@ -1187,7 +1295,9 @@ function cgBtn(text, cls, title, onClick) {
   return b;
 }
 
+let lastCgState = null;
 function cgShow(r) {
+  lastCgState = r;
   const askBox = $("cgask");
   const grantBox = $("cggrants");
   const hint = $("cghint");
@@ -1195,7 +1305,9 @@ function cgShow(r) {
   grantBox.innerHTML = "";
   if (!r || r.error) {
     askBox.hidden = grantBox.hidden = true;
-    hint.textContent = r?.error ? `读不到授权名单：${r.error}（读不到一律按拒绝处理）` : "";
+    hint.textContent = r?.error
+      ? L(`读不到授权名单：${r.error}（读不到一律按拒绝处理）`, `Could not read approvals: ${r.error} (fail-closed)`)
+      : "";
     return;
   }
 
@@ -1211,18 +1323,19 @@ function cgShow(r) {
     d.title = a.domain;
     const n = document.createElement("span");
     n.className = "n";
-    n.textContent = `${a.n} 条 cookie`;
+    n.textContent = L(`${a.n} 条 cookie`, `${a.n} ${a.n === 1 ? "cookie" : "cookies"}`);
     top.append(d, n);
     if (a.sensitive) {
       const tag = document.createElement("span");
       tag.className = "cg-tag";
-      tag.textContent = "敏感";
-      // 敏感域不给「记住」这件事必须说出口，否则用户会以为自己点过就不用再点了
-      tag.title = "银行 / 支付 / 券商这类域只给一次性授权，不进长期名单——下次还要再点一次。";
+      tag.textContent = L("敏感", "Sensitive");
+      tag.title = L(
+        "银行 / 支付 / 券商这类域只给一次性授权，不进长期名单——下次还要再点一次。",
+        "Financial / payment domains allow one-time approval only and are never saved long-term."
+      );
       top.append(tag);
     }
     row.append(top);
-    // 「谁在申请」：光知道 github.com 要被借出去，还不足以做决定
     const who = [a.agent, a.label].filter(Boolean).join(" · ");
     if (who) {
       const w = document.createElement("div");
@@ -1235,22 +1348,35 @@ function cgShow(r) {
     acts.className = "cg-acts";
     if (!a.sensitive) {
       acts.append(
-        cgBtn("允许", "ok", `以后这个 agent 导出 ${a.domain} 的 cookie 不再问你（30 天后失效，随时可以在下面撤销）`, () =>
-          cgSend("allow", a.domain)
+        cgBtn(
+          L("允许", "Allow"),
+          "ok",
+          L(
+            `以后这个 agent 导出 ${a.domain} 的 cookie 不再问你（30 天后失效，随时可以在下面撤销）`,
+            `Allow exporting cookies for ${a.domain} without asking again (expires in 30 days; revoke anytime below)`
+          ),
+          () => cgSend("allow", a.domain)
         )
       );
     }
     acts.append(
-      cgBtn("只这一次", a.sensitive ? "ok" : "", "只放行接下来这一次导出，用掉即失效（5 分钟内没用也失效）", () =>
-        cgSend("once", a.domain)
+      cgBtn(
+        L("只这一次", "Once"),
+        a.sensitive ? "ok" : "",
+        L("只放行接下来这一次导出，用掉即失效（5 分钟内没用也失效）", "Allow only the next export (expires after use or 5 minutes)"),
+        () => cgSend("once", a.domain)
       ),
-      cgBtn("拒绝", "", "把这条待授权划掉。agent 那边已经被拒过了，这只是清掉这条记录", () => cgSend("deny", a.domain))
+      cgBtn(
+        L("拒绝", "Deny"),
+        "",
+        L("把这条待授权划掉。agent 那边已经被拒过了，这只是清掉这条记录", "Dismiss this pending request"),
+        () => cgSend("deny", a.domain)
+      )
     );
     row.append(acts);
     askBox.append(row);
   }
 
-  // 已授权 + 还没用掉的一次性票，一起列，都可以撤销
   const grants = [...(r.grants || []), ...(r.onceGrants || [])];
   grantBox.hidden = !grants.length;
   for (const g of grants) {
@@ -1263,19 +1389,35 @@ function cgShow(r) {
     if (g.once) {
       const tag = document.createElement("span");
       tag.className = "cg-tag";
-      tag.textContent = "一次性";
-      tag.title = "只够用一次，用掉或 5 分钟后自动失效";
+      tag.textContent = L("一次性", "One-time");
+      tag.title = L("只够用一次，用掉或 5 分钟后自动失效", "Valid for one export or 5 minutes");
       row.append(tag);
     }
-    row.append(cgBtn("撤销", "rel-btn", `以后再导出 ${g.domain} 的 cookie 要重新问你`, () => cgSend("revoke", g.domain)));
+    row.append(
+      cgBtn(
+        L("撤销", "Revoke"),
+        "rel-btn",
+        L(`以后再导出 ${g.domain} 的 cookie 要重新问你`, `Require approval again before exporting cookies for ${g.domain}`),
+        () => cgSend("revoke", g.domain)
+      )
+    );
     grantBox.append(row);
   }
 
   hint.textContent = asks.length
-    ? "有 agent 在申请借用你的登录态。允许之后让它原样重跑那一次调用即可。"
+    ? L(
+        "有 agent 在申请借用你的登录态。允许之后让它原样重跑那一次调用即可。",
+        "An AI agent requested cookie access. After approving, ask it to retry that tool call."
+      )
     : grants.length
-      ? "已授权的域，agent 导出它们的 cookie 时不再问你。授权 30 天后自动失效。"
-      : "agent 导出 cookie 明文（等于可直接冒用的登录态）默认被拒；它申请哪个域，这里就出现哪个域。";
+      ? L(
+          "已授权的域，agent 导出它们的 cookie 时不再问你。授权 30 天后自动失效。",
+          "Approved domains can export cookies without prompting again. Approvals expire after 30 days."
+        )
+      : L(
+          "agent 导出 cookie 明文（等于可直接冒用的登录态）默认被拒；它申请哪个域，这里就出现哪个域。",
+          "Cookie exports are denied by default. Any domain requested by an agent appears here for your approval."
+        );
 }
 
 function cgSend(action, domain) {
@@ -1284,9 +1426,27 @@ function cgSend(action, domain) {
     cgShow(r);
   });
 }
+
+function applyLang() {
+  if (SF_I18N) SF_I18N.applyDom(document);
+  if (!armed) $("closeall").textContent = L("关闭 agent 开的所有标签页", "Close all agent-opened tabs");
+  if (!releaseArmed) $("release").title = releaseDefaultTitle();
+  if (lastStatus !== undefined) render(lastStatus);
+  if (lastCfgState) cfgShow(lastCfgState.r, lastCfgState.changed);
+  if (lastCgState) cgShow(lastCgState);
+  renderUpdateBadge();
+}
+
+const langToggle = $("langToggle");
+if (langToggle && SF_I18N) {
+  langToggle.addEventListener("click", () => SF_I18N.toggleLang());
+}
+if (SF_I18N) {
+  SF_I18N.init(applyLang);
+}
+applyLang();
+
 cgSend(null);
-// 弹窗开着的时候 agent 可能正好被拒一次，待授权列表要自己冒出来。
-// 2s 一轮：它只是读一次 storage.local，比上面那条 1.5s 的状态轮询还轻
 setInterval(() => cgSend(null), 2000);
 
 refresh();

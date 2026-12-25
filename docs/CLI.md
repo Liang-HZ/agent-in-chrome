@@ -228,16 +228,16 @@ for n in $(seq 1 12); do STAGEFINCH_PROFILE=~/.stagefinch/worker-$n \
 内存账：一个 headless Chrome 常驻约 150~300MB，十几个并发先算下机器内存。
 容器里通常还要 `STAGEFINCH_ARGS=--no-sandbox`。
 
-## 更新
+## 更新与离线维护命令
 
-不自动更新，也不静默更新。四条「有新版了」的感知通道，两条动手升级的路：
+商店扩展由 Chrome 自动更新；本机组件（MCP server + native host + skill）在同主版本下默认后台静默预装（只传 `--yes --no-agents`，不改客户端配置、不中断当前会话，设 `STAGEFINCH_NO_AUTO_UPDATE=1` 可关；跨主版本与本地 git 检出不自动安装）。同时提供四条版本感知通道与手动升级命令：
 
 | 通道 | 怎么触发 | 看到的是 |
 |---|---|---|
 | 工具返回的尾巴 | agent 正常干活时自己出现，**一个 MCP 进程只出现一次** | 追加在某次工具结果末尾的一句话 |
 | 扩展弹窗 | 点浏览器工具栏那个图标（结果缓存 6 小时）。CLI 模式没有这条——那里根本没有扩展 | 弹窗里多一行「有新版」 |
-| `stagefinch check` | 你主动跑 | 自检末尾一行 `版本：本机 vX · npm 最新 vY · 有/无新版` |
-| `browser_status` 工具 | agent 主动问 | 返回里的 `update: { current, latest, hasUpdate }` |
+| `stagefinch check` | 你主动跑（支持 `--json` / `--offline` / `--lang=zh\|en`） | 自检末尾一行 `版本：本机 vX · npm 最新 vY · 有/无新版` |
+| `browser_status` 工具 | agent 主动问 | 返回里的 `update: { current, latest, hasUpdate, autoUpdate, autoUpdatedTo }` |
 
 前两条是被动的、一次性的（那句话被读走就没了，弹窗要你去点）；后两条是**主动查的口子**。
 `update.latest` 为 `null` 表示**没查到**（没联网、被 `STAGEFINCH_NO_UPDATE_NOTIFIER=1`
@@ -245,13 +245,17 @@ for n in $(seq 1 12); do STAGEFINCH_PROFILE=~/.stagefinch/worker-$n \
 靠 `latest` 是不是 `null` 分辨。`browser_status` 读的是握手时那一次后台查询的结果，
 **不会为了这个字段多发一次请求，也不会等网络**。
 
-升级本机组件（MCP server + native host）：
+升级本机组件（MCP server + native host）与离线辅助命令：
 
 ```bash
-npx stagefinch@latest update            # 已是最新就什么都不做
-npx stagefinch@latest update --yes      # 不逐个确认
-npx stagefinch@latest update --agents=claude-code,codex
-npx stagefinch@latest update --no-agents
+npx -y stagefinch@latest update            # 已是最新就什么都不做
+npx -y stagefinch@latest update --yes      # 不逐个确认
+npx -y stagefinch@latest update --agents=claude-code,codex
+npx -y stagefinch@latest update --no-agents
+npx -y stagefinch@latest check --json --offline   # 机器可读全量自检与配置事实 JSON
+npx -y stagefinch@latest guide             # 离线输出 AGENT_INSTALL.md（--path 只输出路径）
+npx -y stagefinch@latest skill             # 离线输出 SKILL.md（--path 只输出路径）
+npx -y stagefinch serve                    # 启动 stdio MCP server（别名：mcp）
 ```
 
 `update` 查到最新版之后是用**精确版本号**（`--package=stagefinch@x.y.z`）去拉安装器的，
@@ -297,7 +301,8 @@ npm test
 桌面模式（扩展 + native messaging，含多 Chrome 配置文件并发在线状态）自检用：
 
 ```bash
-npx stagefinch check
+npx -y stagefinch@latest check
+npx -y stagefinch@latest check --json --offline   # 纯 JSON 诊断输出
 ```
 
 agent 正在运行时也可直接执行：`stagefinch check` 会通过令牌鉴权的只读 `role: "diag"` 通道查询桥接主节点，列出全部在线 Chrome 配置文件的名称/ID、默认配置在线状态与扩展版本一致性，并一并校验 `~/.stagefinch/config.json`。

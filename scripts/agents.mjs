@@ -30,6 +30,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { pickMulti } from "./pick.mjs";
+import { isZh, t } from "../mcp/i18n.mjs";
 
 // 配置里那个键：统一为 stagefinch，同时通过 OUR_NAMES 自动清理旧名 agent-in-chrome / zcode-in-chrome
 const MCP_NAME = "stagefinch";
@@ -38,8 +39,15 @@ const PKG_NAME = JSON.parse(
   fs.readFileSync(path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "package.json"), "utf8")
 ).name;
 // 写进用户配置文件的管理注释。**匹配它不靠逐字相等**（codexFindBlock / dshItemRanges 认的是
-// 「#开头 且 含 OUR_NAMES 任一名」），所以改这句话不会让旧安装的注释变成孤儿。
-const MARKER = `# 由 stagefinch 安装器管理（卸载：npx ${PKG_NAME} uninstall）`;
+// 「#开头 且 含 OUR_NAMES 任一名」），所以中英文注释与旧安装的注释均可平滑识别、绝不留孤儿。
+let activeLang = null;
+const L = (zh, en, lang = activeLang) => t(zh, en, lang);
+const markerLine = (lang = activeLang) =>
+  L(
+    `# 由 stagefinch 安装器管理（卸载：npx ${PKG_NAME} uninstall）`,
+    `# Managed by stagefinch installer (uninstall: npx ${PKG_NAME} uninstall)`,
+    lang
+  );
 
 const ok = (s) => console.log(`  \x1b[32m✓\x1b[0m ${s}`);
 const skip = (s) => console.log(`  \x1b[90m·\x1b[0m ${s}`);
@@ -221,14 +229,20 @@ function parseJsonOrEmpty(text) {
 }
 
 /* 写入/更新 mcpServers["stagefinch"]，其余键原样保留。 */
-function installJsonEntry(name, file, entry, { section = DEFAULT_SECTION } = {}) {
+function installJsonEntry(name, file, entry, { section = DEFAULT_SECTION, lang = activeLang } = {}) {
   const existed = fs.existsSync(file);
   let cfg = {};
   if (existed) {
     try {
       cfg = parseJsonOrEmpty(fs.readFileSync(file, "utf8"));
     } catch (e) {
-      bad(`${name}: ${file} 不是合法 JSON（${e.message}），先修好再来，这次没动它`);
+      bad(
+        L(
+          `${name}: ${file} 不是合法 JSON（${e.message}），先修好再来，这次没动它`,
+          `${name}: ${file} is not valid JSON (${e.message}); left untouched — fix it first and retry`,
+          lang
+        )
+      );
       // false = 明确没写成。不这么报的话 runAgents 会把它算进 installed，
       // 收尾横幅照样写「已注册进这 N 个客户端」，把这一家也数进去——用户刚看完 ✗
       // 又被告知装好了，正是这个项目最忌讳的「报告成功、实际什么也没发生」
@@ -240,7 +254,7 @@ function installJsonEntry(name, file, entry, { section = DEFAULT_SECTION } = {})
   // 不清就会「新的写好了，旧的还在」，客户端同时看到两个 server。
   const stale = findOurEntries(cfg).filter((h) => h.path.join(".") !== [...section, MCP_NAME].join("."));
   if (cur && JSON.stringify(cur) === JSON.stringify(entry) && stale.length === 0) {
-    ok(`${name}: 已是最新，未改动 ${file}`);
+    ok(L(`${name}: 已是最新，未改动 ${file}`, `${name}: already up to date, left ${file} unchanged`, lang));
     return;
   }
   const backup = existed ? backupFile(file) : null;
@@ -253,10 +267,17 @@ function installJsonEntry(name, file, entry, { section = DEFAULT_SECTION } = {})
   // 这里只对**已探测到**的 agent 建目录（调用方已经过滤过），不会给没装的人凭空建。
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, out);
+  const staleList = stale.map((h) => h.path.join(".")).join(isZh(lang) ? "、" : ", ");
   ok(
-    `${name}: 已写入 ${file} 的 ${section.join(".")}["${MCP_NAME}"]` +
-      (stale.length ? `，顺带清掉 ${stale.length} 条旧的（${stale.map((h) => h.path.join(".")).join("、")}）` : "") +
-      (backup ? `（备份 ${path.basename(backup)}）` : "（新建文件）")
+    L(
+      `${name}: 已写入 ${file} 的 ${section.join(".")}["${MCP_NAME}"]` +
+        (stale.length ? `，顺带清掉 ${stale.length} 条旧的（${staleList}）` : "") +
+        (backup ? `（备份 ${path.basename(backup)}）` : "（新建文件）"),
+      `${name}: wrote ${section.join(".")}["${MCP_NAME}"] to ${file}` +
+        (stale.length ? ` (cleaned ${stale.length} legacy entry: ${staleList})` : "") +
+        (backup ? ` (backup: ${path.basename(backup)})` : " (created file)"),
+      lang
+    )
   );
 }
 
@@ -267,16 +288,29 @@ function installJsonEntry(name, file, entry, { section = DEFAULT_SECTION } = {})
  * 按默认规则会去检查一个叫 "/c" 的文件，于是那条路上 check 永远报「不存在」，
  * 而注册其实是好的。所以 GUI 那几家显式把启动器传进来（见 buildAgents 里的 guiCheck）。
  */
-function checkJsonEntry(name, file, expected, { execCheck = false, section = DEFAULT_SECTION, target: targetOverride = null } = {}) {
-  if (!fs.existsSync(file)) return bad(`${name}: 未注册（${file} 不存在）`);
+function checkJsonEntry(
+  name,
+  file,
+  expected,
+  { execCheck = false, section = DEFAULT_SECTION, target: targetOverride = null, lang = activeLang } = {}
+) {
+  if (!fs.existsSync(file))
+    return bad(L(`${name}: 未注册（${file} 不存在）`, `${name}: not registered (${file} does not exist)`, lang));
   let cfg;
   try {
     cfg = parseJsonOrEmpty(fs.readFileSync(file, "utf8"));
   } catch (e) {
-    return bad(`${name}: ${file} 不是合法 JSON（${e.message}）`);
+    return bad(L(`${name}: ${file} 不是合法 JSON（${e.message}）`, `${name}: ${file} is not valid JSON (${e.message})`, lang));
   }
   const cur = getIn(cfg, [...section, MCP_NAME]);
-  if (!cur) return bad(`${name}: 未注册（${file} 里没有 ${section.join(".")}["${MCP_NAME}"]）`);
+  if (!cur)
+    return bad(
+      L(
+        `${name}: 未注册（${file} 里没有 ${section.join(".")}["${MCP_NAME}"]）`,
+        `${name}: not registered (${section.join(".")}["${MCP_NAME}"] missing in ${file})`,
+        lang
+      )
+    );
   // opencode 那种 command 是数组的，逐项比第一个元素（可执行文件）就够
   const curCmd = Array.isArray(cur.command) ? cur.command[0] : cur.command;
   const expCmd = Array.isArray(expected.command) ? expected.command[0] : expected.command;
@@ -286,33 +320,64 @@ function checkJsonEntry(name, file, expected, { execCheck = false, section = DEF
   const wrongArgs = (expArg1 || null) !== (curArg1 ?? null);
   if (wrongCmd || wrongArgs)
     return warn(
-      `${name}: 已注册但指向 ${curCmd} ${curArg1 || ""}（期望 ${expCmd} ${expArg1 || ""}），重装可修`
+      L(
+        `${name}: 已注册但指向 ${curCmd} ${curArg1 || ""}（期望 ${expCmd} ${expArg1 || ""}），重装可修`,
+        `${name}: registered but points to ${curCmd} ${curArg1 || ""} (expected ${expCmd} ${expArg1 || ""}); reinstall to fix`,
+        lang
+      )
     );
   const target = targetOverride || expArg1 || expCmd;
-  if (!fs.existsSync(target)) return warn(`${name}: 已注册但 ${target} 不存在，跑一次 install 即可`);
+  if (!fs.existsSync(target))
+    return warn(
+      L(
+        `${name}: 已注册但 ${target} 不存在，跑一次 install 即可`,
+        `${name}: registered but ${target} is missing; run install to fix`,
+        lang
+      )
+    );
   // Windows 没有可执行位（libuv 按扩展名演一个，.bat 有时演不上），存在即可执行
-  if (execCheck && process.platform !== "win32" && !(fs.statSync(target).mode & 0o111)) return warn(`${name}: ${target} 没有可执行位`);
-  ok(`${name}: 已注册，command 指向的文件存在${execCheck ? "且可执行" : ""}`);
+  if (execCheck && process.platform !== "win32" && !(fs.statSync(target).mode & 0o111))
+    return warn(L(`${name}: ${target} 没有可执行位`, `${name}: ${target} is not executable`, lang));
+  ok(
+    L(
+      `${name}: 已注册，command 指向的文件存在${execCheck ? "且可执行" : ""}`,
+      `${name}: registered, target exists${execCheck ? " and is executable" : ""}`,
+      lang
+    )
+  );
 }
 
-function uninstallJsonEntry(name, file, { section = DEFAULT_SECTION } = {}) {
-  if (!fs.existsSync(file)) return skip(`${name}: 配置文件不存在，本来就没注册`);
+function uninstallJsonEntry(name, file, { section = DEFAULT_SECTION, lang = activeLang } = {}) {
+  if (!fs.existsSync(file))
+    return skip(L(`${name}: 配置文件不存在，本来就没注册`, `${name}: config file does not exist (not registered)`, lang));
   let cfg;
   try {
     cfg = parseJsonOrEmpty(fs.readFileSync(file, "utf8"));
   } catch (e) {
-    return warn(`${name}: ${file} 不是合法 JSON（${e.message}），没动它`);
+    return warn(
+      L(
+        `${name}: ${file} 不是合法 JSON（${e.message}），没动它`,
+        `${name}: ${file} is not valid JSON (${e.message}); left untouched`,
+        lang
+      )
+    );
   }
   // 按名字全文找，不按 section 找 —— 见 findOurEntries 的注释
   const hits = findOurEntries(cfg);
-  if (!hits.length) return skip(`${name}: 本来就没注册`);
+  if (!hits.length) return skip(L(`${name}: 本来就没注册`, `${name}: was not registered`, lang));
   // 卸载后只留这一份：它就是「卸载前的样子」，是唯一有用的还原点。
   // 顺带把历次安装攒下的旧备份一并收走——卸载器不清自己的垃圾说不过去。
   const backup = backupFile(file, BACKUP_KEEP_UNINSTALL);
   for (const h of hits) delIn(cfg, h.path);
   fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n");
-  const where = hits.map((h) => h.path.join(".")).join("、");
-  ok(`${name}: 已从 ${file} 移除 ${where}（备份 ${path.basename(backup)}，其余内容未动）`);
+  const where = hits.map((h) => h.path.join(".")).join(isZh(lang) ? "、" : ", ");
+  ok(
+    L(
+      `${name}: 已从 ${file} 移除 ${where}（备份 ${path.basename(backup)}，其余内容未动）`,
+      `${name}: removed ${where} from ${file} (backup: ${path.basename(backup)}, other settings untouched)`,
+      lang
+    )
+  );
 }
 
 // ------------------------------------------------------------- Codex 的 TOML
@@ -323,8 +388,8 @@ const CODEX_HEADER_RE = new RegExp(
   `^\\s*\\[mcp_servers\\.(?:"(?:${OUR_NAMES.join("|")})"|(?:${OUR_NAMES.join("|")}))\\]\\s*$`
 );
 
-function codexBlock(serverPath) {
-  return [MARKER, `[mcp_servers.${MCP_NAME}]`, `command = "node"`, `args = [${JSON.stringify(serverPath)}]`];
+function codexBlock(serverPath, lang = activeLang) {
+  return [markerLine(lang), `[mcp_servers.${MCP_NAME}]`, `command = "node"`, `args = [${JSON.stringify(serverPath)}]`];
 }
 
 /** 找到我们那张表：返回 { start, end }（含前面的管理注释；end 是下一个表头或文件尾） */
@@ -344,8 +409,8 @@ function codexFindBlock(lines) {
 }
 
 /* 没有就追加，有就整块替换（表头到下一个表头），若同时存在新旧多张表一并去重，文件其余部分原样。 */
-function codexUpsert(text, serverPath) {
-  const block = codexBlock(serverPath);
+function codexUpsert(text, serverPath, lang = activeLang) {
+  const block = codexBlock(serverPath, lang);
   const lines = text.split("\n");
   const found = codexFindBlock(lines);
   if (!found) {
@@ -388,43 +453,76 @@ function codexRemove(text) {
   return out.join("\n");
 }
 
-function codexInstall(name, file, serverPath) {
+function codexInstall(name, file, serverPath, lang = activeLang) {
   const existed = fs.existsSync(file);
   if (!existed) fs.mkdirSync(path.dirname(file), { recursive: true }); // 同 installJsonEntry：目录可能还没有
   const text = existed ? fs.readFileSync(file, "utf8") : "";
-  const next = codexUpsert(text, serverPath);
+  const next = codexUpsert(text, serverPath, lang);
   if (next === text) {
-    ok(`${name}: 已是最新，未改动 ${file}`);
+    ok(L(`${name}: 已是最新，未改动 ${file}`, `${name}: already up to date, left ${file} unchanged`, lang));
     return;
   }
   const backup = existed ? backupFile(file) : null;
   fs.writeFileSync(file, next);
   ok(
-    `${name}: 已写入 ${file} 的 [mcp_servers.${MCP_NAME}] 表` +
-      (backup ? `（备份 ${path.basename(backup)}，其余表未动）` : "（新建文件）")
+    L(
+      `${name}: 已写入 ${file} 的 [mcp_servers.${MCP_NAME}] 表` +
+        (backup ? `（备份 ${path.basename(backup)}，其余表未动）` : "（新建文件）"),
+      `${name}: wrote [mcp_servers.${MCP_NAME}] to ${file}` +
+        (backup ? ` (backup: ${path.basename(backup)}, other tables untouched)` : " (created file)"),
+      lang
+    )
   );
 }
 
-function codexCheck(name, file, serverPath) {
-  if (!fs.existsSync(file)) return bad(`${name}: 未注册（${file} 不存在）`);
+function codexCheck(name, file, serverPath, lang = activeLang) {
+  if (!fs.existsSync(file))
+    return bad(L(`${name}: 未注册（${file} 不存在）`, `${name}: not registered (${file} does not exist)`, lang));
   const lines = fs.readFileSync(file, "utf8").split("\n");
   const found = codexFindBlock(lines);
-  if (!found) return bad(`${name}: 未注册（${file} 里没有 [mcp_servers.${MCP_NAME}] 表）`);
+  if (!found)
+    return bad(
+      L(
+        `${name}: 未注册（${file} 里没有 [mcp_servers.${MCP_NAME}] 表）`,
+        `${name}: not registered ([mcp_servers.${MCP_NAME}] missing in ${file})`,
+        lang
+      )
+    );
   const block = lines.slice(found.start, found.end).join("\n");
   if (!/command\s*=\s*"node"/.test(block) || !block.includes(JSON.stringify(serverPath)))
-    return warn(`${name}: 已注册但 command/args 不是期望值，重装可修`);
-  if (!fs.existsSync(serverPath)) return warn(`${name}: 已注册但 ${serverPath} 不存在，跑一次 install 即可`);
-  ok(`${name}: 已注册，command 指向的文件存在`);
+    return warn(
+      L(
+        `${name}: 已注册但 command/args 不是期望值，重装可修`,
+        `${name}: registered but command/args differ from expected; reinstall to fix`,
+        lang
+      )
+    );
+  if (!fs.existsSync(serverPath))
+    return warn(
+      L(
+        `${name}: 已注册但 ${serverPath} 不存在，跑一次 install 即可`,
+        `${name}: registered but ${serverPath} is missing; run install to fix`,
+        lang
+      )
+    );
+  ok(L(`${name}: 已注册，command 指向的文件存在`, `${name}: registered, target file exists`, lang));
 }
 
-function codexUninstall(name, file) {
-  if (!fs.existsSync(file)) return skip(`${name}: 配置文件不存在，本来就没注册`);
+function codexUninstall(name, file, lang = activeLang) {
+  if (!fs.existsSync(file))
+    return skip(L(`${name}: 配置文件不存在，本来就没注册`, `${name}: config file does not exist (not registered)`, lang));
   const text = fs.readFileSync(file, "utf8");
   const next = codexRemove(text);
-  if (next === null) return skip(`${name}: 本来就没注册`);
+  if (next === null) return skip(L(`${name}: 本来就没注册`, `${name}: was not registered`, lang));
   const backup = backupFile(file, BACKUP_KEEP_UNINSTALL); // 同 uninstallJsonEntry：只留还原点那一份
   fs.writeFileSync(file, next);
-  ok(`${name}: 已从 ${file} 移除 [mcp_servers.${MCP_NAME}] 表（备份 ${path.basename(backup)}，其余表未动）`);
+  ok(
+    L(
+      `${name}: 已从 ${file} 移除 [mcp_servers.${MCP_NAME}] 表（备份 ${path.basename(backup)}，其余表未动）`,
+      `${name}: removed [mcp_servers.${MCP_NAME}] from ${file} (backup: ${path.basename(backup)}, other tables untouched)`,
+      lang
+    )
+  );
 }
 
 // ---------------------------------------------- DeepSeek Harness 的 cordis.patch.yml
@@ -451,9 +549,9 @@ const yamlStr = (s) => `'${String(s).replace(/'/g, "''")}'`;
  * 没实测（它是常驻 web 进程，本机没在 Windows 上跑起来过），但 cmd /c 这层是各家
  * 客户端在 Windows 上的通行写法，比直接扔个 .bat 过去更可能成。
  */
-function dshBlock(mcpLauncher, entry = { command: mcpLauncher, args: [] }) {
+function dshBlock(mcpLauncher, entry = { command: mcpLauncher, args: [] }, lang = activeLang) {
   return [
-    MARKER,
+    markerLine(lang),
     "- insert:",
     `    - id: ${DSH_ENTRY_ID}`,
     "      name: '@deepseek-ai/dsh-mcp-client'",
@@ -523,64 +621,117 @@ function dshShapeKnown(lines) {
   return lines.every((l) => l.trim() === "" || /^[\s#-]/.test(l));
 }
 
-function dshUpsert(text, mcpLauncher, entry) {
+function dshUpsert(text, mcpLauncher, entry, lang = activeLang) {
   const trimmed = String(text || "").trim();
-  const block = dshBlock(mcpLauncher, entry);
+  const block = dshBlock(mcpLauncher, entry, lang);
   if (!trimmed || trimmed === "[]") return { next: block.join("\n") + "\n" };
   const lines = text.split("\n");
-  if (!dshShapeKnown(lines)) return { error: "不是顶层列表形状的 YAML" };
+  if (!dshShapeKnown(lines)) return { error: L("不是顶层列表形状的 YAML", "is not a top-level YAML list", lang) };
   const { lines: stripped, mixed } = dshStrip(lines);
-  if (mixed) return { error: `有 ${mixed} 项把我们的 server 和别的条目写在一起` };
+  if (mixed)
+    return {
+      error: L(
+        `有 ${mixed} 项把我们的 server 和别的条目写在一起`,
+        `has ${mixed} item(s) combining our server with other entries`,
+        lang
+      ),
+    };
   const base = stripped.join("\n").replace(/\n*$/, "");
   return { next: (base ? base + "\n\n" : "") + block.join("\n") + "\n" };
 }
 
-function dshInstallProfile(name, file, mcpLauncher, entry) {
+function dshInstallProfile(name, file, mcpLauncher, entry, lang = activeLang) {
   const existed = fs.existsSync(file);
   const text = existed ? fs.readFileSync(file, "utf8") : "";
-  const r = dshUpsert(text, mcpLauncher, entry);
+  const r = dshUpsert(text, mcpLauncher, entry, lang);
   if (r.error) {
-    warn(`${name}: ${file} ${r.error}，没动它。手动加这一段（HMR 会热加载）：`);
-    for (const l of dshBlock(mcpLauncher, entry)) console.log(`      ${l}`);
+    warn(
+      L(
+        `${name}: ${file} ${r.error}，没动它。手动加这一段（HMR 会热加载）：`,
+        `${name}: ${file} ${r.error}; left untouched. Add this block manually (HMR hot-reloads):`,
+        lang
+      )
+    );
+    for (const l of dshBlock(mcpLauncher, entry, lang)) console.log(`      ${l}`);
     return;
   }
   if (r.next === text) {
-    ok(`${name}: 已是最新，未改动 ${file}`);
+    ok(L(`${name}: 已是最新，未改动 ${file}`, `${name}: already up to date, left ${file} unchanged`, lang));
     return;
   }
   const backup = existed ? backupFile(file) : null;
   if (!existed) fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, r.next);
   ok(
-    `${name}: 已写入 ${file}（dsh 会热加载，无需重启）` +
-      (backup ? `（备份 ${path.basename(backup)}）` : "（新建文件）")
+    L(
+      `${name}: 已写入 ${file}（dsh 会热加载，无需重启）` +
+        (backup ? `（备份 ${path.basename(backup)}）` : "（新建文件）"),
+      `${name}: wrote ${file} (dsh hot-reloads, no restart needed)` +
+        (backup ? ` (backup: ${path.basename(backup)})` : " (created file)"),
+      lang
+    )
   );
 }
 
-function dshCheckProfile(name, file, mcpLauncher) {
-  if (!fs.existsSync(file)) return bad(`${name}: 未注册（${file} 不存在）`);
+function dshCheckProfile(name, file, mcpLauncher, lang = activeLang) {
+  if (!fs.existsSync(file))
+    return bad(L(`${name}: 未注册（${file} 不存在）`, `${name}: not registered (${file} does not exist)`, lang));
   const lines = fs.readFileSync(file, "utf8").split("\n");
   const ours = dshItemRanges(lines)
     .map((r) => lines.slice(r.start, r.end).join("\n"))
     .filter((t) => dshItemIsOurs(t));
-  if (!ours.length) return bad(`${name}: 未注册（${file} 里没有 serverName: ${MCP_NAME} 的条目）`);
+  if (!ours.length)
+    return bad(
+      L(
+        `${name}: 未注册（${file} 里没有 serverName: ${MCP_NAME} 的条目）`,
+        `${name}: not registered (no serverName: ${MCP_NAME} entry in ${file})`,
+        lang
+      )
+    );
   if (!ours.some((t) => t.includes(yamlStr(mcpLauncher)) || t.includes(`command: ${mcpLauncher}`)))
-    return warn(`${name}: 已注册但 command 不是期望的 ${mcpLauncher}，重装可修`);
-  if (!fs.existsSync(mcpLauncher)) return warn(`${name}: 已注册但 ${mcpLauncher} 不存在，跑一次 install 即可`);
+    return warn(
+      L(
+        `${name}: 已注册但 command 不是期望的 ${mcpLauncher}，重装可修`,
+        `${name}: registered but command does not match ${mcpLauncher}; reinstall to fix`,
+        lang
+      )
+    );
+  if (!fs.existsSync(mcpLauncher))
+    return warn(
+      L(
+        `${name}: 已注册但 ${mcpLauncher} 不存在，跑一次 install 即可`,
+        `${name}: registered but ${mcpLauncher} is missing; run install to fix`,
+        lang
+      )
+    );
   if (process.platform !== "win32" && !(fs.statSync(mcpLauncher).mode & 0o111))
-    return warn(`${name}: ${mcpLauncher} 没有可执行位`);
-  ok(`${name}: 已注册，command 指向的文件存在且可执行`);
+    return warn(L(`${name}: ${mcpLauncher} 没有可执行位`, `${name}: ${mcpLauncher} is not executable`, lang));
+  ok(L(`${name}: 已注册，command 指向的文件存在且可执行`, `${name}: registered, target exists and is executable`, lang));
 }
 
-function dshUninstallProfile(name, file) {
-  if (!fs.existsSync(file)) return skip(`${name}: 配置文件不存在，本来就没注册`);
+function dshUninstallProfile(name, file, lang = activeLang) {
+  if (!fs.existsSync(file))
+    return skip(L(`${name}: 配置文件不存在，本来就没注册`, `${name}: config file does not exist (not registered)`, lang));
   const lines = fs.readFileSync(file, "utf8").split("\n");
   const { lines: stripped, removed, mixed } = dshStrip(lines);
-  if (mixed) warn(`${name}: ${file} 里有 ${mixed} 项把我们的 server 和别的条目写在一起，请手动摘（其余照常处理）`);
-  if (!removed) return mixed ? undefined : skip(`${name}: 本来就没注册`);
+  if (mixed)
+    warn(
+      L(
+        `${name}: ${file} 里有 ${mixed} 项把我们的 server 和别的条目写在一起，请手动摘（其余照常处理）`,
+        `${name}: ${file} has ${mixed} item(s) combining our server with other entries; remove manually (others processed)`,
+        lang
+      )
+    );
+  if (!removed) return mixed ? undefined : skip(L(`${name}: 本来就没注册`, `${name}: was not registered`, lang));
   const backup = backupFile(file, BACKUP_KEEP_UNINSTALL);
   fs.writeFileSync(file, stripped.join("\n"));
-  ok(`${name}: 已从 ${file} 移除我们的条目（备份 ${path.basename(backup)}，其余内容未动）`);
+  ok(
+    L(
+      `${name}: 已从 ${file} 移除我们的条目（备份 ${path.basename(backup)}，其余内容未动）`,
+      `${name}: removed our entry from ${file} (backup: ${path.basename(backup)}, other settings untouched)`,
+      lang
+    )
+  );
 }
 
 /* 本机的 dsh profile 们：有 package.json 且声明了 dsh.profile 的才算 */
@@ -628,7 +779,7 @@ function dshProfiles(home) {
  *
  * 两类都**不给没装的 agent 建目录**——凭空建目录会让别的工具误以为用户装了它。
  */
-export function buildAgents({ home = os.homedir(), platform = process.platform, serverPath, mcpLauncher }) {
+export function buildAgents({ home = os.homedir(), platform = process.platform, serverPath, mcpLauncher, lang = activeLang }) {
   /**
    * 通过 CLI 二进制注册的客户端（Claude Code 的 `claude mcp add`）必须继承**这次调用的**
    * home，否则它按自己的 $HOME 去写——受控 home 下调用会直接写穿到用户真实的
@@ -828,10 +979,14 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       return false;
     }
   };
-  const DESKTOP_WHY =
+  const DESKTOP_WHY = L(
     `同名连接器会抢走桌面端里 Claude Code 会话的工具命名空间（那个会话自己拉起了 server 却用不上，` +
-    `四段身份全断、多轮对话共用一个 sid）；而桌面端的本地 agent 模式跑的就是 Claude Code 引擎、` +
-    `带 --setting-sources=user,project,local，user scope 那条它自己就读得到`;
+      `四段身份全断、多轮对话共用一个 sid）；而桌面端的本地 agent 模式跑的就是 Claude Code 引擎、` +
+      `带 --setting-sources=user,project,local，user scope 那条它自己就读得到`,
+    `a same-name Desktop connector shadows Claude Code user-scope tools inside Claude Desktop's local agent sessions; ` +
+      `Desktop's local agent mode already reads Claude Code's user-scope registration directly`,
+    lang
+  );
 
   const nodeEntry = { command: "node", args: [serverPath] };
   const ZCODE_SECTION = ["mcp", "servers"];
@@ -870,20 +1025,29 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
   // WorkBuddy 自家 UI 写出来的形状（真机取证）：type/disabled 都带，disabled:false 即启用
   const workbuddyEntry = { type: "stdio", ...guiEntry(), disabled: false };
   // 上面这些条目里，真正要「存在且能跑」的是启动器本身，不是 args[0]（win32 上那是 "/c"）
-  const guiCheck = { execCheck: true, target: mcpLauncher };
+  const guiCheck = { execCheck: true, target: mcpLauncher, lang };
+  const dshList = dshProfiles(home);
 
   return [
     {
       id: "claude-code",
       name: "Claude Code",
-      // binOnPath：探测的依据里「PATH 上真有这个二进制」的那一半。测试拿它区分
-      // 「这台机器上确实装着」和「凭空认出一个不存在的客户端」——干净 HOME 下
-      // detected 为真而 binOnPath 为假，就是无证据探测。
+      kind: "cli",
       binOnPath: !!claudeBin,
       detected: !!claudeBin || fs.existsSync(claudeJson),
-      target: claudeBin ? `${claudeJson}（经 claude mcp add，scope: user）` : claudeJson,
+      configPaths: [claudeJson],
+      target: claudeBin
+        ? L(`${claudeJson}（经 claude mcp add，scope: user）`, `${claudeJson} (via claude mcp add, scope: user)`, lang)
+        : claudeJson,
       preview: claudeBin
-        ? [`$ claude mcp remove --scope user ${MCP_NAME}   # 已注册时先清掉，失败忽略`, `$ claude mcp add --scope user ${MCP_NAME} -- node ${serverPath}`]
+        ? [
+            L(
+              `$ claude mcp remove --scope user ${MCP_NAME}   # 已注册时先清掉，失败忽略`,
+              `$ claude mcp remove --scope user ${MCP_NAME}   # remove existing if present`,
+              lang
+            ),
+            `$ claude mcp add --scope user ${MCP_NAME} -- node ${serverPath}`,
+          ]
         : previewJson(claudeEntry),
       install() {
         if (claudeBin) {
@@ -894,17 +1058,29 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
           }
           try {
             runClaude(["mcp", "add", "--scope", "user", MCP_NAME, "--", "node", serverPath]);
-            ok(`Claude Code: claude mcp add 完成（scope: user，落在 ${claudeJson}）`);
+            ok(
+              L(
+                `Claude Code: claude mcp add 完成（scope: user，落在 ${claudeJson}）`,
+                `Claude Code: claude mcp add succeeded (scope: user, saved in ${claudeJson})`,
+                lang
+              )
+            );
             return;
           } catch (e) {
-            warn(`Claude Code: claude mcp add 失败（${String(e.stderr || e.message).trim().slice(0, 160)}），退回直接编辑 ${claudeJson}`);
+            warn(
+              L(
+                `Claude Code: claude mcp add 失败（${String(e.stderr || e.message).trim().slice(0, 160)}），退回直接编辑 ${claudeJson}`,
+                `Claude Code: claude mcp add failed (${String(e.stderr || e.message).trim().slice(0, 160)}), falling back to editing ${claudeJson}`,
+                lang
+              )
+            );
           }
         }
-        installJsonEntry("Claude Code", claudeJson, claudeEntry);
+        installJsonEntry("Claude Code", claudeJson, claudeEntry, { lang });
       },
       check() {
         // 用户级注册落在 ~/.claude.json 顶层 mcpServers，直接看文件（比起 claude mcp get 不用等 CLI 启动）
-        checkJsonEntry("Claude Code", claudeJson, claudeEntry);
+        checkJsonEntry("Claude Code", claudeJson, claudeEntry, { lang });
       },
       uninstall() {
         if (claudeBin) {
@@ -915,7 +1091,8 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
               removedAny = true;
             } catch {}
           }
-          if (removedAny) ok(`Claude Code: claude mcp remove 完成（scope: user）`);
+          if (removedAny)
+            ok(L(`Claude Code: claude mcp remove 完成（scope: user）`, `Claude Code: claude mcp remove succeeded (scope: user)`, lang));
         }
         // 二进制路径没走通（或没装 claude）时兜底：直接从文件里摘
         let still = false;
@@ -923,264 +1100,303 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
           const m = JSON.parse(fs.readFileSync(claudeJson, "utf8"))?.mcpServers;
           still = !!m && OUR_NAMES.some((n) => !!m[n]);
         } catch {}
-        if (still) uninstallJsonEntry("Claude Code", claudeJson);
-        else if (!claudeBin) skip("Claude Code: 本来就没注册");
+        if (still) uninstallJsonEntry("Claude Code", claudeJson, { lang });
+        else if (!claudeBin) skip(L("Claude Code: 本来就没注册", "Claude Code: was not registered", lang));
       },
     },
     {
-      // 桌面端连接器只在 **Claude Code 的 user scope 注册不可用时**才写（见 docs/ARCHITECTURE.md
-      // 「桌面端连接器与 user scope 同名会抢命名空间」）。preview / install / check 都要
-      // 现算：claude-code 排在我们前面，它这一轮刚写进去的东西必须算数，所以用 getter。
       id: "claude-desktop",
       name: "Claude Desktop",
+      kind: "gui",
       detected: fs.existsSync(path.dirname(desktopConfig)),
+      configPaths: [desktopConfig],
       target: desktopConfig,
       get preview() {
         if (!userScopeRegistered()) return previewJson(desktopEntry);
         return desktopHasOurs()
-          ? [`# 摘掉 mcpServers["${MCP_NAME}"]：${DESKTOP_WHY}`]
-          : [`# 不写：Claude Code 已在 user scope 注册（${claudeJson}），${DESKTOP_WHY}`];
+          ? [L(`# 摘掉 mcpServers["${MCP_NAME}"]：${DESKTOP_WHY}`, `# Remove mcpServers["${MCP_NAME}"]: ${DESKTOP_WHY}`, lang)]
+          : [
+              L(
+                `# 不写：Claude Code 已在 user scope 注册（${claudeJson}），${DESKTOP_WHY}`,
+                `# Skip: Claude Code is already registered at user scope (${claudeJson}); ${DESKTOP_WHY}`,
+                lang
+              ),
+            ];
       },
       install() {
-        if (!userScopeRegistered()) return installJsonEntry("Claude Desktop", desktopConfig, desktopEntry);
+        if (!userScopeRegistered()) return installJsonEntry("Claude Desktop", desktopConfig, desktopEntry, { lang });
         // 已经装过桌面端连接器的机器：主动摘掉它（走的是同一套备份 + 只摘我们的键）
         if (desktopHasOurs()) {
-          uninstallJsonEntry("Claude Desktop", desktopConfig);
-          return warn(`Claude Desktop: 上面这条是**主动摘掉**的 —— ${DESKTOP_WHY}`);
+          uninstallJsonEntry("Claude Desktop", desktopConfig, { lang });
+          return warn(
+            L(
+              `Claude Desktop: 上面这条是**主动摘掉**的 —— ${DESKTOP_WHY}`,
+              `Claude Desktop: removed duplicate connector intentionally — ${DESKTOP_WHY}`,
+              lang
+            )
+          );
         }
-        skip(`Claude Desktop: 不注册（Claude Code 已在 user scope 注册）—— ${DESKTOP_WHY}`);
+        skip(
+          L(
+            `Claude Desktop: 不注册（Claude Code 已在 user scope 注册）—— ${DESKTOP_WHY}`,
+            `Claude Desktop: skipped (Claude Code user scope already registered) — ${DESKTOP_WHY}`,
+            lang
+          )
+        );
       },
       check() {
         if (!userScopeRegistered()) return checkJsonEntry("Claude Desktop", desktopConfig, desktopEntry, guiCheck);
-        if (desktopHasOurs()) return warn(`Claude Desktop: 有一条和 Claude Code user scope 同名的连接器，重跑 install 会摘掉它 —— ${DESKTOP_WHY}`);
-        skip(`Claude Desktop: 有意不注册（走 Claude Code 的 user scope）`);
+        if (desktopHasOurs())
+          return warn(
+            L(
+              `Claude Desktop: 有一条和 Claude Code user scope 同名的连接器，重跑 install 会摘掉它 —— ${DESKTOP_WHY}`,
+              `Claude Desktop: has a duplicate connector conflicting with Claude Code user scope; rerun install to remove it — ${DESKTOP_WHY}`,
+              lang
+            )
+          );
+        skip(
+          L(
+            `Claude Desktop: 有意不注册（走 Claude Code 的 user scope）`,
+            `Claude Desktop: intentionally skipped (using Claude Code user scope)`,
+            lang
+          )
+        );
       },
-      uninstall: () => uninstallJsonEntry("Claude Desktop", desktopConfig),
+      uninstall: () => uninstallJsonEntry("Claude Desktop", desktopConfig, { lang }),
     },
     {
-      // GUI 应用拿不到终端的 PATH，必须走固化 node 路径的 launcher，同 Claude Desktop
       id: "workbuddy",
       name: "WorkBuddy",
+      kind: "gui",
       detected: fs.existsSync(path.join(home, ".workbuddy")),
+      configPaths: [workbuddyConfig],
       target: workbuddyConfig,
       preview: previewJson(workbuddyEntry),
       install() {
-        // 摘掉写错地方的旧条目（本项目从第一版起写过隐藏的 .mcp.json，那是
-        // WorkBuddy 的输出文件，它不读）。不摘的话两个文件各躺一条，将来
-        // 卸载完那里还剩一条死的，排障的人会被它误导。
-        uninstallJsonEntry("WorkBuddy", workbuddyLegacyConfig);
-        installJsonEntry("WorkBuddy", workbuddyConfig, workbuddyEntry);
+        uninstallJsonEntry("WorkBuddy", workbuddyLegacyConfig, { lang });
+        installJsonEntry("WorkBuddy", workbuddyConfig, workbuddyEntry, { lang });
       },
       check() {
-        // 那边有我们的条目就是残留：提醒一句，别让人对着死条目排障
         try {
           if (JSON.parse(fs.readFileSync(workbuddyLegacyConfig, "utf8"))?.mcpServers?.[MCP_NAME])
-            warn(`WorkBuddy: ${workbuddyLegacyConfig} 里有一条没人读的注册（那是 WorkBuddy 自己的输出文件），重跑 install 会摘掉它`);
+            warn(
+              L(
+                `WorkBuddy: ${workbuddyLegacyConfig} 里有一条没人读的注册（那是 WorkBuddy 自己的输出文件），重跑 install 会摘掉它`,
+                `WorkBuddy: stale entry found in ${workbuddyLegacyConfig} (WorkBuddy's output file); rerun install to clean it`,
+                lang
+              )
+            );
         } catch {}
         checkJsonEntry("WorkBuddy", workbuddyConfig, workbuddyEntry, guiCheck);
       },
       uninstall() {
-        uninstallJsonEntry("WorkBuddy", workbuddyConfig);
-        uninstallJsonEntry("WorkBuddy", workbuddyLegacyConfig);
+        uninstallJsonEntry("WorkBuddy", workbuddyConfig, { lang });
+        uninstallJsonEntry("WorkBuddy", workbuddyLegacyConfig, { lang });
       },
     },
     {
-      // 国际版 WorkBuddy AI。同一份 Electron 代码、同一种自定义 MCP 配置形状，
-      // 只是数据目录不同（见 workbuddyAiConfig 的注释），所以 install/check/uninstall
-      // 与国内版完全同构，走同一套 installJsonEntry（备份 + 只动我们自己的键）。
-      //
-      // 探测认 ~/.workbuddy-ai **目录**，不认 app bundle：安装器一律按「用户数据目录在不在」
-      // 判客户端装没装（同 Trae / Qoder），这样即使用户把 app 装在别处也认得出来。
       id: "workbuddy-ai",
       name: "WorkBuddy AI",
+      kind: "gui",
       detected: fs.existsSync(path.join(home, ".workbuddy-ai")),
+      configPaths: [workbuddyAiConfig],
       target: workbuddyAiConfig,
       preview: previewJson(workbuddyEntry),
-      install: () => installJsonEntry("WorkBuddy AI", workbuddyAiConfig, workbuddyEntry),
+      install: () => installJsonEntry("WorkBuddy AI", workbuddyAiConfig, workbuddyEntry, { lang }),
       check: () => checkJsonEntry("WorkBuddy AI", workbuddyAiConfig, workbuddyEntry, guiCheck),
-      uninstall: () => uninstallJsonEntry("WorkBuddy AI", workbuddyAiConfig),
+      uninstall: () => uninstallJsonEntry("WorkBuddy AI", workbuddyAiConfig, { lang }),
     },
     {
-      // ZCode 桌面端。GUI 应用 → launcher。段落是 mcp.servers，别写成顶层 mcpServers
       id: "zcode",
       name: "ZCode",
+      kind: "gui",
       detected: fs.existsSync(path.join(home, ".zcode")),
+      configPaths: [zcodeConfig],
       target: zcodeConfig,
       preview: previewJson(zcodeDesktopEntry, ZCODE_SECTION),
-      install: () => installJsonEntry("ZCode", zcodeConfig, zcodeDesktopEntry, { section: ZCODE_SECTION }),
+      install: () => installJsonEntry("ZCode", zcodeConfig, zcodeDesktopEntry, { section: ZCODE_SECTION, lang }),
       check: () => checkJsonEntry("ZCode", zcodeConfig, zcodeDesktopEntry, { ...guiCheck, section: ZCODE_SECTION }),
-      uninstall: () => uninstallJsonEntry("ZCode", zcodeConfig, { section: ZCODE_SECTION }),
+      uninstall: () => uninstallJsonEntry("ZCode", zcodeConfig, { section: ZCODE_SECTION, lang }),
     },
     {
-      // opencode 的形状和所有人都不一样：段落叫 mcp，命令是**一个数组**，还要 enabled
       id: "opencode",
       name: "opencode",
+      kind: "cli",
       binOnPath: !!findOnPath("opencode", platform),
       detected: !!findOnPath("opencode", platform) || fs.existsSync(path.join(home, ".config", "opencode")),
+      configPaths: [opencodeConfig],
       target: opencodeConfig,
       preview: previewJson(opencodeEntry, OPENCODE_SECTION),
-      install: () => installJsonEntry("opencode", opencodeConfig, opencodeEntry, { section: OPENCODE_SECTION }),
-      check: () => checkJsonEntry("opencode", opencodeConfig, opencodeEntry, { section: OPENCODE_SECTION }),
-      uninstall: () => uninstallJsonEntry("opencode", opencodeConfig, { section: OPENCODE_SECTION }),
+      install: () => installJsonEntry("opencode", opencodeConfig, opencodeEntry, { section: OPENCODE_SECTION, lang }),
+      check: () => checkJsonEntry("opencode", opencodeConfig, opencodeEntry, { section: OPENCODE_SECTION, lang }),
+      uninstall: () => uninstallJsonEntry("opencode", opencodeConfig, { section: OPENCODE_SECTION, lang }),
     },
     {
       id: "kimi",
       name: "Kimi CLI",
+      kind: "cli",
       binOnPath: !!findOnPath("kimi", platform),
       detected: !!findOnPath("kimi", platform) || fs.existsSync(path.join(home, ".kimi")),
+      configPaths: [kimiConfig],
       target: kimiConfig,
       preview: previewJson(nodeEntry),
-      install: () => installJsonEntry("Kimi CLI", kimiConfig, nodeEntry),
-      check: () => checkJsonEntry("Kimi CLI", kimiConfig, nodeEntry),
-      uninstall: () => uninstallJsonEntry("Kimi CLI", kimiConfig),
+      install: () => installJsonEntry("Kimi CLI", kimiConfig, nodeEntry, { lang }),
+      check: () => checkJsonEntry("Kimi CLI", kimiConfig, nodeEntry, { lang }),
+      uninstall: () => uninstallJsonEntry("Kimi CLI", kimiConfig, { lang }),
     },
     {
-      // settings.json 里还住着模型、主题等等一堆别的设置 —— 只碰 mcpServers 这一个键
       id: "gemini",
       name: "Gemini CLI",
+      kind: "cli",
       binOnPath: !!findOnPath("gemini", platform),
       detected: !!findOnPath("gemini", platform) || fs.existsSync(path.join(home, ".gemini")),
+      configPaths: [geminiConfig],
       target: geminiConfig,
       preview: previewJson(nodeEntry),
-      install: () => installJsonEntry("Gemini CLI", geminiConfig, nodeEntry),
-      check: () => checkJsonEntry("Gemini CLI", geminiConfig, nodeEntry),
-      uninstall: () => uninstallJsonEntry("Gemini CLI", geminiConfig),
+      install: () => installJsonEntry("Gemini CLI", geminiConfig, nodeEntry, { lang }),
+      check: () => checkJsonEntry("Gemini CLI", geminiConfig, nodeEntry, { lang }),
+      uninstall: () => uninstallJsonEntry("Gemini CLI", geminiConfig, { lang }),
     },
     {
-      // GUI 应用（IDE/桌面端）拿不到终端 PATH → 走 launcher，同 Claude Desktop / Trae。
-      // 探测认 ~/.gemini/config **目录**，不认 ~/.gemini（那是和 Gemini CLI 共用的根，
-      // 认它会把只装了 Gemini CLI 的机器误判成装了 Antigravity）。这个子目录只有
-      // Antigravity 会建：gemini-cli 的全局路径全在 Storage 类里写死，逐条都是
-      // `~/.gemini` 的直接子项（settings.json / oauth_creds.json / installation_id /
-      // tmp / commands / skills / policies / agents…），没有任何一条穿过 `config` 这一段，
-      // 它的 MCP 配置也住在 settings.json 里（2026-09-05 核对 gemini-cli main 分支的
-      // packages/core/src/config/storage.ts）。本机这台两者都在，目录里躺着的正是
-      // Antigravity 的 mcp_config.json + 从 .codeium 迁移过来留下的 .migrated 标记。
-      // 它建空文件的那一步由 parseJsonOrEmpty 兜住，见上面的注释。
       id: "antigravity",
       name: "Antigravity",
+      kind: "gui",
       detected: fs.existsSync(path.join(home, ".gemini", "config")),
+      configPaths: [antigravityConfig],
       target: antigravityConfig,
       preview: previewJson(desktopEntry),
-      install: () => installJsonEntry("Antigravity", antigravityConfig, desktopEntry),
+      install: () => installJsonEntry("Antigravity", antigravityConfig, desktopEntry, { lang }),
       check: () => checkJsonEntry("Antigravity", antigravityConfig, desktopEntry, guiCheck),
-      uninstall: () => uninstallJsonEntry("Antigravity", antigravityConfig),
+      uninstall: () => uninstallJsonEntry("Antigravity", antigravityConfig, { lang }),
     },
     {
-      // Cursor：标准 mcpServers，GUI 应用走 launcher
       id: "cursor",
       name: "Cursor",
+      kind: "gui",
       detected: fs.existsSync(path.join(home, ".cursor")),
+      configPaths: [cursorConfig],
       target: cursorConfig,
       preview: previewJson(desktopEntry),
-      install: () => installJsonEntry("Cursor", cursorConfig, desktopEntry),
+      install: () => installJsonEntry("Cursor", cursorConfig, desktopEntry, { lang }),
       check: () => checkJsonEntry("Cursor", cursorConfig, desktopEntry, guiCheck),
-      uninstall: () => uninstallJsonEntry("Cursor", cursorConfig),
+      uninstall: () => uninstallJsonEntry("Cursor", cursorConfig, { lang }),
     },
     {
-      // Windsurf：标准 mcpServers，GUI 应用走 launcher
       id: "windsurf",
       name: "Windsurf",
+      kind: "gui",
       detected: fs.existsSync(path.join(home, ".codeium", "windsurf")),
+      configPaths: [windsurfConfig],
       target: windsurfConfig,
       preview: previewJson(desktopEntry),
-      install: () => installJsonEntry("Windsurf", windsurfConfig, desktopEntry),
+      install: () => installJsonEntry("Windsurf", windsurfConfig, desktopEntry, { lang }),
       check: () => checkJsonEntry("Windsurf", windsurfConfig, desktopEntry, guiCheck),
-      uninstall: () => uninstallJsonEntry("Windsurf", windsurfConfig),
+      uninstall: () => uninstallJsonEntry("Windsurf", windsurfConfig, { lang }),
     },
     {
       id: "qoder-cli",
       name: "Qoder CLI",
+      kind: "cli",
       binOnPath: !!qoderCliBin,
       detected: !!qoderCliBin,
+      configPaths: [qoderCliConfig],
       target: qoderCliConfig,
       preview: previewJson(nodeEntry),
-      install: () => installJsonEntry("Qoder CLI", qoderCliConfig, nodeEntry),
-      check: () => checkJsonEntry("Qoder CLI", qoderCliConfig, nodeEntry),
-      uninstall: () => uninstallJsonEntry("Qoder CLI", qoderCliConfig),
+      install: () => installJsonEntry("Qoder CLI", qoderCliConfig, nodeEntry, { lang }),
+      check: () => checkJsonEntry("Qoder CLI", qoderCliConfig, nodeEntry, { lang }),
+      uninstall: () => uninstallJsonEntry("Qoder CLI", qoderCliConfig, { lang }),
     },
     {
-      // 判据同国际版：~/.qoder-cn 是 IDE 与 CLI 共用目录，认二进制不认目录
       id: "qoder-cli-cn",
       name: "Qoder CN CLI",
+      kind: "cli",
       binOnPath: !!qoderCnCliBin,
       detected: !!qoderCnCliBin,
+      configPaths: [qoderCnCliConfig],
       target: qoderCnCliConfig,
       preview: previewJson(nodeEntry),
-      install: () => installJsonEntry("Qoder CN CLI", qoderCnCliConfig, nodeEntry),
-      check: () => checkJsonEntry("Qoder CN CLI", qoderCnCliConfig, nodeEntry),
-      uninstall: () => uninstallJsonEntry("Qoder CN CLI", qoderCnCliConfig),
+      install: () => installJsonEntry("Qoder CN CLI", qoderCnCliConfig, nodeEntry, { lang }),
+      check: () => checkJsonEntry("Qoder CN CLI", qoderCnCliConfig, nodeEntry, { lang }),
+      uninstall: () => uninstallJsonEntry("Qoder CN CLI", qoderCnCliConfig, { lang }),
     },
     {
       id: "qoder-ide-cn",
       name: "Qoder CN IDE",
+      kind: "gui",
       detected: fs.existsSync(path.join(home, ".qoder-cn")),
+      configPaths: [qoderCnIdeConfig],
       target: qoderCnIdeConfig,
       preview: previewJson(desktopEntry),
-      install: () => installJsonEntry("Qoder CN IDE", qoderCnIdeConfig, desktopEntry),
+      install: () => installJsonEntry("Qoder CN IDE", qoderCnIdeConfig, desktopEntry, { lang }),
       check: () => checkJsonEntry("Qoder CN IDE", qoderCnIdeConfig, desktopEntry, guiCheck),
-      uninstall: () => qoderCnIde.all.filter((f) => fs.existsSync(f)).forEach((f) => uninstallJsonEntry("Qoder CN IDE", f)),
+      uninstall: () => qoderCnIde.all.filter((f) => fs.existsSync(f)).forEach((f) => uninstallJsonEntry("Qoder CN IDE", f, { lang })),
     },
     {
       id: "trae-cn",
       name: "Trae CN",
+      kind: "gui",
       detected: fs.existsSync(path.dirname(traeCnConfig)),
+      configPaths: [traeCnConfig],
       target: traeCnConfig,
       preview: previewJson(desktopEntry),
-      install: () => installJsonEntry("Trae CN", traeCnConfig, desktopEntry),
+      install: () => installJsonEntry("Trae CN", traeCnConfig, desktopEntry, { lang }),
       check: () => checkJsonEntry("Trae CN", traeCnConfig, desktopEntry, guiCheck),
-      uninstall: () => uninstallJsonEntry("Trae CN", traeCnConfig),
+      uninstall: () => uninstallJsonEntry("Trae CN", traeCnConfig, { lang }),
     },
     {
-      // GUI 应用 → 走 launcher（固化 node 绝对路径），同 Claude Desktop
       id: "qoder-ide",
       name: "Qoder IDE",
+      kind: "gui",
       detected: fs.existsSync(path.join(home, ".qoder")),
+      configPaths: [qoderIdeConfig],
       target: qoderIdeConfig,
       preview: previewJson(desktopEntry),
-      install: () => installJsonEntry("Qoder IDE", qoderIdeConfig, desktopEntry),
+      install: () => installJsonEntry("Qoder IDE", qoderIdeConfig, desktopEntry, { lang }),
       check: () => checkJsonEntry("Qoder IDE", qoderIdeConfig, desktopEntry, guiCheck),
-      uninstall: () => qoderIde.all.filter((f) => fs.existsSync(f)).forEach((f) => uninstallJsonEntry("Qoder IDE", f)),
+      uninstall: () => qoderIde.all.filter((f) => fs.existsSync(f)).forEach((f) => uninstallJsonEntry("Qoder IDE", f, { lang })),
     },
     {
       id: "trae",
       name: "Trae",
+      kind: "gui",
       detected: fs.existsSync(path.dirname(traeConfig)),
+      configPaths: [traeConfig],
       target: traeConfig,
       preview: previewJson(desktopEntry),
-      install: () => installJsonEntry("Trae", traeConfig, desktopEntry),
+      install: () => installJsonEntry("Trae", traeConfig, desktopEntry, { lang }),
       check: () => checkJsonEntry("Trae", traeConfig, desktopEntry, guiCheck),
-      uninstall: () => uninstallJsonEntry("Trae", traeConfig),
+      uninstall: () => uninstallJsonEntry("Trae", traeConfig, { lang }),
     },
     {
-      // DeepSeek Harness（dsh）。它是常驻 web 进程（npx @deepseek-ai/dsh web），拿不到
-      // 终端 PATH 的保证 → 走 launcher。配置是各 profile 的 cordis.patch.yml（见上方
-      // dshUpsert 一节），HMR 热加载，写完不用重启。探测认数据目录里的真实 profile：
-      // ~/.dsh 存在但一个 profile 都没有的机器（装了又清了）没有可写的目标，不算装着。
       id: "deepseek-harness",
       name: "DeepSeek Harness",
-      detected: dshProfiles(home).length > 0,
-      target: dshProfiles(home).map((p) => p.patchFile).join("、") || path.join(home, ".dsh", "profiles"),
-      preview: dshBlock(mcpLauncher, guiEntry()),
+      kind: "gui",
+      detected: dshList.length > 0,
+      configPaths: dshList.map((p) => p.patchFile),
+      target: dshList.map((p) => p.patchFile).join(isZh(lang) ? "、" : ", ") || path.join(home, ".dsh", "profiles"),
+      preview: dshBlock(mcpLauncher, guiEntry(), lang),
       install() {
-        for (const p of dshProfiles(home)) dshInstallProfile(`DeepSeek Harness (${p.name})`, p.patchFile, mcpLauncher, guiEntry());
+        for (const p of dshProfiles(home))
+          dshInstallProfile(`DeepSeek Harness (${p.name})`, p.patchFile, mcpLauncher, guiEntry(), lang);
       },
       check() {
-        for (const p of dshProfiles(home)) dshCheckProfile(`DeepSeek Harness (${p.name})`, p.patchFile, mcpLauncher);
+        for (const p of dshProfiles(home)) dshCheckProfile(`DeepSeek Harness (${p.name})`, p.patchFile, mcpLauncher, lang);
       },
       uninstall() {
-        for (const p of dshProfiles(home)) dshUninstallProfile(`DeepSeek Harness (${p.name})`, p.patchFile);
+        for (const p of dshProfiles(home)) dshUninstallProfile(`DeepSeek Harness (${p.name})`, p.patchFile, lang);
       },
     },
     {
       id: "codex",
       name: "Codex CLI",
+      kind: "cli",
       detected: fs.existsSync(path.join(home, ".codex")),
+      configPaths: [codexConfig],
       target: codexConfig,
-      preview: codexBlock(serverPath),
-      install: () => codexInstall("Codex CLI", codexConfig, serverPath),
-      check: () => codexCheck("Codex CLI", codexConfig, serverPath),
-      uninstall: () => codexUninstall("Codex CLI", codexConfig),
+      preview: codexBlock(serverPath, lang),
+      install: () => codexInstall("Codex CLI", codexConfig, serverPath, lang),
+      check: () => codexCheck("Codex CLI", codexConfig, serverPath, lang),
+      uninstall: () => codexUninstall("Codex CLI", codexConfig, lang),
     },
   ];
 }
@@ -1189,34 +1405,45 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
 
 /*
  * mode: "install" | "check" | "uninstall"
- * opts: { serverPath, mcpLauncher, yes, agents（id 数组或 null）, noAgents, home, platform }
+ * opts: { serverPath, mcpLauncher, yes, agents（id 数组或 null）, noAgents, home, platform, lang }
  *
  * 返回 { installed, skipped, cancelled }（id 数组 / 布尔）——装完那一屏要能说出
  * 「注册了哪几家、怎么单独摘掉」。默认全装的正当性全靠这句话，不能只在日志里一闪而过。
  */
 export async function runAgents(mode, opts = {}) {
+  activeLang = opts.lang ?? null;
+  agentProblems = 0;
+  const lang = activeLang;
+  const platform = opts.platform || process.platform;
   const empty = { installed: [], skipped: [], failed: [], cancelled: false };
   if (opts.noAgents) {
-    skip("按 --no-agents 跳过 agent 注册");
-    if (mode === "install") printGenericSnippet(opts.serverPath);
+    skip(L("按 --no-agents 跳过 agent 注册", "Skipped agent registration (--no-agents)", lang));
+    if (mode === "install") printGenericSnippet(opts.serverPath, opts.mcpLauncher, platform, lang);
     return empty;
   }
-  const agents = buildAgents(opts);
+  const agents = buildAgents({ ...opts, lang });
   const known = new Set(agents.map((a) => a.id));
   const only = opts.agents ? new Set(opts.agents) : null;
   if (only) {
     for (const id of only)
-      if (!known.has(id)) warn(`--agents 里的 "${id}" 不认识（可选：${[...known].join(", ")}）`);
+      if (!known.has(id))
+        warn(
+          L(
+            `--agents 里的 "${id}" 不认识（可选：${[...known].join(", ")}）`,
+            `Unknown client id "${id}" in --agents (valid: ${[...known].join(", ")})`,
+            lang
+          )
+        );
   }
 
   const targets = [];
   for (const a of agents) {
     if (only && !only.has(a.id)) {
-      skip(`${a.name}: 按 --agents 跳过`);
+      skip(L(`${a.name}: 按 --agents 跳过`, `${a.name}: skipped (--agents filter)`, lang));
       continue;
     }
     if (!a.detected) {
-      skip(`${a.name}: 未检测到`);
+      skip(L(`${a.name}: 未检测到`, `${a.name}: not detected`, lang));
       continue;
     }
     if (mode === "check") {
@@ -1232,8 +1459,8 @@ export async function runAgents(mode, opts = {}) {
 
   if (mode !== "install") return empty;
   if (!targets.length) {
-    skip("没有探测到任何已安装的 agent 客户端");
-    printGenericSnippet(opts.serverPath);
+    skip(L("没有探测到任何已安装的 agent 客户端", "No built-in AI client detected", lang));
+    printGenericSnippet(opts.serverPath, opts.mcpLauncher, platform, lang);
     return empty;
   }
 
@@ -1247,14 +1474,19 @@ export async function runAgents(mode, opts = {}) {
     const picked = await pickMulti(
       targets.map((a) => ({ label: a.name, note: a.target })),
       {
-        title: `\n  探测到 ${targets.length} 个客户端，默认\x1b[1m全部注册\x1b[0m。不想装哪个就取消勾选：`,
+        title: L(
+          `\n  探测到 ${targets.length} 个客户端，默认\x1b[1m全部注册\x1b[0m。不想装哪个就取消勾选：`,
+          `\n  Detected ${targets.length} client(s), \x1b[1mall selected\x1b[0m by default. Uncheck any to skip:`,
+          lang
+        ),
         input,
         output,
-        platform: opts.platform,
+        platform,
+        lang,
       }
     );
     if (picked === null) {
-      warn("已取消，没有改动任何配置文件");
+      warn(L("已取消，没有改动任何配置文件", "Cancelled; no client config files were modified", lang));
       return { installed: [], skipped: targets.map((a) => a.id), failed: [], cancelled: true };
     }
     chosen = picked;
@@ -1267,36 +1499,60 @@ export async function runAgents(mode, opts = {}) {
   for (let i = 0; i < targets.length; i++) {
     const a = targets[i];
     if (!pickedSet.has(i)) {
-      skip(`${a.name}: 按你的选择跳过`);
+      skip(L(`${a.name}: 按你的选择跳过`, `${a.name}: skipped by selection`, lang));
       skipped.push(a.id);
       continue;
     }
-    // 勾选之后、真正落盘之前，把「改哪个文件、写什么」原样亮出来。
-    // 清单里塞不下十几份预览，所以这一步从「问之前」挪到了「写之前」——知情这件事没省。
-    console.log(`  \x1b[1m${a.name}\x1b[0m — 将修改 ${a.target}`);
+    console.log(
+      L(
+        `  \x1b[1m${a.name}\x1b[0m — 将修改 ${a.target}`,
+        `  \x1b[1m${a.name}\x1b[0m — will update ${a.target}`,
+        lang
+      )
+    );
     for (const line of a.preview) console.log(`      ${line}`);
-    // 一家写失败不能拖垮整场：崩在中途的结果是「前几家改了、后几家没改」，
-    // 而且收尾那段「装了哪几家、怎么摘掉」根本轮不到打印，用户手里只剩一段堆栈。
     try {
-      // 抛出去的是「写盘炸了」，返回 false 的是「它自己判断这次没写」（配置是坏 JSON，
-      // 我们拒绝覆盖）。两种都不算已注册——收尾横幅按 installed 报数，混进去就是撒谎
       if (a.install() === false) failedIds.push(a.id);
       else installed.push(a.id);
     } catch (e) {
-      bad(`${a.name}: 写入失败（${e.message}），跳过它继续装别的`);
+      bad(
+        L(
+          `${a.name}: 写入失败（${e.message}），跳过它继续装别的`,
+          `${a.name}: write failed (${e.message}), skipping to continue`,
+          lang
+        )
+      );
       failedIds.push(a.id);
     }
   }
 
-  printGenericSnippet(opts.serverPath);
+  printGenericSnippet(opts.serverPath, opts.mcpLauncher, platform, lang);
   return { installed, skipped, failed: failedIds, cancelled: false };
 }
 
-function printGenericSnippet(serverPath) {
-  console.log(`
-  其他 MCP 客户端手动登记用这段（stdio）：
-    { "mcpServers": { "${MCP_NAME}": { "command": "node", "args": [${JSON.stringify(serverPath)}] } } }
-  不想固定安装路径的话，command 也可以用：npx -y ${PKG_NAME} serve`);
+function printGenericSnippet(serverPath, mcpLauncher, platform = process.platform, lang = activeLang) {
+  const guiSnippet =
+    platform === "win32"
+      ? { command: "cmd", args: ["/c", mcpLauncher || serverPath] }
+      : { command: mcpLauncher || serverPath, args: [] };
+  const cliSnippet = { command: "node", args: [serverPath] };
+  console.log(
+    L(
+      `\n  其他未收录 MCP 客户端手动登记（stdio）：\n` +
+        `    · GUI / IDE 客户端（推荐，固化 node 绝对路径，防找不到 PATH）：\n` +
+        `      { "mcpServers": { "${MCP_NAME}": ${JSON.stringify(guiSnippet)} } }\n` +
+        `    · CLI 客户端（或用 npx -y ${PKG_NAME} serve）：\n` +
+        `      { "mcpServers": { "${MCP_NAME}": ${JSON.stringify(cliSnippet)} } }\n` +
+        `    运行 npx -y ${PKG_NAME}@latest check --json --offline 可获取完整机器可读配置与 skill 路径。`,
+      `\n  Manual stdio MCP setup for unlisted clients:\n` +
+        `    · GUI / IDE clients (recommended; pins absolute node path for GUI apps without shell PATH):\n` +
+        `      { "mcpServers": { "${MCP_NAME}": ${JSON.stringify(guiSnippet)} } }\n` +
+        `    · CLI clients (or use "npx -y ${PKG_NAME} serve"):\n` +
+        `      { "mcpServers": { "${MCP_NAME}": ${JSON.stringify(cliSnippet)} } }\n` +
+        `    Run \`npx -y ${PKG_NAME}@latest check --json --offline\` for complete machine-readable config & skill paths.`,
+      lang
+    )
+  );
 }
 
 function normSlashLower(s) {
@@ -1342,9 +1598,11 @@ function filePointsToLegacyRuntime(file, dirNorm) {
 }
 
 function agentConfigFiles(agent) {
+  if (Array.isArray(agent.configPaths) && agent.configPaths.length) return agent.configPaths;
   return String(agent.target || "")
-    .split("、")
-    .map((s) => s.replace(/（.*$/, "").trim())
+    .replace(/\s*(?:（[^）]*）|\(via [^)]*\))\s*$/i, "")
+    .split(/[、,]/)
+    .map((s) => s.replace(/[（(].*$/, "").trim())
     .filter(Boolean);
 }
 
@@ -1361,10 +1619,12 @@ export function repointLegacyAgents({
   serverPath,
   mcpLauncher,
   legacyRuntimeDir,
+  lang = activeLang,
 } = {}) {
+  activeLang = lang;
   const dirNorm = normSlashLower(legacyRuntimeDir);
   if (!dirNorm) return { repointed: [], failed: [] };
-  const agents = buildAgents({ home, platform, serverPath, mcpLauncher });
+  const agents = buildAgents({ home, platform, serverPath, mcpLauncher, lang });
   const repointed = [];
   const failed = [];
   for (const a of agents) {
@@ -1375,7 +1635,7 @@ export function repointLegacyAgents({
       if (a.install() === false) failed.push(a.id);
       else repointed.push(a.id);
     } catch (e) {
-      bad(`${a.name}: 迁移重指失败（${e.message}）`);
+      bad(L(`${a.name}: 迁移重指失败（${e.message}）`, `${a.name}: migration repoint failed (${e.message})`, lang));
       failed.push(a.id);
     }
   }

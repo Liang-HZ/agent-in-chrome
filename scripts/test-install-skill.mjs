@@ -70,11 +70,18 @@ const check = (name, cond, extra = "") => {
 };
 
 /** 跑一次安装器，拿到 stdout / stderr / 退出码分开的三份 */
-const runInstaller = (args) =>
+const runInstaller = (args, extraEnv = {}) =>
   spawnSync(process.execPath, [INSTALLER, ...args], {
     encoding: "utf8",
     timeout: 60000,
-    env: { ...process.env, HOME: FAKE_HOME, USERPROFILE: FAKE_HOME },
+    env: { ...process.env, HOME: FAKE_HOME, USERPROFILE: FAKE_HOME, STAGEFINCH_LANG: "zh", ...extraEnv },
+  });
+
+const runBin = (args, extraEnv = {}) =>
+  spawnSync(process.execPath, [BIN, ...args], {
+    encoding: "utf8",
+    timeout: 60000,
+    env: { ...process.env, HOME: FAKE_HOME, USERPROFILE: FAKE_HOME, STAGEFINCH_LANG: "zh", ...extraEnv },
   });
 
 const skillText = fs.readFileSync(SKILL, "utf8");
@@ -120,10 +127,23 @@ if (facts) {
   check("extension.id 是 32 位扩展 ID", /^[a-p]{32}$/.test(facts.extension?.id || ""), facts.extension?.id);
   check("extension.ids 至少含开发版那个（host 清单按它逐个枚举）", Array.isArray(facts.extension?.ids) && facts.extension.ids[0] === facts.extension.id);
   check("storeUrl 要么是 null 要么是商店链接（不许是空串这种半吊子）", facts.extension?.storeUrl === null || /^https:\/\/chromewebstore\.google\.com\/detail\//.test(facts.extension?.storeUrl || ""), String(facts.extension?.storeUrl));
-  check("AGENT_INSTALL.md 存在且指向商店链接与 npx 安装器", (() => {
+  check("AGENT_INSTALL.md 存在且包含商店链接、npx -y 安装命令、check --json --offline、无终端分支与离线兜底", (() => {
     const doc = fs.readFileSync(path.join(ROOT, "AGENT_INSTALL.md"), "utf8");
-    return doc.includes("https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml") && doc.includes("npx stagefinch@latest install --yes");
+    return (
+      doc.includes("https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml") &&
+      doc.includes("npx -y stagefinch@latest install --yes") &&
+      doc.includes("npx -y stagefinch@latest check --json --offline") &&
+      doc.includes("No-Terminal Guided Setup") &&
+      doc.includes("registry.npmmirror.com") &&
+      doc.includes("eknmigackgheebnojadpjepdoebpfnil")
+    );
   })());
+
+  // Phase-2 additive machine-readable facts in --print-config=json
+  check("print-config=json 含 platform / arch / nodePath / mcp.node", typeof facts.platform === "string" && typeof facts.arch === "string" && path.isAbsolute(facts.nodePath || "") && facts.mcp?.node?.command === facts.nodePath && facts.mcp?.node?.args?.[0] === facts.serverPath, JSON.stringify({ platform: facts.platform, node: facts.mcp?.node }));
+  check("print-config=json 含 skills 路径与 linkedTargets", path.isAbsolute(facts.skills?.dir || "") && path.isAbsolute(facts.skills?.skillFile || "") && Array.isArray(facts.skills?.linkedTargets), JSON.stringify(facts.skills));
+  check("print-config=json 含 extension.loaded / storeInstalled / unpackedInstalled 布尔值", typeof facts.extension?.loaded === "boolean" && typeof facts.extension?.storeInstalled === "boolean" && typeof facts.extension?.unpackedInstalled === "boolean", JSON.stringify(facts.extension));
+  check("print-config=json 含 nativeHost.installedCount 数字", typeof facts.nativeHost?.installedCount === "number", JSON.stringify(facts.nativeHost));
 
   check("nativeHost.name 是 host 清单里那个名字", facts.nativeHost?.name === "dev.stagefinch.host", facts.nativeHost?.name);
   const manifestPaths = Object.values(facts.nativeHost?.manifestPaths || {});
@@ -131,9 +151,21 @@ if (facts) {
 
   check("agents 是数组且不为空", Array.isArray(facts.agents) && facts.agents.length > 0, String(facts.agents?.length));
   const badAgent = (facts.agents || []).find(
-    (a) => typeof a.id !== "string" || typeof a.name !== "string" || typeof a.detected !== "boolean" || typeof a.configPath !== "string" || typeof a.registered !== "boolean"
+    (a) =>
+      typeof a.id !== "string" ||
+      typeof a.name !== "string" ||
+      (a.kind !== "cli" && a.kind !== "gui") ||
+      typeof a.detected !== "boolean" ||
+      typeof a.configPath !== "string" ||
+      !Array.isArray(a.configPaths) ||
+      typeof a.registered !== "boolean"
   );
-  check("agents 每一项都是 {id,name,detected,configPath,registered}", !badAgent, JSON.stringify(badAgent));
+  check("agents 每一项都是 {id,name,kind,detected,configPath,configPaths,registered}", !badAgent, JSON.stringify(badAgent));
+  check(
+    "agents[].configPaths 不含中文注释括号（干净纯路径数组）",
+    facts.agents.every((a) => a.configPaths.every((p) => !/[（(]/.test(p))),
+    JSON.stringify(facts.agents.map((a) => a.configPaths))
+  );
   // id 清单必须和安装器真正认得的那份是同一份 —— 这里编一份出来，
   // `--agents=` 就会收到一个它不认识的 id，而 skill 正是让 agent 照着这份写
   const realIds = buildAgents({ serverPath: facts.serverPath, mcpLauncher: facts.mcp.launcher.command }).map((a) => a.id);
@@ -301,11 +333,12 @@ console.log("\n\x1b[1m文档漂移：skill 里的每条命令都得存在\x1b[0m
   const PKG_RE = PKG.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
   const commandsIn = (text) => {
     const out = [];
-    for (const m of text.matchAll(new RegExp(`npx ${PKG_RE}(?:@latest)?([^\\n\`|]*)`, "g"))) {
-      const toks = m[1].split(/\s+/).filter(Boolean);
+    for (const m of text.matchAll(new RegExp(`npx(?:\\s+-y)?(?:\\s+--registry=\\S+)?\\s+${PKG_RE}(?:@latest)?([^\\n\`|]*)`, "g"))) {
+      const tail = m[1].replace(/[）)。，,;:"']+$/g, "");
+      const toks = tail.split(/\s+/).filter(Boolean);
       const sub = toks.find((t) => !t.startsWith("-")) || null;
       const flags = toks.filter((t) => t.startsWith("--")).map((t) => (t.includes("=") ? t.slice(0, t.indexOf("=") + 1) : t));
-      out.push({ sub, flags, raw: `npx ${PKG}${m[1]}`.trim() });
+      out.push({ sub, flags, raw: `npx ${PKG}${tail}`.trim() });
     }
     return out;
   };
@@ -317,11 +350,12 @@ console.log("\n\x1b[1m文档漂移：skill 里的每条命令都得存在\x1b[0m
   check("每条命令的子命令 bin/stagefinch.mjs 里都认得", badSub.length === 0, badSub.map((c) => c.raw).join(" / "));
 
   const allFlags = [...new Set(calls.flatMap((c) => c.flags))];
-  const badFlags = allFlags.filter((f) => !installerSrc.includes(f));
-  check(`每个旗标 scripts/install.mjs 里都认得（${allFlags.join(" ")}）`, badFlags.length === 0, badFlags.join(" "));
+  const combinedSrc = installerSrc + "\n" + binSrc;
+  const badFlags = allFlags.filter((f) => !combinedSrc.includes(f));
+  check(`每个旗标 scripts/install.mjs 或 bin/stagefinch.mjs 里都认得（${allFlags.join(" ")}）`, badFlags.length === 0, badFlags.join(" "));
 
   // 反向自查：这条断言本身不能是恒真的
-  check("上面那条判据不是恒真（编一个不存在的旗标必须落空）", !installerSrc.includes("--totally-not-a-flag="));
+  check("上面那条判据不是恒真（编一个不存在的旗标必须落空）", !combinedSrc.includes("--totally-not-a-flag="));
 
   // skill 里写的 agent id 必须是安装器认得的（`--agents=` 里写错的那一家会静默漏装）
   const idsInSkill = [...skillText.matchAll(/--agents=([a-z0-9,-]+)/g)].flatMap((m) => m[1].split(","));
@@ -341,12 +375,13 @@ console.log("\n\x1b[1m文档漂移：README / docs 里的 npx 子命令都得存
   const binSrc = fs.readFileSync(BIN, "utf8");
   const PKG = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).name;
   const PKG_RE = PKG.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
-  const DOCS = ["README.md", "README.en.md", "AGENT_INSTALL.md", "docs/CLI.md"];
+  const DOCS = ["README.md", "README.en.md", "AGENT_INSTALL.md", "docs/CLI.md", "docs/AGENTS.md", "docs/COMPARISON.md"];
   const subs = new Set();
   for (const rel of DOCS) {
     const text = fs.readFileSync(path.join(ROOT, rel), "utf8");
-    for (const m of text.matchAll(new RegExp(`npx ${PKG_RE}(?:@latest)?([^\\n\`|]*)`, "g"))) {
-      const sub = m[1].split(/\s+/).filter(Boolean).find((t) => !t.startsWith("-"));
+    for (const m of text.matchAll(new RegExp(`npx(?:\\s+-y)?(?:\\s+--registry=\\S+)?\\s+${PKG_RE}(?:@latest)?([^\\n\`|]*)`, "g"))) {
+      const tail = m[1].replace(/[）)。，,;:"']+$/g, "");
+      const sub = tail.split(/\s+/).filter(Boolean).find((t) => !t.startsWith("-"));
       if (sub) subs.add(sub);
     }
   }
@@ -458,22 +493,103 @@ console.log("\n\x1b[1mregistered 字段真的在读文件\x1b[0m");
 
   const tomlFile = path.join(tmp, "config.toml");
   fs.writeFileSync(tomlFile, `[mcp_servers.stagefinch]\ncommand = "node"\n`);
-  check("TOML（没有零依赖解析器）走全文匹配 → true", install.configHasOurEntry(tomlFile) === true);
+  check("TOML 有效表头 → true", install.configHasOurEntry(tomlFile) === true);
   fs.writeFileSync(tomlFile, `[mcp_servers.other]\ncommand = "node"\n`);
   check("TOML 里没有我们 → false", install.configHasOurEntry(tomlFile) === false);
+  fs.writeFileSync(tomlFile, `# [mcp_servers.stagefinch]\n# command = "node"\n[mcp_servers.other]\ncommand = "node"\n`);
+  check("TOML 注释掉的 # [mcp_servers.stagefinch] 不误报 → false", install.configHasOurEntry(tomlFile) === false);
+
+  const yamlFile = path.join(tmp, "cordis.patch.yml");
+  fs.writeFileSync(yamlFile, `- insert:\n    - id: mcp-stagefinch\n      config:\n        serverName: stagefinch\n`);
+  check("YAML 有效条目 → true", install.configHasOurEntry(yamlFile) === true);
+  fs.writeFileSync(yamlFile, `# serverName: stagefinch\n# - id: mcp-stagefinch\n[]\n`);
+  check("YAML 注释掉的条目不误报 → false", install.configHasOurEntry(yamlFile) === false);
 
   check("文件不存在 → false（不抛）", install.configHasOurEntry(path.join(tmp, "nope.json")) === false);
 
-  // target 是给人看的一句话，不是路径：多 profile 用「、」连、Claude Code 还带一句括号说明
+  // target 是给人看的一句话，不是路径：多 profile 用「、」或「,」连、Claude Code 还带一句括号说明
   check(
-    "configPathsOf 拆得开多 profile",
-    JSON.stringify(install.configPathsOf("/a/x.yml、/b/y.yml")) === JSON.stringify(["/a/x.yml", "/b/y.yml"])
+    "configPathsOf 拆得开多 profile（中文顿号与英文逗号）",
+    JSON.stringify(install.configPathsOf("/a/x.yml、/b/y.yml")) === JSON.stringify(["/a/x.yml", "/b/y.yml"]) &&
+      JSON.stringify(install.configPathsOf("/a/x.yml, /b/y.yml")) === JSON.stringify(["/a/x.yml", "/b/y.yml"])
   );
   check(
-    "configPathsOf 剥得掉「（经 claude mcp add，scope: user）」这类说明",
-    JSON.stringify(install.configPathsOf("/u/.claude.json（经 claude mcp add，scope: user）")) === JSON.stringify(["/u/.claude.json"])
+    "configPathsOf 剥得掉中英文括号说明",
+    JSON.stringify(install.configPathsOf("/u/.claude.json（经 claude mcp add，scope: user）")) === JSON.stringify(["/u/.claude.json"]) &&
+      JSON.stringify(install.configPathsOf("/u/.claude.json (via claude mcp add, scope: user)")) === JSON.stringify(["/u/.claude.json"])
   );
   fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// ---------------------------------------- 11. Phase-2: guide / skill / mcp / check --json / 双语 EN CLI
+
+console.log("\n\x1b[1mPhase-2: guide / skill / mcp / check --json --offline / EN 双语 CLI\x1b[0m");
+{
+  const CJK_RE = /[\u4e00-\u9fff]/;
+
+  // guide & guide --path
+  const guideOut = runBin(["guide"]);
+  check("guide 退出码 0 且逐字输出 AGENT_INSTALL.md", guideOut.status === 0 && guideOut.stdout === fs.readFileSync(path.join(ROOT, "AGENT_INSTALL.md"), "utf8"));
+  const guidePath = runBin(["guide", "--path"]);
+  check("guide --path 退出码 0 且输出存在的 AGENT_INSTALL.md 绝对路径", guidePath.status === 0 && path.isAbsolute(guidePath.stdout.trim()) && guidePath.stdout.trim().endsWith("AGENT_INSTALL.md") && fs.existsSync(guidePath.stdout.trim()));
+  check("guide --bogus 退出码 2", runBin(["guide", "--bogus"]).status === 2);
+
+  // skill & skill --path
+  const skillOut = runBin(["skill"]);
+  check("skill 退出码 0 且输出 SKILL.md 内容", skillOut.status === 0 && skillOut.stdout.includes("name: stagefinch"));
+  const skillPath = runBin(["skill", "--path"]);
+  check("skill --path 退出码 0 且输出存在的绝对路径", skillPath.status === 0 && path.isAbsolute(skillPath.stdout.trim()) && skillPath.stdout.trim().endsWith("SKILL.md") && fs.existsSync(skillPath.stdout.trim()));
+  check("skill --bogus 退出码 2", runBin(["skill", "--bogus"]).status === 2);
+
+  // skills/stagefinch/SKILL.md frontmatter bilingual check
+  const mainSkillText = fs.readFileSync(path.join(ROOT, "skills", "stagefinch", "SKILL.md"), "utf8");
+  const mainDesc = (/^description:\s*(.+)$/m.exec(mainSkillText) || [])[1] || "";
+  check("skills/stagefinch/SKILL.md description 同时含中文与英文触发词", /[\u4e00-\u9fff]/.test(mainDesc) && /Drive the user's real signed-in Chrome/i.test(mainDesc), mainDesc.slice(0, 140));
+
+  // update --help & conflicting mode flags
+  const updHelpEn = runBin(["update", "--help", "--lang=en"], { STAGEFINCH_LANG: "en" });
+  check("update --help --lang=en 退出码 0 且零中文", updHelpEn.status === 0 && /Usage:/.test(updHelpEn.stdout) && !CJK_RE.test(updHelpEn.stdout), updHelpEn.stdout);
+  check("update --bogus 退出码 2", runBin(["update", "--bogus"]).status === 2);
+  check("install --check 冲突旗标退出码 2", runBin(["install", "--check"]).status === 2);
+  check("uninstall --check 冲突旗标退出码 2", runBin(["uninstall", "--check"]).status === 2);
+  check("install --json 仅限 check，退出码 2", runBin(["install", "--json"]).status === 2);
+  check("--lang=fr 无效语言退出码 2", runBin(["--help", "--lang=fr"]).status === 2);
+
+  // check --json --offline (uninstalled fake HOME → exit 1, pure valid JSON stdout)
+  const chkJson = runBin(["check", "--json", "--offline", "--lang=en"], { STAGEFINCH_LANG: "en" });
+  let cj = null;
+  try {
+    cj = JSON.parse(chkJson.stdout);
+  } catch {}
+  check("check --json --offline 未装机器退出码 1 且 stdout 为纯合法 JSON", chkJson.status === 1 && !!cj && !chkJson.stdout.includes("\x1b["), chkJson.stdout.slice(0, 200));
+  check(
+    "check --json 包含完整诊断字段（smokeTest / nativeHost / extension / token / config / bridge / mcp.node / skills / agents / problems / warnings）",
+    !!cj &&
+      cj.ok === false &&
+      typeof cj.platform === "string" &&
+      typeof cj.smokeTest?.ok === "boolean" &&
+      Array.isArray(cj.runtimeDrift) &&
+      typeof cj.nativeHost?.installed === "boolean" &&
+      Array.isArray(cj.nativeHost?.browsers) &&
+      typeof cj.extension?.loaded === "boolean" &&
+      typeof cj.token?.exists === "boolean" &&
+      typeof cj.config?.valid === "boolean" &&
+      typeof cj.bridge?.owner === "string" &&
+      typeof cj.mcp?.node?.command === "string" &&
+      typeof cj.skills?.skillFile === "string" &&
+      Array.isArray(cj.agents) &&
+      Array.isArray(cj.problems) &&
+      Array.isArray(cj.warnings),
+    JSON.stringify(cj && Object.keys(cj))
+  );
+
+  // Bilingual EN CLI zero-Chinese checks
+  const enHelp = runBin(["--help", "--lang=en"], { STAGEFINCH_LANG: "en", LANG: "en_US.UTF-8" });
+  check("bin --help --lang=en 退出码 0、含 Usage 且零中文字符", enHelp.status === 0 && /Usage:/.test(enHelp.stdout) && !CJK_RE.test(enHelp.stdout), enHelp.stdout.match(/.*[\u4e00-\u9fff].*/)?.[0] || "");
+  const enToml = runBin(["check", "--print-config=toml", "--lang=en"], { STAGEFINCH_LANG: "en", LANG: "en_US.UTF-8" });
+  check("EN --print-config=toml stdout 与 stderr 均零中文", enToml.status === 0 && !CJK_RE.test(enToml.stdout) && !CJK_RE.test(enToml.stderr), (enToml.stdout + enToml.stderr).slice(0, 240));
+  const enClaudeCli = runBin(["check", "--print-config=claude-cli", "--lang=en"], { STAGEFINCH_LANG: "en", LANG: "en_US.UTF-8" });
+  check("EN --print-config=claude-cli stdout 与 stderr 均零中文", enClaudeCli.status === 0 && !CJK_RE.test(enClaudeCli.stdout) && !CJK_RE.test(enClaudeCli.stderr), (enClaudeCli.stdout + enClaudeCli.stderr).slice(0, 240));
 }
 
 // ---------------------------------------- 10. 运行时内容漂移只认字节

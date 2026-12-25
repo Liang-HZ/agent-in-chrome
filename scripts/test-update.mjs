@@ -22,12 +22,14 @@ import fs from "node:fs";
 
 import { isNewer, cleanVersion, UPDATE_CMD, BIN, PKG, REGISTRY, createUpdateNotice } from "../mcp/update-notice.mjs";
 import { readEnv, hasEnv } from "../mcp/env.mjs";
+import { resolveLang, getLang, isZh, isEn, t } from "../mcp/i18n.mjs";
 import {
   DATA_DIR_NAME,
   RUNTIME_SUBDIR,
   runUpdate,
   execArgs,
   passthroughFlags,
+  parseUpdateFlags,
   printVersionLine,
   readInstalledRuntimeVersion,
   resolveCurrentVersion,
@@ -93,7 +95,7 @@ console.log("\n\x1b[1m下发给 npm 的参数\x1b[0m");
   check("带 --yes：不会停在 npx 的「要装吗」上等一个没人回的答案", a[1] === "--yes");
   check("-- 之后是 bin 名（不带 scope）", a[a.indexOf("--") + 1] === BIN && a[a.indexOf("--") + 2] === "install");
   check("--package= 给的是包名 stagefinch", a.some((x) => x === `--package=${PKG}@0.56.0`), a.join(" "));
-  check("提示语指向 update 子命令，且用的是包名", UPDATE_CMD === "npx stagefinch@latest update", UPDATE_CMD);
+  check("提示语指向 update 子命令，且用的是包名", UPDATE_CMD === "npx -y stagefinch@latest update", UPDATE_CMD);
 }
 {
   check("--agents= 透传", execArgs("1.0.0", passthroughFlags(["--agents=claude-code,codex"])).includes("--agents=claude-code,codex"));
@@ -141,7 +143,10 @@ console.log("\n\x1b[1m包名 / bin 名 / registry 端点\x1b[0m");
   check("扩展侧的包名常量与 package.json 一致", new RegExp(`const PKG = "${PKG.replace("/", "\\/")}";`).test(extSrc), "extension/update-check.js 的 PKG");
 }
 
-// ------------------------------------------------------------ update 子命令
+// ------------------------------------------------------------ update 子命令（ZH 基线）
+
+const savedLangEnv = process.env.STAGEFINCH_LANG;
+process.env.STAGEFINCH_LANG = "zh";
 
 console.log("\n\x1b[1mupdate：已是最新\x1b[0m");
 {
@@ -597,6 +602,108 @@ console.log("\n\x1b[1mUSAGE\x1b[0m");
   check("bin 认 update 这个子命令", /cmd === "update"/.test(src));
   check("check 走 --print-config 时不打版本行（别弄脏机器可读输出）", /!flags\.printConfig/.test(src));
 }
+
+// ------------------------------------------------------------ 双语 i18n、英文输出与 update 旗标校验
+
+console.log("\n\x1b[1mi18n（mcp/i18n.mjs）与 update 双语 / --help / 未知旗标校验\x1b[0m");
+{
+  const hasCjk = (s) => /[\u4e00-\u9fff]/.test(String(s || ""));
+  check("resolveLang: explicit 优先于 STAGEFINCH_LANG", resolveLang("en", { STAGEFINCH_LANG: "zh" }) === "en");
+  check("resolveLang: explicit zh 生效", resolveLang("zh-CN", { STAGEFINCH_LANG: "en" }) === "zh");
+  check("resolveLang: STAGEFINCH_LANG 优先于 LC_ALL/LANG", resolveLang(undefined, { STAGEFINCH_LANG: "en", LC_ALL: "zh_CN.UTF-8" }) === "en");
+  check("resolveLang: STAGEFINCH_LANG=zh 生效", resolveLang(undefined, { STAGEFINCH_LANG: "zh", LANG: "en_US.UTF-8" }) === "zh");
+  check("resolveLang: 静默兼容 AGENT_IN_CHROME_LANG", resolveLang(undefined, { AGENT_IN_CHROME_LANG: "zh_TW" }) === "zh");
+  check("resolveLang: LC_ALL / LC_MESSAGES / LANG 按序回退", resolveLang(undefined, { LC_ALL: "zh_CN.UTF-8", LANG: "en_US.UTF-8" }) === "zh" && resolveLang(undefined, { LC_MESSAGES: "zh_HK.UTF-8", LANG: "en_US.UTF-8" }) === "zh" && resolveLang(undefined, { LANG: "en_US.UTF-8" }) === "en");
+  check("resolveLang: 非中文 locale（ja_JP / C.UTF-8）默认回落 en", resolveLang(undefined, { LANG: "ja_JP.UTF-8" }) === "en" && resolveLang(undefined, { LANG: "C.UTF-8" }) === "en");
+  check("getLang / isZh / isEn / t 行为一致", getLang("zh") === "zh" && isZh("zh") && !isEn("zh") && isEn("en") && t("中", "EN", "zh") === "中" && t("中", "EN", "en") === "EN");
+
+  // parseUpdateFlags + --help + 未知旗标退出码 2
+  {
+    const h = parseUpdateFlags(["--help"]);
+    check("parseUpdateFlags 识别 --help", h.help === true && h.unknown.length === 0);
+    const u = parseUpdateFlags(["--yes", "--bogus", "-x"]);
+    check("parseUpdateFlags 捕获未知旗标", u.unknown.join(",") === "--bogus,-x", JSON.stringify(u));
+    const lg = parseUpdateFlags(["--lang=en", "--yes"]);
+    check("parseUpdateFlags 提取 --lang=en 且透传 --yes", lg.lang === "en" && lg.passthrough.join(",") === "--yes" && lg.unknown.length === 0, JSON.stringify(lg));
+  }
+
+  process.env.STAGEFINCH_LANG = "en";
+  {
+    const exec = spyExec();
+    const log = sink();
+    const err = sink();
+    const code = await runUpdate({ current: "0.65.0", argv: ["--help"], fetcher: async () => { throw new Error("should not fetch"); }, exec, log, errLog: err });
+    check("update --help 返回 0、零子进程、输出英文帮助（无中文）", code === 0 && exec.calls.length === 0 && /Usage:/.test(log.text()) && !hasCjk(log.text()), log.text());
+  }
+  {
+    const exec = spyExec();
+    const log = sink();
+    const err = sink();
+    const code = await runUpdate({ current: "0.65.0", argv: ["--help", "--lang=zh"], fetcher: async () => null, exec, log, errLog: err });
+    check("update --help --lang=zh 返回 0 且输出中文帮助", code === 0 && /用法：/.test(log.text()), log.text());
+  }
+  {
+    const exec = spyExec();
+    const log = sink();
+    const err = sink();
+    const code = await runUpdate({ current: "0.65.0", argv: ["--unknown-flag"], fetcher: async () => "0.66.0", exec, log, errLog: err });
+    check("update 未知旗标返回退出码 2 且不起子进程（EN 无中文）", code === 2 && exec.calls.length === 0 && /Unknown flag/.test(err.text()) && !hasCjk(err.text()), err.text());
+  }
+  {
+    const exec = spyExec();
+    const err = sink();
+    const code = await runUpdate({ current: "0.65.0", argv: ["--lang=fr"], fetcher: async () => "0.66.0", exec, log: sink(), errLog: err });
+    check("update 非法 --lang 值返回退出码 2", code === 2 && exec.calls.length === 0, err.text());
+  }
+  {
+    const exec = spyExec();
+    const log = sink();
+    const code = await runUpdate({ current: "0.65.0", fetcher: async () => "0.65.0", exec, log, errLog: sink() });
+    check("STAGEFINCH_LANG=en: update 已是最新为纯英文", code === 0 && /Already up to date/.test(log.text()) && !hasCjk(log.text()), log.text());
+  }
+  {
+    const exec = spyExec();
+    const log = sink();
+    const code = await runUpdate({ current: "0.65.0", fetcher: async () => null, exec, log, errLog: sink() });
+    check("STAGEFINCH_LANG=en: update 离线提示为纯英文且带 npx -y", code === 0 && /Could not reach npm/.test(log.text()) && /npx -y stagefinch@<version> install/.test(log.text()) && !hasCjk(log.text()), log.text());
+  }
+  {
+    const exec = spyExec((o, n) => (n === 1 ? { code: 0 } : { code: 0, stdout: "0.66.0\n" }));
+    const log = sink();
+    const code = await runUpdate({ current: "0.65.0", fetcher: async () => "0.66.0", exec, log, errLog: sink() });
+    check("STAGEFINCH_LANG=en: update 升级输出为纯英文", code === 0 && /Upgraded to v0\.66\.0/.test(log.text()) && /Chrome Web Store/.test(log.text()) && !hasCjk(log.text()), log.text());
+  }
+  {
+    const logUpd = sink();
+    await printVersionLine({ current: "0.65.0", fetcher: async () => "0.66.0", log: logUpd });
+    check("STAGEFINCH_LANG=en: printVersionLine 有新版为纯英文且含 npx -y", /update available/.test(logUpd.text()) && /npx -y stagefinch@latest update/.test(logUpd.text()) && !hasCjk(logUpd.text()), logUpd.text());
+    const logCur = sink();
+    await printVersionLine({ current: "0.65.0", fetcher: async () => "0.65.0", log: logCur });
+    check("STAGEFINCH_LANG=en: printVersionLine 已是最新为纯英文", /up to date/.test(logCur.text()) && !hasCjk(logCur.text()), logCur.text());
+    const logOff = sink();
+    await printVersionLine({ current: "0.65.0", fetcher: async () => null, log: logOff });
+    check("STAGEFINCH_LANG=en: printVersionLine 离线为纯英文", /unavailable/.test(logOff.text()) && !hasCjk(logOff.text()), logOff.text());
+  }
+  {
+    const prevNew = process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
+    const prevOld = process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+    const prevCI = process.env.CI;
+    delete process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
+    delete process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+    delete process.env.CI;
+    const n = createUpdateNotice({ current: "0.65.0", fetcher: async () => "0.66.0", lang: "en" });
+    n.start();
+    await new Promise((r) => setTimeout(r, 5));
+    const msg = n.take();
+    check("STAGEFINCH_LANG=en: createUpdateNotice.take() 为纯英文且含 npx -y stagefinch@latest update", /New version 0\.66\.0 available/.test(msg || "") && msg.includes("npx -y stagefinch@latest update") && !hasCjk(msg), String(msg));
+    if (prevNew !== undefined) process.env.STAGEFINCH_NO_UPDATE_NOTIFIER = prevNew;
+    if (prevOld !== undefined) process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prevOld;
+    if (prevCI !== undefined) process.env.CI = prevCI;
+  }
+}
+
+if (savedLangEnv === undefined) delete process.env.STAGEFINCH_LANG;
+else process.env.STAGEFINCH_LANG = savedLangEnv;
 
 console.log(`\n${failed ? "\x1b[31m" : "\x1b[32m"}${passed} 通过，${failed} 失败\x1b[0m\n`);
 process.exit(failed ? 1 : 0);

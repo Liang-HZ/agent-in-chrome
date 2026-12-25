@@ -1,6 +1,6 @@
 # 各 agent 的 MCP 配置（安装器写入的内容）
 
-> 安装器（`npx stagefinch install`）会自动写好这一切，**正常情况下你不需要读这个文件**。
+> 安装器（`npx -y stagefinch@latest install`）会自动写好这一切，**正常情况下你不需要读这个文件**。
 > 它存在的用途：核对安装器到底写了什么、或在不能跑安装器的环境里手动登记。
 > 从 [README](../README.md) 挪出来，免得 19 家客户端的配置路径挡在快速开始的正路上。
 
@@ -90,7 +90,7 @@ IDE 和 agy CLI 共用这一份）也是标准 `mcpServers`，但它是 GUI 应�
 
 **国内版**同构，只是换了数据目录：**Qoder CN CLI** `~/.qoder-cn/settings.json`（已实测 ✓ Connected）、
 **Qoder CN IDE**（见下）、**Trae CN** `~/Library/Application Support/Trae CN/User/mcp.json`。
-三家都已实测连通（Trae CN 日志 `Connected.` + 36 个工具；Qoder CN 缓存 `toolCount: 36`）。
+三家都已实测连通（Trae CN 日志 `Connected.` + 全部工具；Qoder CN 缓存 `toolCount: 38`）。
 
 > **Qoder IDE 的配置文件有两个候选位置，安装器会挑对的那个写**：数据目录
 > （`~/.qoder/mcp.json`、`~/.qoder-cn/mcp.json`）只是**首启时的迁移源**，一旦
@@ -114,9 +114,9 @@ command = "node"
 args = ["<RUNTIME>/server.mjs"]
 ```
 
-**其他 MCP 客户端**：任意 stdio 配置指向 `node <RUNTIME>/server.mjs` 即可；不想依赖固定安装路径的话，命令也可以用 `npx -y stagefinch serve`。
+**其他未收录 / 未来 MCP 客户端（自主适配流程）**：先跑 `npx -y stagefinch@latest install --yes --no-agents` 装好本机运行时、native host 与 skill（不误改其他客户端），再跑 `npx -y stagefinch@latest check --json --offline` 获取本机精确的 `mcp.launcher`（GUI/IDE 必选，Windows 为 `cmd /c <bat>`）、`mcp.node` / `mcp.npx`（CLI 可选）和 `skills.skillFile` 路径；或者运行 `npx -y stagefinch@latest guide` 获取完整自主配置指引。
 
-不想手抄的话，让安装器把本机的精确配置吐出来：`npx stagefinch check --print-config=json|toml|claude-cli`（`json` 是默认值，可省略 `=json`；`toml` 给 Codex 那种 `[mcp_servers.*]` 形状；`claude-cli` 直接给一条 `claude mcp add` 命令）。stdout 只有配置本身，可以直接喂 `jq`，也可以让 agent 照着改写成那家客户端自己的 schema——这条路径一个字节都不写盘。
+不想手抄的话，也可以直接只打印配置：`npx -y stagefinch@latest check --print-config=json|toml|claude-cli`（`json` 是默认值，可省略 `=json`；`toml` 给 Codex 那种 `[mcp_servers.*]` 形状；`claude-cli` 直接给一条 `claude mcp add` 命令）。stdout 只有配置本身，可以直接喂 `jq`，这条路径一个字节都不写盘。
 
 ## 推荐调用习惯（与 `skills/stagefinch/SKILL.md` 一致）
 

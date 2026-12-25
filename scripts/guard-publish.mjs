@@ -197,6 +197,7 @@ export function checkVersions(root) {
   const manifest = parseJson("extension/manifest.json");
   const pkg = parseJson("package.json");
   const plugin = parseJson(".claude-plugin/plugin.json");
+  const marketplace = parseJson(".claude-plugin/marketplace.json");
   const serverJson = parseJson("server.json");
   const swVer = grabConst("extension/sw.js");
   const srvVer = grabConst("mcp/server.mjs");
@@ -207,6 +208,8 @@ export function checkVersions(root) {
     ["mcp/server.mjs", srvVer],
     ["package.json", pkg?.version ?? null],
     [".claude-plugin/plugin.json", plugin?.version ?? null],
+    [".claude-plugin/marketplace.json (version)", marketplace?.version ?? null],
+    [".claude-plugin/marketplace.json (plugins[0].version)", marketplace?.plugins?.[0]?.version ?? null],
     ["server.json (version)", serverJson?.version ?? null],
     ["server.json (packages[0].version)", serverJson?.packages?.[0]?.version ?? null],
   ];
@@ -221,6 +224,57 @@ export function checkVersions(root) {
       problems.push(`版本号不一致：${label} 为 ${JSON.stringify(ver)}，期望 ${JSON.stringify(expected)}`);
     }
   }
+  return problems;
+}
+
+/* ────────────────────── 1b. 分发清单结构守卫（MCP Registry / Claude Plugin） ────────────────────── */
+
+export function checkDistributionManifests(root) {
+  const problems = [];
+  const readJson = (rel) => {
+    const p = path.join(root, rel);
+    if (!fs.existsSync(p)) {
+      problems.push(`分发清单缺少文件：${rel}`);
+      return null;
+    }
+    try {
+      return JSON.parse(fs.readFileSync(p, "utf8"));
+    } catch (e) {
+      problems.push(`${rel} JSON 解析失败：${e.message}`);
+      return null;
+    }
+  };
+
+  const serverJson = readJson("server.json");
+  if (serverJson) {
+    const pkgArgs = serverJson.packages?.[0]?.packageArguments;
+    const hasServe =
+      Array.isArray(pkgArgs) &&
+      pkgArgs.some((a) => a === "serve" || (a && typeof a === "object" && a.value === "serve"));
+    if (!hasServe) {
+      problems.push('server.json packages[0].packageArguments 必须包含 "serve"（否则 MCP Registry 客户端裸跑 stagefinch 会打帮助文本而非 JSON-RPC）');
+    }
+  }
+
+  const pluginJson = readJson(".claude-plugin/plugin.json");
+  if (pluginJson) {
+    if (typeof pluginJson.commands !== "string" || !pluginJson.commands.startsWith("./")) {
+      problems.push(`.claude-plugin/plugin.json commands 必须以 "./" 开头（实际：${JSON.stringify(pluginJson.commands)}）`);
+    }
+    if (typeof pluginJson.skills !== "string" || !pluginJson.skills.startsWith("./")) {
+      problems.push(`.claude-plugin/plugin.json skills 必须以 "./" 开头（实际：${JSON.stringify(pluginJson.skills)}）`);
+    }
+    const title = pluginJson.userConfig?.timeout_ms?.title;
+    if (typeof title !== "string" || !title.trim()) {
+      problems.push(".claude-plugin/plugin.json userConfig.timeout_ms.title 必须为非空字符串");
+    }
+  }
+
+  const marketplace = readJson(".claude-plugin/marketplace.json");
+  if (marketplace && (!Array.isArray(marketplace.plugins) || marketplace.plugins.length === 0)) {
+    problems.push(".claude-plugin/marketplace.json 必须包含至少一个 plugins 条目");
+  }
+
   return problems;
 }
 
@@ -392,6 +446,7 @@ export function guard(root = ROOT, { denylist = loadLocalDenylist() } = {}) {
   if (files.length === 0) return ["仓库树为空，拒绝发布"];
   return [
     ...checkVersions(root),
+    ...checkDistributionManifests(root),
     ...checkForbiddenPaths(root),
     ...checkPrivacy(root, files, { denylist }),
     ...checkLinks(root, files),

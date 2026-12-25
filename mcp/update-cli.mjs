@@ -54,6 +54,7 @@ import os from "node:os";
 import path from "node:path";
 import { BIN, PKG, cleanVersion, fetchLatest, isNewer } from "./update-notice.mjs";
 import { readEnv } from "./env.mjs";
+import { isZh } from "./i18n.mjs";
 
 /* 本机数据目录（~/.stagefinch）与运行时子目录（runtime），支持通过 STAGEFINCH_DATA_DIR 覆盖 */
 export const DATA_DIR_NAME = ".stagefinch";
@@ -199,22 +200,82 @@ export function passthroughFlags(argv = []) {
   return out;
 }
 
+export function parseUpdateFlags(argv = []) {
+  const passthrough = [];
+  const unknown = [];
+  let help = false;
+  let lang;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--help" || a === "-h") {
+      help = true;
+    } else if (a === "--yes" || a === "-y" || a === "--no-agents") {
+      passthrough.push(a);
+    } else if (a.startsWith("--agents=")) {
+      passthrough.push(a);
+    } else if (a.startsWith("--lang=")) {
+      const v = a.slice("--lang=".length).trim().toLowerCase();
+      if (v === "en" || v === "zh") lang = v;
+      else unknown.push(a);
+    } else if (a === "--lang") {
+      const next = argv[i + 1];
+      const v = typeof next === "string" ? next.trim().toLowerCase() : "";
+      if (v === "en" || v === "zh") {
+        lang = v;
+        i++;
+      } else {
+        unknown.push(a);
+      }
+    } else {
+      unknown.push(a);
+    }
+  }
+  return { help, lang, passthrough, unknown };
+}
+
+function updateUsage(zh) {
+  return zh
+    ? `用法：npx -y ${PKG}@latest update [旗标]\n\n` +
+        `检查 npm 最新版本并升级本机运行时与 native host（已是最新时不作任何修改）。\n\n` +
+        `旗标：\n` +
+        `  --yes, -y            跳过交互确认\n` +
+        `  --agents=a,b         只更新指定客户端的 MCP 注册\n` +
+        `  --no-agents          不修改任何客户端 MCP 配置\n` +
+        `  --lang=en|zh         指定输出语言\n` +
+        `  --help, -h           显示本帮助`
+    : `Usage: npx -y ${PKG}@latest update [flags]\n\n` +
+        `Check the latest npm release and upgrade the local runtime and native host (no-op if already up to date).\n\n` +
+        `Flags:\n` +
+        `  --yes, -y            Skip interactive prompts\n` +
+        `  --agents=a,b         Only update MCP configs for the listed client IDs\n` +
+        `  --no-agents          Skip client MCP config updates\n` +
+        `  --lang=en|zh         Override output language\n` +
+        `  --help, -h           Show this help`;
+}
+
 /*
  * `check` 末尾那一行：本机 vX · npm 最新 vY · 有/无新版。
  *
  * 离线**不算失败**：check 的退出码是「本机装好没有」，跟「能不能连上 npm」无关。
  * 断网的机器上自检照样该给 0，所以这里最坏也只是打一句「未能联网检查」。
  */
-export async function printVersionLine({ current, fetcher = () => fetchLatest({ timeoutMs: CLI_TIMEOUT_MS }), log = console.log } = {}) {
+export async function printVersionLine({
+  current,
+  fetcher = () => fetchLatest({ timeoutMs: CLI_TIMEOUT_MS }),
+  log = console.log,
+  lang = undefined,
+} = {}) {
+  const zh = isZh(lang);
   const latest = await fetchWithRetry(fetcher);
   if (!latest) {
-    log(`版本：本机 v${current} · npm 最新 未能联网检查`);
+    log(zh ? `版本：本机 v${current} · npm 最新 未能联网检查` : `Version: local v${current} · npm latest unavailable (offline)`);
     return { current, latest: null, hasUpdate: false };
   }
   const hasUpdate = isNewer(latest, current);
   log(
-    `版本：本机 v${current} · npm 最新 v${latest} · ` +
-      (hasUpdate ? `有新版，升级跑 npx ${PKG}@latest update` : "已是最新")
+    zh
+      ? `版本：本机 v${current} · npm 最新 v${latest} · ` + (hasUpdate ? `有新版，升级跑 npx -y ${PKG}@latest update` : "已是最新")
+      : `Version: local v${current} · npm latest v${latest} · ` + (hasUpdate ? `update available: run npx -y ${PKG}@latest update` : "up to date")
   );
   return { current, latest, hasUpdate };
 }
@@ -224,11 +285,12 @@ export async function printVersionLine({ current, fetcher = () => fetchLatest({ 
  *
  * @param {object} opts
  * @param {string} opts.current 本机版本
- * @param {string[]} [opts.argv] update 后面跟的旗标（--yes / --agents= / --no-agents）
+ * @param {string[]} [opts.argv] update 后面跟的旗标（--yes / --agents= / --no-agents / --lang= / --help）
  * @param {()=>Promise<string|null>} [opts.fetcher] 取最新版（测试注入点）
  * @param {(o:object)=>Promise<{code:number,stdout:string,stderr:string}>} [opts.exec] 起子进程（测试注入点）
  * @param {(s:string)=>void} [opts.log] stdout
  * @param {(s:string)=>void} [opts.errLog] stderr
+ * @param {string} [opts.lang] 显式语言覆盖（en / zh）
  */
 export async function runUpdate({
   current,
@@ -237,33 +299,57 @@ export async function runUpdate({
   exec = defaultExec,
   log = console.log,
   errLog = console.error,
+  lang = undefined,
 } = {}) {
+  const parsed = parseUpdateFlags(argv);
+  const effectiveLang = parsed.lang || lang;
+  const zh = isZh(effectiveLang);
+
+  if (parsed.help) {
+    log(updateUsage(zh));
+    return 0;
+  }
+  if (parsed.unknown.length) {
+    errLog(zh ? `不认识的旗标：${parsed.unknown.join(" ")}\n` : `Unknown flag(s): ${parsed.unknown.join(" ")}\n`);
+    errLog(updateUsage(zh));
+    return 2;
+  }
+
   const latest = await fetchWithRetry(fetcher);
 
   // 查不到 ≠ 出错。断网、registry 限流、公司代理挡掉——这些都不是「升级失败」，
   // 是「这次没法判断」。退 0 并说清楚下一步，别让 `update || echo 失败` 这种写法误报。
   if (!latest) {
-    log(`未能联网查询 npm 最新版本（本机 v${current}）。`);
-    log(`网络恢复后再跑一次；也可以直接指定版本：npx ${PKG}@<版本号> install`);
+    if (zh) {
+      log(`未能联网查询 npm 最新版本（本机 v${current}）。`);
+      log(`网络恢复后再跑一次；也可以直接指定版本：npx -y ${PKG}@<版本号> install`);
+    } else {
+      log(`Could not reach npm to check the latest version (local v${current}).`);
+      log(`Retry when online, or install a specific version directly: npx -y ${PKG}@<version> install`);
+    }
     return 0;
   }
 
   if (!isNewer(latest, current)) {
     // 本机比 npm 新（开发者的 git 检出）也走这一支：没有「降级」这回事
-    log(`已是最新：本机 v${current}，npm 最新 v${latest}。`);
+    log(zh ? `已是最新：本机 v${current}，npm 最新 v${latest}。` : `Already up to date: local v${current}, npm latest v${latest}.`);
     return 0;
   }
 
-  const passthrough = passthroughFlags(argv);
-  log(`发现新版 v${latest}（本机 v${current}），开始升级……`);
+  const passthrough = parsed.passthrough;
+  log(zh ? `发现新版 v${latest}（本机 v${current}），开始升级……` : `Found new version v${latest} (local v${current}), upgrading...`);
   // 逐字打出来：升级是会动 ~/.stagefinch 和各 agent 配置的操作，用户有权知道跑的是什么
   log(`  ${NPM} ${execArgs(latest, passthrough).join(" ")}`);
 
   const r = await exec({ cmd: NPM, args: execArgs(latest, passthrough) });
   if (r.code !== 0) {
-    errLog(`升级失败：安装器退出码 ${r.code}。`);
+    errLog(zh ? `升级失败：安装器退出码 ${r.code}。` : `Upgrade failed: installer exited with code ${r.code}.`);
     if (r.stderr) errLog(String(r.stderr).trimEnd());
-    errLog(`可以手动重试：${NPM} ${execArgs(latest, passthrough).join(" ")}`);
+    errLog(
+      zh
+        ? `可以手动重试：${NPM} ${execArgs(latest, passthrough).join(" ")}`
+        : `You can retry manually: ${NPM} ${execArgs(latest, passthrough).join(" ")}`
+    );
     return r.code || 1;
   }
 
@@ -272,14 +358,22 @@ export async function runUpdate({
   const v = await exec({ cmd: NPM, args: ["exec", "--yes", `--package=${PKG}@${latest}`, "--", BIN, "--version"], capture: true });
   const got = cleanVersion(String(v.stdout || "").trim().split("\n").pop());
   if (v.code !== 0 || got !== latest) {
-    errLog(`升级已执行，但核对版本没对上：期望 v${latest}，实际拿到 ${got ? "v" + got : "（读不出来）"}。`);
-    errLog(`跑 npx ${PKG}@latest check 看一眼实际状态。`);
+    errLog(
+      zh
+        ? `升级已执行，但核对版本没对上：期望 v${latest}，实际拿到 ${got ? "v" + got : "（读不出来）"}。`
+        : `Upgrade ran, but version check mismatched: expected v${latest}, got ${got ? "v" + got : "(unreadable)"}.`
+    );
+    errLog(zh ? `跑 npx -y ${PKG}@latest check 看一眼实际状态。` : `Run npx -y ${PKG}@latest check to inspect the current installation.`);
     return 1;
   }
 
-  log(`已升级到 v${latest}。`);
+  log(zh ? `已升级到 v${latest}。` : `Upgraded to v${latest}.`);
   // 扩展是另一条发布渠道，安装器管不到，也不知道用户装的是哪一种。
   // 安装器已经打印了扩展目录的精确路径，这里只补「哪种渠道该做什么」，不重复路径。
-  log("扩展侧：商店安装的会自动更新；手动「加载已解压」的，去 chrome://extensions 点一下刷新（路径见上面安装器的输出）。");
+  log(
+    zh
+      ? "扩展侧：商店安装的会自动更新；手动「加载已解压」的，去 chrome://extensions 点一下刷新（路径见上面安装器的输出）。"
+      : "Extension: Chrome Web Store builds auto-update; if loaded unpacked, click Reload on chrome://extensions (see installer output above for the directory)."
+  );
   return 0;
 }
