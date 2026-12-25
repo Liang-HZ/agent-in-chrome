@@ -80,7 +80,16 @@ final class Guard: NSObject {
 
   func arm(_ ttlMs: Double) {
     let t = nowMs()
-    armUntil = t + ttlMs
+    let nextUntil = t + ttlMs
+    // 并发保护：若仍处于武装期且刚刚记录了一笔待确认的「被抢」（例如 Profile A 刚弹出新页抢走前台、
+    // 它的 foreground-restore 还在路上，同时 Profile B 发来一次新工具调用触发 arm），
+    // 只顺延 armUntil，绝不覆盖 armBase 或清零 stealer/stealAt，防止丢失对用户的归还。
+    if t <= armUntil, stealAt > 0, (t - stealAt) <= CONFIRM_WINDOW_MS {
+      armUntil = max(armUntil, nextUntil)
+      emit([("t", "\"armed\""), ("ms", num(t)), ("base", str(armBase?.bundleIdentifier ?? armBase?.localizedName)), ("until", num(armUntil)), ("preserved", "true")])
+      return
+    }
+    armUntil = nextUntil
     armBase = front
     // 重新武装 = 新的一次动作，上一笔「被抢」不再作数（它属于上一个动作窗）
     stealer = nil

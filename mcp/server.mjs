@@ -202,6 +202,7 @@ const bridge = createBridgeRuntime({
   logErr,
   cancelledError: CANCELLED_ERROR,
   onExtensionVersion: (v) => updateNotice.onExtensionVersion(v),
+  getConfig: () => CONFIG,
 });
 const {
   CDP_MODE,
@@ -220,6 +221,8 @@ const {
   toolLayerUnknown,
   toolLayerBootedAt,
   versionMismatchNotice,
+  onConfigUpdated,
+  boundProfileFor,
 } = bridge;
 
 // ----------------------------------------------------------- 操作留痕 trace
@@ -262,32 +265,30 @@ const safeEnd = (step, info) => {
 function pageFromResult(data, wantTab) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   const { tabId, url, title } = data;
-  if (typeof tabId !== "number" || typeof url !== "string" || typeof title !== "string") return null;
+  if ((typeof tabId !== "number" && typeof tabId !== "string") || typeof url !== "string" || typeof title !== "string") return null;
   // 点名了另一张页就不算数：这时结果里的 tabId 和「这一步作用在哪」对不上，老老实实去探
-  if (wantTab != null && Number(wantTab) !== tabId) return null;
+  if (wantTab != null && String(wantTab) !== String(tabId)) return null;
   return { tabId, url, title };
 }
 
-/**
- * 结果里没现成答案时，才去问一句「这一步作用在哪个页面上」。
- *
- * 用 status 而不是 tabs_list：payload 小得多，而且 status 返回的 target 正是
- * 各工具在开工时通过 withTarget 刷新过的那一份——也就是**这一步实际作用的页面**，
- * 比「这一步跑完之后页面变成了什么」更贴近「断在哪儿」这个问题。
- * 实测一次往返中位 6ms，相对工具调用本身可以忽略。
- *
- * 一个会话可以同时持有多个标签页，所以：这一步点名了 tabId 就记那一个；
- * 没点名时只有恰好持有一个才说得准（status.target 非空即是那一个）。
- */
-async function probeStepPage(wantTab, sid) {
+function profileFromTabArg(wantTab) {
+  if (typeof wantTab !== "string") return null;
+  const m = /^([a-z][a-z0-9_-]{1,31}):(\d+)$/.exec(wantTab.trim());
+  return m ? m[1] : null;
+}
+
+async function probeStepPage(wantTab, sid, targetProfile = null) {
   if (!TRACE_ON || !bridgeReady()) return null;
   try {
-    // 必须用**这一步自己的** sid：探针问的是「这一步作用在哪个页面上」，
-    // 拿别人的 sid 去问，问到的是别的 agent 的标签页
-    // probe:false：这本来就是探针。真超时了就当探不到，绝不能让它再触发一轮分型探针
-    // ——那一轮会再发 status + cdp_raw 两帧，结果还被下面的 catch 原样丢掉。
-    const st = await callBrowser("status", {}, sid, 3000, { probe: false });
-    if (wantTab != null) return (st?.tabs || []).find((t) => t.tabId === Number(wantTab)) || null;
+    const prof = targetProfile || profileFromTabArg(wantTab) || null;
+    const st = await callBrowser(
+      "status",
+      prof ? { profile: prof } : {},
+      sid,
+      3000,
+      { probe: false, ...(prof ? { profileHint: prof } : {}) }
+    );
+    if (wantTab != null) return (st?.tabs || []).find((t) => String(t.tabId) === String(wantTab)) || null;
     return st?.target || null;
   } catch {
     return null;
@@ -298,8 +299,15 @@ async function probeStepPage(wantTab, sid) {
 async function probeCurrentPage(sid) {
   if (!bridgeReady()) return null;
   try {
+    const prof = boundProfileFor?.(sid) || null;
     // 同 probeStepPage：探针超时不该再套一轮探针（理由见那里）
-    const r = await callBrowser("tabs_list", {}, sid, 5000, { probe: false });
+    const r = await callBrowser(
+      "tabs_list",
+      prof ? { profile: prof } : {},
+      sid,
+      5000,
+      { probe: false, ...(prof ? { profileHint: prof } : {}) }
+    );
     const mine = (r?.tabs || []).filter((x) => x.isTarget);
     // 持有多个时没有「当前页面」这回事，宁可不给也不挑一个——挑错了比没有更误导
     if (mine.length !== 1) return null;
@@ -427,6 +435,7 @@ async function runTool(spec, rawArgsIn, ctx) {
   const step = spec.local ? null : safeBegin(spec.name, rawArgs, ctx.rpcMeta, ctx.batch);
   let hasBridgePage = false;
   let bridgePage = null;
+  let resolvedProfileId = null;
   try {
     // 少数工具需要在 Node 这一端先把关（目前只有上传：查文件存不存在、
     // 算字节数），扩展在浏览器里做不了这件事
@@ -450,6 +459,10 @@ async function runTool(spec, rawArgsIn, ctx) {
             hasBridgePage = true;
             bridgePage = pg || null;
           },
+          onProfile: (pid) => {
+            if (pid) resolvedProfileId = pid;
+          },
+          profileHint: ctx.batchProfile,
           agent: ctx.agentInfo,
           batchHint:
             ctx.batch && typeof ctx.batch.stepIndex === "number"
@@ -514,16 +527,18 @@ async function runTool(spec, rawArgsIn, ctx) {
       }
     }
     if (step) {
+      const stepProfile = resolvedProfileId || rawArgs?.profile || ctx.batchProfile || profileFromTabArg(rawArgs?.tabId) || null;
       const page =
         pageFromResult(data, rawArgs?.tabId) ||
-        (hasBridgePage ? bridgePage : await probeStepPage(rawArgs?.tabId, sid));
-      safeEnd(step, { ok: true, data, page });
+        (hasBridgePage ? bridgePage : await probeStepPage(rawArgs?.tabId, sid, stepProfile));
+      safeEnd(step, { ok: true, data, page, profileId: resolvedProfileId });
     }
     return data;
   } catch (e) {
     if (step) {
-      const page = hasBridgePage ? bridgePage : await probeStepPage(rawArgs?.tabId, sid);
-      safeEnd(step, { ok: false, error: e, page });
+      const stepProfile = resolvedProfileId || rawArgs?.profile || ctx.batchProfile || profileFromTabArg(rawArgs?.tabId) || null;
+      const page = hasBridgePage ? bridgePage : await probeStepPage(rawArgs?.tabId, sid, stepProfile);
+      safeEnd(step, { ok: false, error: e, page, profileId: resolvedProfileId });
     }
     throw e;
   }
@@ -621,6 +636,7 @@ function applyConfig(loaded, { notify = false } = {}) {
   for (const p of loaded.problems) logErr(`配置：${p}`);
   for (const n of loaded.notes || []) logErr(`配置：${n}`);
   CONFIG = loaded.value;
+  onConfigUpdated?.(CONFIG);
   const next = visibleNames(CONFIG);
   const changed = !VISIBLE || VISIBLE.size !== next.size || [...next].some((n) => !VISIBLE.has(n));
   VISIBLE = next;

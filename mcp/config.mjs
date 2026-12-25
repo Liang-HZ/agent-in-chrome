@@ -34,6 +34,8 @@ export const CONFIG_FILE = path.join(CONFIG_DIR, "config.json");
 
 /* 工具档位。名字是对外契约（配置文件里写的就是这个词），别改。 */
 export const PROFILES = ["observe", "full"];
+/* Chrome 配置文件 ID 合法形状（如 p_3f8a1c02、legacy） */
+export const CHROME_PROFILE_ID_RE = /^[a-z][a-z0-9_-]{1,31}$/;
 /*
  * 旧档位名到现档位的迁移表。迁移方向必须是**放宽**：standard → full（更宽松的一侧），
  * 绝不映射到 observe——静默削减用户已有的能力比多给一点危险更糟。
@@ -59,6 +61,11 @@ export const DEFAULTS = Object.freeze({
     disable: Object.freeze([]),
     // 单独放行：档位没包含、但用户明确要的。disable 优先级更高（要关就是关）。
     enable: Object.freeze([]),
+  }),
+  chromeProfiles: Object.freeze({
+    defaultId: null,
+    shareHostHints: true,
+    profiles: Object.freeze({}),
   }),
 });
 
@@ -125,7 +132,89 @@ export function normalize(raw) {
     }
   }
 
-  for (const k of Object.keys(raw)) if (!["version", "tools"].includes(k)) problems.push(`不认识的字段 ${k}（已忽略）`);
+  const cp = raw.chromeProfiles;
+  if (cp !== undefined) {
+    if (cp === null || typeof cp !== "object" || Array.isArray(cp)) {
+      return { value: null, problems: ["chromeProfiles 得是对象"], notes };
+    }
+    if (cp.defaultId !== undefined && cp.defaultId !== null) {
+      if (typeof cp.defaultId !== "string" || !CHROME_PROFILE_ID_RE.test(cp.defaultId)) {
+        return {
+          value: null,
+          problems: [`chromeProfiles.defaultId 必须为 null 或合法配置文件 ID（匹配 ${CHROME_PROFILE_ID_RE}），收到 ${JSON.stringify(cp.defaultId)}`],
+          notes,
+        };
+      }
+      out.chromeProfiles.defaultId = cp.defaultId;
+    } else if (cp.defaultId === null) {
+      out.chromeProfiles.defaultId = null;
+    }
+    if (cp.shareHostHints !== undefined) {
+      if (typeof cp.shareHostHints !== "boolean") {
+        return {
+          value: null,
+          problems: [`chromeProfiles.shareHostHints 得是布尔值，收到 ${JSON.stringify(cp.shareHostHints)}`],
+          notes,
+        };
+      }
+      out.chromeProfiles.shareHostHints = cp.shareHostHints;
+    }
+    if (cp.profiles !== undefined) {
+      if (cp.profiles === null || typeof cp.profiles !== "object" || Array.isArray(cp.profiles)) {
+        return { value: null, problems: ["chromeProfiles.profiles 得是对象"], notes };
+      }
+      const normProfiles = {};
+      for (const [pid, entry] of Object.entries(cp.profiles)) {
+        if (!CHROME_PROFILE_ID_RE.test(pid)) {
+          return {
+            value: null,
+            problems: [`chromeProfiles.profiles 里的配置文件 ID 不合法：${JSON.stringify(pid)}`],
+            notes,
+          };
+        }
+        if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+          return {
+            value: null,
+            problems: [`chromeProfiles.profiles.${pid} 得是对象`],
+            notes,
+          };
+        }
+        const cleanEntry = {};
+        if (entry.label !== undefined && entry.label !== null) {
+          if (typeof entry.label !== "string") {
+            return { value: null, problems: [`chromeProfiles.profiles.${pid}.label 得是字符串`], notes };
+          }
+          const lbl = entry.label.trim();
+          if (lbl.length > 40) {
+            return { value: null, problems: [`chromeProfiles.profiles.${pid}.label 不能超过 40 字符`], notes };
+          }
+          cleanEntry.label = lbl;
+        }
+        if (entry.note !== undefined && entry.note !== null) {
+          if (typeof entry.note !== "string") {
+            return { value: null, problems: [`chromeProfiles.profiles.${pid}.note 得是字符串`], notes };
+          }
+          const note = entry.note.trim();
+          if (note.length > 120) {
+            return { value: null, problems: [`chromeProfiles.profiles.${pid}.note 不能超过 120 字符`], notes };
+          }
+          cleanEntry.note = note;
+        }
+        for (const ek of Object.keys(entry)) {
+          if (!["label", "note"].includes(ek)) problems.push(`不认识的字段 chromeProfiles.profiles.${pid}.${ek}（已忽略）`);
+        }
+        normProfiles[pid] = cleanEntry;
+      }
+      out.chromeProfiles.profiles = normProfiles;
+    }
+    for (const ck of Object.keys(cp)) {
+      if (!["defaultId", "shareHostHints", "profiles"].includes(ck)) {
+        problems.push(`不认识的字段 chromeProfiles.${ck}（已忽略）`);
+      }
+    }
+  }
+
+  for (const k of Object.keys(raw)) if (!["version", "tools", "chromeProfiles"].includes(k)) problems.push(`不认识的字段 ${k}（已忽略）`);
 
   return { value: out, problems, notes };
 }

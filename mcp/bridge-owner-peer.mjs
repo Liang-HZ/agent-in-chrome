@@ -17,6 +17,7 @@ import {
   pruneDeadSocks,
 } from "./token.mjs";
 import { readEnv } from "./env.mjs";
+import { CHROME_PROFILE_ID_RE, loadSync as loadConfigSync, defaults as defaultConfig } from "./config.mjs";
 import { foregroundGuard } from "./foreground-guard.mjs";
 import { deriveSessionId, pruneClaims } from "./session-id.mjs";
 import {
@@ -87,6 +88,7 @@ function createBridgeRuntime({
   logErr,
   cancelledError,
   onExtensionVersion,
+  getConfig,
 }) {
   /**
    * CLI 模式默认走另一条 socket，不和桌面那条共用。
@@ -248,15 +250,43 @@ function createBridgeRuntime({
    * 更新提示、扩展版本不一致提示读的都还是 version，对外行为一个字都不变。
    */
   const BRIDGE_VERSION = readEnv("FAKE_VERSION") || version;
+  // 桌面多配置文件客户端固定环境变量（与 CLI 模式的 STAGEFINCH_PROFILE 严格分离）
+  const ENV_CHROME_PROFILE = (() => {
+    const raw = readEnv("CHROME_PROFILE");
+    return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  })();
+
+  const COMPOSITE_TAB_RE = /^([a-z][a-z0-9_-]{1,31}):(\d+)$/;
+  const RECENT_DISCONNECT_MS = 30_000;
+  const HOST_PING_TIMEOUT_MS = 300;
+  const CLUSTER_PUSH_DEBOUNCE_MS = 100;
+  const PROVISIONAL_SETTLE_MS = 150;
+  const CONFIG_PATH = path.join(dataDirFor(SOCK), "config.json");
 
   let role = null; // "owner" | "peer"
-  let hostConn = null; // 主：native host 的连接
+  // 多 Chrome 配置文件并发注册表：key -> HostEntry
+  // key 为合法 profileId（如 p_3f8a1c02）、"legacy"（旧扩展无 profileId）、或临时非驱逐键 "anon:<connId>"
+  const hosts = new Map();
+  const hostByConn = new Map(); // conn -> HostEntry
+  let hostConnSeq = 0;
+  const recentlyDisconnected = new Map(); // profileId -> { at, label }
+  const hostWaiters = new Set(); // () => void，host 上下线/晋升时立即唤醒等待中的调用
+  const hostPings = new Map(); // pingId -> { conn, resolve, timer }
+  let hostPingSeq = 0;
+
+  // 会话级路由状态（Owner 权威 + 本进程副本以便主切换后保活）
+  const sessionBindings = new Map(); // Owner：sid -> profileId
+  const localSessionBindings = new Map(); // 本进程（含 peer）：sid -> profileId
+  const sessionProfiles = new Map(); // Owner：sid -> Set<profileId>（发过调用的配置文件，用于精准路由 session-end / agent-update）
+  const ownedNumericTabs = new Map(); // Owner：sid -> Map<numTabId, Set<profileId>>（单→多热插拔兼容）
+  let latestClusterState = null; // Peer 缓存的最新 cluster-state 视图
+
   const peers = new Set(); // 主：其他会话的连接
   let upstream = null; // 从：到主的连接
   let ownsSocket = false; // 只有真 bind 成功的才有资格删 socket 文件
 
-  const pending = new Map(); // 本进程发出的调用 id -> {resolve,reject,timer}
-  const forwarded = new Map(); // 主：代发的调用 innerId -> {conn, origId, timer}
+  const pending = new Map(); // 本进程发出的调用 id -> {resolve,reject,timer,onPage,onProfile,hostConn,profileId,sid,isStatus}
+  const forwarded = new Map(); // 主：代发的调用 innerId -> {conn, origId, timer, hostConn, profileId, sid, isStatus, qualify, usedComposite}
   /**
    * 代发条目的寿命。
    *
@@ -428,6 +458,864 @@ function createBridgeRuntime({
     });
   }
 
+  // --------------------------------------------------- 多 Chrome 配置文件核心路由与资格化
+
+  let cachedCfgFp = null;
+  let cachedGoodCfg = null;
+  function currentChromeProfilesConfig() {
+    let base = getConfig?.() || cachedGoodCfg || defaultConfig();
+    try {
+      const st = fs.statSync(CONFIG_PATH);
+      const fp = `${st.ino}:${st.size}:${st.mtimeMs}`;
+      if (fp !== cachedCfgFp) {
+        cachedCfgFp = fp;
+        const loaded = loadConfigSync(CONFIG_PATH);
+        if (loaded.value !== null) {
+          cachedGoodCfg = loaded.value;
+          base = loaded.value;
+        }
+      } else if (cachedGoodCfg) {
+        base = cachedGoodCfg;
+      }
+    } catch (e) {
+      if (e?.code === "ENOENT") {
+        cachedCfgFp = "absent";
+        cachedGoodCfg = getConfig?.() || defaultConfig();
+        base = cachedGoodCfg;
+      }
+    }
+    const cp = base?.chromeProfiles && typeof base.chromeProfiles === "object" ? base.chromeProfiles : {};
+    return {
+      defaultId: typeof cp.defaultId === "string" && CHROME_PROFILE_ID_RE.test(cp.defaultId) ? cp.defaultId : null,
+      shareHostHints: cp.shareHostHints !== false,
+      profiles: cp.profiles && typeof cp.profiles === "object" ? cp.profiles : {},
+    };
+  }
+
+  function wakeHostWaiters() {
+    for (const fn of [...hostWaiters]) {
+      try {
+        fn();
+      } catch {}
+    }
+  }
+
+  function effectiveHostId(entry) {
+    if (!entry) return null;
+    if (entry.profileId) return entry.profileId;
+    if (entry.legacy) return "legacy";
+    return entry.key;
+  }
+
+  function sanitizeOpenHosts(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const host = typeof item.host === "string" ? item.host.trim().toLowerCase() : "";
+      const count = Number(item.count);
+      if (!host || /[\s/?#@]/.test(host) || host.length > 128) continue;
+      if (!Number.isFinite(count) || count <= 0) continue;
+      out.push({ host, count: Math.trunc(count) });
+      if (out.length >= 6) break;
+    }
+    return out;
+  }
+
+  function mergeHostMeta(entry, meta) {
+    if (!entry || !meta || typeof meta !== "object") return;
+    const m = entry.meta;
+    if (typeof meta.browser === "string") m.browser = meta.browser.trim().slice(0, 48);
+    if (typeof meta.label === "string") m.label = meta.label.trim().slice(0, 40);
+    if (typeof meta.note === "string") m.note = meta.note.trim().slice(0, 120);
+    if (Number.isFinite(Number(meta.openTabCount))) m.openTabCount = Math.max(0, Math.trunc(Number(meta.openTabCount)));
+    if (Number.isFinite(Number(meta.activeSessions))) m.activeSessions = Math.max(0, Math.trunc(Number(meta.activeSessions)));
+    if (Number.isFinite(Number(meta.heldTabs))) m.heldTabs = Math.max(0, Math.trunc(Number(meta.heldTabs)));
+    if (Number.isFinite(Number(meta.cookieAsks))) m.cookieAsks = Math.max(0, Math.trunc(Number(meta.cookieAsks)));
+    if (Array.isArray(meta.openHosts)) m.openHosts = sanitizeOpenHosts(meta.openHosts);
+  }
+
+  function effectiveLabel(entry, cpCfg) {
+    const pid = effectiveHostId(entry);
+    const cfgEntry = pid ? cpCfg.profiles[pid] : null;
+    if (cfgEntry && typeof cfgEntry.label === "string") return cfgEntry.label;
+    return entry?.meta?.label || "";
+  }
+
+  function effectiveNote(entry, cpCfg) {
+    const pid = effectiveHostId(entry);
+    const cfgEntry = pid ? cpCfg.profiles[pid] : null;
+    if (cfgEntry && typeof cfgEntry.note === "string") return cfgEntry.note;
+    return entry?.meta?.note || "";
+  }
+
+  function formatBootedAt(at) {
+    if (typeof at !== "number" || !Number.isFinite(at)) return null;
+    const mins = Math.max(0, Math.round((Date.now() - at) / 60000));
+    return `${new Date(at).toLocaleString()}（${mins} 分钟前加载）`;
+  }
+
+  /** 所有已就绪可路由的在线 host（剔除已断开与正在冲突探测中的连接） */
+  function activeHosts({ includeProvisional = false } = {}) {
+    const out = [];
+    for (const h of hosts.values()) {
+      if (!h.conn || h.conn.destroyed || h.conflictChecking) continue;
+      if (h.provisional && !includeProvisional) continue;
+      out.push(h);
+    }
+    const cpCfg = currentChromeProfilesConfig();
+    out.sort((a, b) => {
+      const aDef = cpCfg.defaultId && effectiveHostId(a) === cpCfg.defaultId ? 0 : 1;
+      const bDef = cpCfg.defaultId && effectiveHostId(b) === cpCfg.defaultId ? 0 : 1;
+      if (aDef !== bDef) return aDef - bDef;
+      return a.connectedAt - b.connectedAt;
+    });
+    return out;
+  }
+
+  function hasOnlyProvisionalHosts() {
+    if (hosts.size === 0) return false;
+    let prov = 0;
+    for (const h of hosts.values()) {
+      if (!h.conn || h.conn.destroyed) continue;
+      if (!h.provisional && !h.conflictChecking) return false;
+      prov++;
+    }
+    return prov > 0;
+  }
+
+  function buildClusterState() {
+    const cpCfg = currentChromeProfilesConfig();
+    const list = activeHosts();
+    const defaultProfileId = cpCfg.defaultId;
+    const defaultOnline = !!(defaultProfileId && list.some((h) => effectiveHostId(h) === defaultProfileId));
+    const offlineDefault =
+      defaultProfileId && !defaultOnline
+        ? {
+            profileId: defaultProfileId,
+            label: cpCfg.profiles[defaultProfileId]?.label || "",
+            note: cpCfg.profiles[defaultProfileId]?.note || "",
+          }
+        : null;
+    return {
+      type: "cluster-state",
+      ownerPid: process.pid,
+      ownerVersion: version,
+      defaultProfileId,
+      defaultOnline,
+      offlineDefault,
+      shareHostHints: cpCfg.shareHostHints,
+      profiles: list.map((h) => {
+        const pid = effectiveHostId(h);
+        return {
+          profileId: pid,
+          label: effectiveLabel(h, cpCfg),
+          note: effectiveNote(h, cpCfg),
+          isDefault: defaultProfileId === pid,
+          legacy: !!h.legacy,
+          browser: h.meta.browser || "",
+          version: h.version || null,
+          bootedAt: h.bootedAt || null,
+          connectedAt: h.connectedAt,
+          openTabCount: h.meta.openTabCount ?? 0,
+          activeSessions: h.meta.activeSessions ?? 0,
+          heldTabs: h.meta.heldTabs ?? 0,
+          cookieAsks: h.meta.cookieAsks ?? 0,
+          ...(h.meta.openHosts?.length ? { openHosts: h.meta.openHosts } : {}),
+        };
+      }),
+    };
+  }
+
+  let clusterBroadcastTimer = null;
+  function broadcastClusterStateNow() {
+    if (clusterBroadcastTimer) {
+      clearTimeout(clusterBroadcastTimer);
+      clusterBroadcastTimer = null;
+    }
+    if (role !== "owner" || CDP_MODE) return;
+    const snap = buildClusterState();
+    for (const h of hostByConn.values()) {
+      if (h.conn && !h.conn.destroyed && !h.conflictChecking) sendLine(h.conn, snap);
+    }
+    for (const c of peers) sendLine(c, snap);
+  }
+  function scheduleClusterBroadcast() {
+    if (role !== "owner" || CDP_MODE) return;
+    if (clusterBroadcastTimer) return;
+    clusterBroadcastTimer = setTimeout(broadcastClusterStateNow, CLUSTER_PUSH_DEBOUNCE_MS);
+    clusterBroadcastTimer.unref?.();
+  }
+
+  function parseTabRef(raw) {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === "number") {
+      if (Number.isInteger(raw) && raw >= 0) return { profileId: null, rawTabId: raw, composite: false };
+      return null;
+    }
+    if (typeof raw === "string") {
+      const s = raw.trim();
+      if (!s) return null;
+      if (/^\d+$/.test(s)) return { profileId: null, rawTabId: Number(s), composite: false };
+      const m = COMPOSITE_TAB_RE.exec(s);
+      if (m) return { profileId: m[1], rawTabId: Number(m[2]), composite: true };
+    }
+    return null;
+  }
+
+  function qualifyTabId(pid, num) {
+    return typeof num === "number" && Number.isInteger(num) ? `${pid}:${num}` : num;
+  }
+
+  function qualifyResultData(data, pid, origRawTabId = null) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+    const q = (v) => qualifyTabId(pid, v);
+    const qArr = (arr) => (Array.isArray(arr) ? arr.map(q) : arr);
+    const qObjTab = (o) => (o && typeof o === "object" && typeof o.tabId === "number" ? { ...o, tabId: q(o.tabId) } : o);
+    const out = { ...data };
+    const topNumTab = typeof data.tabId === "number" ? data.tabId : origRawTabId;
+    if (typeof out.tabId === "number") out.tabId = q(out.tabId);
+    if (out.target && typeof out.target === "object") out.target = qObjTab(out.target);
+    if (Array.isArray(out.tabs)) out.tabs = out.tabs.map(qObjTab);
+    if (Array.isArray(out.openedTabs)) out.openedTabs = out.openedTabs.map(qObjTab);
+    if (typeof out.closed === "number") out.closed = q(out.closed);
+    else if (Array.isArray(out.closed)) out.closed = out.closed.map(qObjTab);
+    if (Array.isArray(out.released)) out.released = out.released.map(qObjTab);
+    if (Array.isArray(out.releasedTabs)) out.releasedTabs = out.releasedTabs.map(qObjTab);
+    if (Array.isArray(out.attachedTabs)) out.attachedTabs = qArr(out.attachedTabs);
+    if (Array.isArray(out.otherSessions)) {
+      out.otherSessions = out.otherSessions.map((o) => {
+        if (!o || typeof o !== "object") return o;
+        return {
+          ...o,
+          ...(typeof o.tabId === "number" ? { tabId: q(o.tabId) } : {}),
+          ...(Array.isArray(o.tabIds) ? { tabIds: qArr(o.tabIds) } : {}),
+        };
+      });
+    }
+    if (Array.isArray(out.tasks)) {
+      out.tasks = out.tasks.map((t) => (t && typeof t === "object" && Array.isArray(t.tabIds) ? { ...t, tabIds: qArr(t.tabIds) } : t));
+    }
+    if (Array.isArray(out.kept)) {
+      out.kept = out.kept.map((t) => (t && typeof t === "object" && Array.isArray(t.tabIds) ? { ...t, tabIds: qArr(t.tabIds) } : t));
+    }
+    if (out.snapshot && typeof out.snapshot === "object" && !Array.isArray(out.snapshot)) {
+      out.snapshot = qualifyResultData(out.snapshot, pid);
+    }
+    if (typeof out.useTabId === "string" && typeof topNumTab === "number") {
+      out.useTabId = out.useTabId.replace(`tabId: ${topNumTab}`, `tabId: "${q(topNumTab)}"`);
+    }
+    return out;
+  }
+
+  function recordOwnedNumericTabs(sid, pid, data, page) {
+    if (!sid || !pid) return;
+    const nums = new Set();
+    const collect = (obj) => {
+      if (!obj || typeof obj !== "object") return;
+      if (typeof obj.tabId === "number" && Number.isInteger(obj.tabId)) nums.add(obj.tabId);
+      if (obj.target && typeof obj.target.tabId === "number") nums.add(obj.target.tabId);
+      if (Array.isArray(obj.tabs)) {
+        for (const t of obj.tabs) {
+          if (t && typeof t.tabId === "number" && (t.ownedByMe === true || t.isTarget === true || !("ownedByMe" in t))) {
+            nums.add(t.tabId);
+          }
+        }
+      }
+      if (Array.isArray(obj.openedTabs)) {
+        for (const t of obj.openedTabs) if (t && typeof t.tabId === "number") nums.add(t.tabId);
+      }
+      if (obj.snapshot && typeof obj.snapshot === "object") collect(obj.snapshot);
+    };
+    collect(data);
+    if (page && typeof page.tabId === "number") nums.add(page.tabId);
+    if (!nums.size) return;
+    let m = ownedNumericTabs.get(sid);
+    if (!m) {
+      m = new Map();
+      ownedNumericTabs.set(sid, m);
+    }
+    for (const n of nums) {
+      let s = m.get(n);
+      if (!s) {
+        s = new Set();
+        m.set(n, s);
+      }
+      s.add(pid);
+    }
+  }
+
+  function noteSessionProfile(sid, pid) {
+    if (!sid || !pid) return;
+    let set = sessionProfiles.get(sid);
+    if (!set) {
+      set = new Set();
+      sessionProfiles.set(sid, set);
+    }
+    set.add(pid);
+  }
+
+  function isRecentlyDisconnected(pid) {
+    if (!pid) return false;
+    const rec = recentlyDisconnected.get(pid);
+    if (!rec) return false;
+    if (Date.now() - rec.at <= RECENT_DISCONNECT_MS) return true;
+    recentlyDisconnected.delete(pid);
+    return false;
+  }
+
+  function formatCandidateLine(h, cpCfg, includeOpenHosts) {
+    const pid = effectiveHostId(h);
+    const lbl = effectiveLabel(h, cpCfg);
+    const note = effectiveNote(h, cpCfg);
+    const isDef = cpCfg.defaultId === pid;
+    const parts = [`${lbl || "未命名"} (${pid})`];
+    if (isDef) parts.push("[默认]");
+    if (h.meta.browser) parts.push(h.meta.browser);
+    if (note) parts.push(`备注: ${note}`);
+    parts.push(`${h.meta.openTabCount ?? 0} 页 / ${h.meta.activeSessions ?? 0} 任务`);
+    if (includeOpenHosts && h.meta.openHosts?.length) {
+      parts.push(`已开域名: ${h.meta.openHosts.map((x) => `${x.host}(${x.count})`).join(", ")}`);
+    }
+    return `  - ${parts.join(" · ")}`;
+  }
+
+  function formatOnlineList(online, cpCfg) {
+    if (!online.length) return "（当前无在线配置文件）";
+    const includeOpenHosts = online.length >= 2 && cpCfg.shareHostHints !== false;
+    return online.map((h) => formatCandidateLine(h, cpCfg, includeOpenHosts)).join("\n");
+  }
+
+  function lookupConfigLabelToId(spec, cpCfg) {
+    const lower = String(spec || "").trim().toLowerCase();
+    if (!lower) return null;
+    const hits = [];
+    for (const [pid, entry] of Object.entries(cpCfg.profiles || {})) {
+      if (typeof entry?.label === "string" && entry.label.trim().toLowerCase() === lower) hits.push(pid);
+    }
+    return hits.length === 1 ? hits[0] : null;
+  }
+
+  function resolveProfileSpecifier(spec, online, cpCfg) {
+    const s = String(spec || "").trim();
+    if (!s) return { ok: false, code: "PROFILE_OFFLINE", wantId: s, reason: "空配置文件标识" };
+    const byId = online.find((h) => effectiveHostId(h) === s);
+    if (byId) return { ok: true, host: byId };
+    const lower = s.toLowerCase();
+    const byLabel = online.filter((h) => effectiveLabel(h, cpCfg).trim().toLowerCase() === lower);
+    if (byLabel.length === 1) return { ok: true, host: byLabel[0] };
+    if (byLabel.length > 1) {
+      const list = byLabel.map((h) => `${effectiveLabel(h, cpCfg)} (${effectiveHostId(h)})`).join("、");
+      return {
+        ok: false,
+        code: "PROFILE_AMBIGUOUS",
+        message:
+          `PROFILE_AMBIGUOUS: 配置文件名称「${s}」对应了 ${byLabel.length} 个在线配置文件（${list}），什么都没做。` +
+          `请改传具体的 profileId。\n当前在线配置文件：\n${formatOnlineList(online, cpCfg)}`,
+      };
+    }
+    const cfgId = lookupConfigLabelToId(s, cpCfg) || s;
+    return { ok: false, code: "PROFILE_OFFLINE", wantId: cfgId, wantRaw: s };
+  }
+
+  /**
+   * 权威确定性路由判定（仅在 Owner 侧执行，严格遵循 Law-0：零语义/关键词猜测）。
+   */
+  function resolveRoute({ tool, args, sid, envProfile, boundProfile, allowProvisionalFallback = false }) {
+    const cpCfg = currentChromeProfilesConfig();
+    const online = activeHosts({ includeProvisional: allowProvisionalFallback });
+    const rawTabArg = args?.tabId;
+    const hasTabArg = rawTabArg !== undefined && rawTabArg !== null && String(rawTabArg).trim() !== "";
+    const parsedTab = hasTabArg ? parseTabRef(rawTabArg) : null;
+    if (hasTabArg && !parsedTab) {
+      return {
+        action: "error",
+        code: "INVALID_TAB_ID",
+        message: `参数 tabId 无效（收到 ${JSON.stringify(rawTabArg)}），应为数字或 <profileId>:<tabId>。`,
+      };
+    }
+
+    const explicitProfile = typeof args?.profile === "string" && args.profile.trim() ? args.profile.trim() : null;
+    const effEnvProfile = typeof envProfile === "string" && envProfile.trim() ? envProfile.trim() : null;
+    const effBoundProfile = (sid ? sessionBindings.get(sid) : null) || boundProfile || null;
+
+    if (online.length === 0) {
+      const wantId = parsedTab?.composite ? parsedTab.profileId : explicitProfile || effEnvProfile || effBoundProfile || cpCfg.defaultId || null;
+      return { action: "wait", wantId, reason: hasOnlyProvisionalHosts() ? "provisional" : "no-hosts" };
+    }
+
+    const offlineFail = (wantId, wantRaw, prefix) => {
+      const label = cpCfg.profiles[wantId]?.label || recentlyDisconnected.get(wantId)?.label || "";
+      const display = label && label !== wantId ? `「${label}」(${wantId})` : String(wantRaw || wantId);
+      return {
+        action: "error",
+        code: prefix,
+        message:
+          `${prefix}: 目标 Chrome 配置文件 ${display} 当前不在线，已拒绝执行（绝不静默切换到其他账号/配置文件）。\n` +
+          `当前在线配置文件：\n${formatOnlineList(online, cpCfg)}\n` +
+          `请向用户确认：重新打开该配置文件，或显式指定 profile 参数切换到其他在线配置文件。`,
+      };
+    };
+
+    // 1. 复合 tabId（如 p_a1b2c3d4:42）：自路由最高优先级
+    if (parsedTab?.composite) {
+      const tabPid = parsedTab.profileId;
+      if (explicitProfile) {
+        const exp = resolveProfileSpecifier(explicitProfile, online, cpCfg);
+        const expId = exp.ok ? effectiveHostId(exp.host) : exp.wantId || explicitProfile;
+        if (expId !== tabPid) {
+          return {
+            action: "error",
+            code: "PROFILE_CONFLICT",
+            message:
+              `PROFILE_CONFLICT: tabId "${rawTabArg}" 属于配置文件 ${tabPid}，与显式参数 profile="${explicitProfile}" 冲突，什么都没做。`,
+          };
+        }
+      }
+      const hit = online.find((h) => effectiveHostId(h) === tabPid);
+      if (hit) {
+        return { action: "dispatch", host: hit, rawTabId: parsedTab.rawTabId, bindOnSuccess: !effBoundProfile, usedComposite: true };
+      }
+      if (isRecentlyDisconnected(tabPid)) return { action: "wait", wantId: tabPid, reason: "recent-disconnect" };
+      return offlineFail(tabPid, tabPid, "PROFILE_OFFLINE");
+    }
+
+    // 2. 显式 args.profile
+    if (explicitProfile) {
+      const r = resolveProfileSpecifier(explicitProfile, online, cpCfg);
+      if (r.ok) {
+        return {
+          action: "dispatch",
+          host: r.host,
+          rawTabId: parsedTab ? parsedTab.rawTabId : null,
+          bindOnSuccess: tool !== "status",
+          usedComposite: false,
+        };
+      }
+      if (r.code === "PROFILE_AMBIGUOUS") return { action: "error", code: r.code, message: r.message };
+      if (isRecentlyDisconnected(r.wantId)) return { action: "wait", wantId: r.wantId, reason: "recent-disconnect" };
+      return offlineFail(r.wantId, r.wantRaw, "PROFILE_OFFLINE");
+    }
+
+    // 3. 调用方环境变量 STAGEFINCH_CHROME_PROFILE
+    if (effEnvProfile) {
+      const r = resolveProfileSpecifier(effEnvProfile, online, cpCfg);
+      if (r.ok) {
+        return {
+          action: "dispatch",
+          host: r.host,
+          rawTabId: parsedTab ? parsedTab.rawTabId : null,
+          bindOnSuccess: tool !== "status",
+          usedComposite: false,
+        };
+      }
+      if (r.code === "PROFILE_AMBIGUOUS") return { action: "error", code: r.code, message: r.message };
+      if (isRecentlyDisconnected(r.wantId)) return { action: "wait", wantId: r.wantId, reason: "recent-disconnect" };
+      return offlineFail(r.wantId, r.wantRaw, "PROFILE_OFFLINE");
+    }
+
+    // 特殊发现口：browser_status 未显式指定 profile 时，永不因多配置文件或默认离线失败关闭
+    if (tool === "status") {
+      const defaultOffline = !!(cpCfg.defaultId && !online.some((h) => effectiveHostId(h) === cpCfg.defaultId));
+      const boundOffline = !!(effBoundProfile && !online.some((h) => effectiveHostId(h) === effBoundProfile));
+      if (online.length === 1 && !defaultOffline && !boundOffline) {
+        return { action: "dispatch", host: online[0], rawTabId: null, bindOnSuccess: false, usedComposite: false };
+      }
+      return { action: "status-aggregate", hosts: online, cpCfg, boundProfile: effBoundProfile };
+    }
+
+    // 4. 历史持有数字 tabId（单→多热插拔兼容）
+    if (parsedTab && !parsedTab.composite && sid) {
+      const ownedSet = ownedNumericTabs.get(sid)?.get(parsedTab.rawTabId);
+      if (ownedSet && ownedSet.size === 1) {
+        const [pid] = ownedSet;
+        const hit = online.find((h) => effectiveHostId(h) === pid);
+        if (hit) {
+          return { action: "dispatch", host: hit, rawTabId: parsedTab.rawTabId, bindOnSuccess: false, usedComposite: false };
+        }
+        if (isRecentlyDisconnected(pid)) return { action: "wait", wantId: pid, reason: "recent-disconnect" };
+        return offlineFail(pid, pid, "PROFILE_OFFLINE");
+      }
+      if (ownedSet && ownedSet.size > 1) {
+        const opts = [...ownedSet].map((pid) => `${pid}:${parsedTab.rawTabId}`).join(" / ");
+        return {
+          action: "error",
+          code: "PROFILE_AMBIGUOUS",
+          message: `PROFILE_AMBIGUOUS: 数字 tabId ${parsedTab.rawTabId} 同时存在于多个配置文件中，请改传复合 tabId（${opts}），什么都没做。`,
+        };
+      }
+    }
+
+    // 5. 会话粘性绑定（含主切换后由 peer 带回的 boundProfile）
+    if (effBoundProfile) {
+      const hit = online.find((h) => effectiveHostId(h) === effBoundProfile);
+      if (hit) {
+        return { action: "dispatch", host: hit, rawTabId: parsedTab ? parsedTab.rawTabId : null, bindOnSuccess: false, usedComposite: false };
+      }
+      if (isRecentlyDisconnected(effBoundProfile)) return { action: "wait", wantId: effBoundProfile, reason: "recent-disconnect" };
+      return offlineFail(effBoundProfile, effBoundProfile, "PROFILE_OFFLINE");
+    }
+
+    // 6. 全局默认配置文件（Approved 1A：默认离线时即使仅剩 1 个其他配置文件在线也严格失败关闭）
+    if (cpCfg.defaultId) {
+      const hit = online.find((h) => effectiveHostId(h) === cpCfg.defaultId);
+      if (hit) {
+        return { action: "dispatch", host: hit, rawTabId: parsedTab ? parsedTab.rawTabId : null, bindOnSuccess: true, usedComposite: false };
+      }
+      if (isRecentlyDisconnected(cpCfg.defaultId)) return { action: "wait", wantId: cpCfg.defaultId, reason: "recent-disconnect" };
+      return offlineFail(cpCfg.defaultId, cpCfg.defaultId, "DEFAULT_PROFILE_OFFLINE");
+    }
+
+    // 7. 单配置文件零退化快路（仅在无默认冲突、无绑定冲突、仅 1 个在线配置文件时走）
+    if (online.length === 1) {
+      return { action: "dispatch", host: online[0], rawTabId: parsedTab ? parsedTab.rawTabId : null, bindOnSuccess: true, usedComposite: false };
+    }
+
+    // 8. 多配置文件未消歧 → 立即失败关闭（0 帧下发），列出客观候选清单
+    return {
+      action: "error",
+      code: "PROFILE_AMBIGUOUS",
+      message:
+        `PROFILE_AMBIGUOUS: 当前有 ${online.length} 个 Chrome 配置文件同时在线，且未指定 profile 或默认配置文件，什么都没做（绝不猜测）。\n` +
+        `当前在线配置文件：\n${formatOnlineList(online, cpCfg)}\n` +
+        `请先根据用户明确意图或向用户确认目标配置文件，再在调用中传入 profile:"<profileId>"（或在扩展弹窗中设定默认配置文件）。`,
+    };
+  }
+
+  /** 按需等待目标配置文件上线/晋升（非阻塞事件唤醒，绝不替错误/未知 profile 空等 4s） */
+  async function waitForRoute(params, { noWait = false } = {}) {
+    let decision = resolveRoute(params);
+    if (decision.action !== "wait") return decision;
+    if (noWait) return { action: "error", code: "NOT_READY", message: notReadyMessage() };
+    const maxWait = decision.reason === "provisional" ? PROVISIONAL_SETTLE_MS : BRIDGE_GRACE_MS;
+    const deadline = Date.now() + maxWait;
+    return await new Promise((resolve) => {
+      let finished = false;
+      let timer = null;
+      const done = (d) => {
+        if (finished) return;
+        finished = true;
+        hostWaiters.delete(onWake);
+        if (timer) clearTimeout(timer);
+        resolve(d);
+      };
+      const checkNow = (timedOut = false) => {
+        const d = resolveRoute(params);
+        if (d.action !== "wait") return done(d);
+        if (timedOut || Date.now() >= deadline) {
+          // 超过宽限：若是 bare mock 只发了 hello(role:"host") 未发 hello(role:"extension")，兜底认作可用
+          if (hasOnlyProvisionalHosts()) {
+            const fallback = resolveRoute({ ...params, allowProvisionalFallback: true });
+            if (fallback.action !== "wait") return done(fallback);
+          }
+          if (d.wantId && activeHosts().length > 0) {
+            const cpCfg = currentChromeProfilesConfig();
+            const isDef = cpCfg.defaultId === d.wantId && !params.args?.profile && !params.envProfile && !params.boundProfile;
+            const prefix = isDef ? "DEFAULT_PROFILE_OFFLINE" : "PROFILE_OFFLINE";
+            const label = cpCfg.profiles[d.wantId]?.label || recentlyDisconnected.get(d.wantId)?.label || "";
+            const display = label && label !== d.wantId ? `「${label}」(${d.wantId})` : d.wantId;
+            return done({
+              action: "error",
+              code: prefix,
+              message:
+                `${prefix}: 目标 Chrome 配置文件 ${display} 当前不在线，已拒绝执行（绝不静默切换到其他账号/配置文件）。\n` +
+                `当前在线配置文件：\n${formatOnlineList(activeHosts(), cpCfg)}\n` +
+                `请向用户确认：重新打开该配置文件，或显式指定 profile 参数切换到其他在线配置文件。`,
+            });
+          }
+          return done({ action: "error", code: "NOT_READY", message: notReadyMessage() });
+        }
+      };
+      const onWake = () => checkNow(false);
+      hostWaiters.add(onWake);
+      timer = setTimeout(() => checkNow(true), Math.max(20, maxWait));
+      timer.unref?.();
+      checkNow(false);
+    });
+  }
+
+  function stripAndNormalizeOutgoingArgs(args, rawTabId) {
+    const out = args && typeof args === "object" && !Array.isArray(args) ? { ...args } : {};
+    delete out.profile;
+    if (rawTabId !== null && rawTabId !== undefined) out.tabId = rawTabId;
+    return out;
+  }
+
+  function decorateHostError(errMsg, host, cpCfg, multi) {
+    const raw = String(errMsg || "浏览器侧未知错误");
+    if (!multi || !host) return raw;
+    const pid = effectiveHostId(host);
+    const lbl = effectiveLabel(host, cpCfg);
+    const tag = lbl ? `${lbl} (${pid})` : pid;
+    if (raw.includes("凭据借出被拒")) {
+      return `[配置文件: ${tag}] ${raw}（请在「${lbl || pid}」对应的 Chrome 配置文件窗口中点击工具栏扩展图标 → 偏好 → 凭据借出）`;
+    }
+    if (raw.startsWith(`[配置文件:`) || raw.startsWith(`[profile `)) return raw;
+    return `[profile ${tag}] ${raw}`;
+  }
+
+  function buildStatusProfileEntry(h, cpCfg, res, { includeOpenHosts, qualify }) {
+    const pid = effectiveHostId(h);
+    const heldRaw = Array.isArray(res?.tabs) ? res.tabs : [];
+    const held = qualify ? heldRaw.map((t) => ({ ...t, tabId: qualifyTabId(pid, t.tabId), profileId: pid })) : heldRaw;
+    const otherRaw = Array.isArray(res?.otherSessions) ? res.otherSessions : [];
+    const otherSessions = qualify
+      ? otherRaw.map((o) => ({
+          ...o,
+          ...(typeof o.tabId === "number" ? { tabId: qualifyTabId(pid, o.tabId) } : {}),
+          ...(Array.isArray(o.tabIds) ? { tabIds: o.tabIds.map((id) => qualifyTabId(pid, id)) } : {}),
+        }))
+      : otherRaw;
+    const liveOpenHosts = Array.isArray(res?.openHosts) ? sanitizeOpenHosts(res.openHosts) : h.meta.openHosts || [];
+    const liveSessions =
+      res && Array.isArray(res.otherSessions)
+        ? (heldRaw.length > 0 ? 1 : 0) + otherRaw.length
+        : h.meta.activeSessions ?? 0;
+    return {
+      profileId: pid,
+      label: effectiveLabel(h, cpCfg),
+      note: effectiveNote(h, cpCfg),
+      isDefault: cpCfg.defaultId === pid,
+      legacy: !!h.legacy,
+      browser: h.meta.browser || "",
+      version: (typeof res?.version === "string" && res.version) || h.version || null,
+      extensionLoadedAt: formatBootedAt(h.bootedAt),
+      openTabCount: res?.openTabCount ?? h.meta.openTabCount ?? 0,
+      activeSessions: liveSessions,
+      heldTabs: held,
+      tabCount: held.length,
+      otherSessions,
+      cookieAsks: h.meta.cookieAsks ?? 0,
+      ...(includeOpenHosts ? { openHosts: liveOpenHosts } : {}),
+    };
+  }
+
+  function enrichSingleStatus(data, host, cpCfg, online) {
+    const pid = effectiveHostId(host);
+    const multi = online.length >= 2;
+    const includeOpenHosts = multi && cpCfg.shareHostHints !== false;
+    const defaultProfileId = cpCfg.defaultId;
+    const defaultOnline = !!(defaultProfileId && online.some((h) => effectiveHostId(h) === defaultProfileId));
+    const offlineDefault =
+      defaultProfileId && !defaultOnline
+        ? {
+            profileId: defaultProfileId,
+            label: cpCfg.profiles[defaultProfileId]?.label || "",
+            note: cpCfg.profiles[defaultProfileId]?.note || "",
+          }
+        : null;
+    const qualified = multi ? qualifyResultData(data, pid) : data;
+    const profiles = online.map((h) =>
+      buildStatusProfileEntry(h, cpCfg, h === host ? data : null, { includeOpenHosts, qualify: multi })
+    );
+    const fromPage = Array.isArray(qualified._fromPage) ? [...qualified._fromPage] : [];
+    if (includeOpenHosts) {
+      for (const k of ["profiles", "openHosts"]) if (!fromPage.includes(k)) fromPage.push(k);
+    }
+    return {
+      ...qualified,
+      ...(fromPage.length ? { _fromPage: fromPage } : {}),
+      defaultProfileId,
+      defaultOnline,
+      offlineDefault,
+      activeProfile: pid,
+      profiles,
+    };
+  }
+
+  function probeSingleHostStatus(host, sid, agent, timeoutMs) {
+    return new Promise((resolve) => {
+      if (!host?.conn || host.conn.destroyed) return resolve({ host, ok: false, data: null });
+      const inner = `s${++seq}`;
+      const cap = Math.min(Math.max(1000, timeoutMs || 5000), 5000);
+      const timer = setTimeout(() => {
+        pending.delete(inner);
+        resolve({ host, ok: false, data: null });
+      }, cap);
+      timer.unref?.();
+      pending.set(inner, {
+        resolve: (data) => resolve({ host, ok: true, data }),
+        reject: () => resolve({ host, ok: false, data: null }),
+        timer,
+        hostConn: host.conn,
+        profileId: effectiveHostId(host),
+        sid,
+        isStatus: true,
+        rawResult: true,
+      });
+      const frame = { type: "call", id: inner, tool: "status", args: {}, session: sid };
+      if (agent) frame.agent = agent;
+      if (!sendLine(host.conn, frame)) {
+        clearTimeout(timer);
+        pending.delete(inner);
+        resolve({ host, ok: false, data: null });
+      }
+    });
+  }
+
+  async function runAggregatedStatus({ hosts: list, cpCfg, sid, agent, boundProfile, timeoutMs }) {
+    const multi = list.length >= 2;
+    const includeOpenHosts = multi && cpCfg.shareHostHints !== false;
+    const defaultProfileId = cpCfg.defaultId;
+    const defaultOnline = !!(defaultProfileId && list.some((h) => effectiveHostId(h) === defaultProfileId));
+    const offlineDefault =
+      defaultProfileId && !defaultOnline
+        ? {
+            profileId: defaultProfileId,
+            label: cpCfg.profiles[defaultProfileId]?.label || "",
+            note: cpCfg.profiles[defaultProfileId]?.note || "",
+          }
+        : null;
+
+    const settled = await Promise.all(list.map((h) => probeSingleHostStatus(h, sid, agent, timeoutMs)));
+    const profiles = [];
+    const allHeld = [];
+    let totalOpenTabs = 0;
+    for (const { host, ok, data } of settled) {
+      const entry = buildStatusProfileEntry(host, cpCfg, ok ? data : null, { includeOpenHosts, qualify: multi });
+      profiles.push(entry);
+      totalOpenTabs += entry.openTabCount;
+      for (const t of entry.heldTabs) allHeld.push(t);
+    }
+    const activeProfile =
+      boundProfile && list.some((h) => effectiveHostId(h) === boundProfile)
+        ? boundProfile
+        : defaultOnline
+          ? defaultProfileId
+          : null;
+    const fromPage = ["tabs", "target"];
+    if (includeOpenHosts) fromPage.push("profiles", "openHosts");
+    const primary = settled.find((s) => s.ok && s.data)?.host || list[0] || null;
+    return {
+      version: primary?.version || toolLayerVersion() || null,
+      extensionLoadedAt: formatBootedAt(primary?.bootedAt),
+      connected: list.length > 0,
+      mode: multi ? "multi-profile" : "single-profile",
+      session: sid,
+      _fromPage: fromPage,
+      tabs: allHeld,
+      tabCount: allHeld.length,
+      target: allHeld.length === 1 ? allHeld[0] : null,
+      openTabCount: totalOpenTabs,
+      defaultProfileId,
+      defaultOnline,
+      offlineDefault,
+      activeProfile,
+      ...(boundProfile && !list.some((h) => effectiveHostId(h) === boundProfile) ? { boundProfileOffline: boundProfile } : {}),
+      profiles,
+    };
+  }
+
+  /**
+   * 实时探活旧 host（用于克隆 Chrome 配置文件目录导致的同 profileId 并发冲突）。
+   */
+  function probeHostAlive(entry) {
+    return new Promise((resolve) => {
+      if (!entry?.conn || entry.conn.destroyed) return resolve(false);
+      const pingId = `hp${++hostPingSeq}`;
+      const timer = setTimeout(() => {
+        hostPings.delete(pingId);
+        resolve(false);
+      }, HOST_PING_TIMEOUT_MS);
+      timer.unref?.();
+      hostPings.set(pingId, { conn: entry.conn, resolve, timer });
+      if (!sendLine(entry.conn, { type: "host-ping", id: pingId })) {
+        clearTimeout(timer);
+        hostPings.delete(pingId);
+        resolve(false);
+      }
+    });
+  }
+
+  function failCallsForHostConn(conn, why) {
+    for (const [id, p] of [...pending]) {
+      if (p.hostConn !== conn) continue;
+      pending.delete(id);
+      clearTimeout(p.timer);
+      p.reject(new Error(why));
+    }
+    for (const [inner, f] of [...forwarded]) {
+      if (f.hostConn !== conn) continue;
+      dropForwarded(inner);
+      sendLine(f.conn, { type: "result", id: f.origId, ok: false, error: why });
+    }
+    for (const [pingId, hp] of [...hostPings]) {
+      if (hp.conn !== conn) continue;
+      clearTimeout(hp.timer);
+      hostPings.delete(pingId);
+      hp.resolve(false);
+    }
+  }
+
+  function generateUniqueProfileId() {
+    const cpCfg = currentChromeProfilesConfig();
+    for (let i = 0; i < 16; i++) {
+      const cand = `p_${crypto.randomBytes(4).toString("hex")}`;
+      if (!hosts.has(cand) && !(cand in cpCfg.profiles)) return cand;
+    }
+    return `p_${crypto.randomBytes(6).toString("hex")}`;
+  }
+
+  async function installHostWithKey(entry, targetKey, { isLegacy = false, runtimeId = null } = {}) {
+    if (!entry || entry.conn.destroyed) return;
+    if (entry.provisionalTimer) {
+      clearTimeout(entry.provisionalTimer);
+      entry.provisionalTimer = null;
+    }
+    const prevKey = entry.key;
+    const existing = hosts.get(targetKey);
+    if (existing === entry) {
+      entry.provisional = false;
+      entry.legacy = isLegacy;
+      entry.profileId = targetKey;
+      if (runtimeId) entry.runtimeId = runtimeId;
+      recentlyDisconnected.delete(targetKey);
+      wakeHostWaiters();
+      scheduleClusterBroadcast();
+      return;
+    }
+
+    if (existing && existing !== entry) {
+      const sameRuntime = !!(existing.runtimeId && runtimeId && existing.runtimeId === runtimeId);
+      const canReplaceImmediately = isLegacy || sameRuntime || !existing.conn || existing.conn.destroyed;
+      if (!canReplaceImmediately) {
+        // 不同 runtimeId 且旧连接仍未断：发 300ms host-ping 鉴别是扩展重载残影还是双开克隆配置
+        if (hosts.get(prevKey) === entry) hosts.delete(prevKey);
+        entry.conflictChecking = true;
+        const alive = await probeHostAlive(existing);
+        entry.conflictChecking = false;
+        if (entry.conn.destroyed) return;
+        if (alive && hosts.get(targetKey) === existing && !existing.conn.destroyed) {
+          const suggestedId = generateUniqueProfileId();
+          sendLine(entry.conn, { type: "profile-id-conflict", profileId: targetKey, suggestedId });
+          // 保留在 hostByConn 等待新连接轮换后重发 hello，绝不踢掉旧连接
+          entry.provisional = true;
+          entry.profileId = null;
+          return;
+        }
+      }
+      // 旧连接已死、同 runtimeId 重连或旧 legacy 替换：先清旧账再干净替换
+      const oldConn = existing.conn;
+      if (hosts.get(targetKey) === existing) hosts.delete(targetKey);
+      hostByConn.delete(oldConn);
+      failCallsForHostConn(oldConn, `浏览器配置文件 ${targetKey} 正在重连，请重试`);
+      try {
+        if (oldConn && !oldConn.destroyed) oldConn.destroy();
+      } catch {}
+    }
+
+    if (prevKey && prevKey !== targetKey && hosts.get(prevKey) === entry) hosts.delete(prevKey);
+    entry.key = targetKey;
+    entry.profileId = targetKey;
+    entry.provisional = false;
+    entry.legacy = isLegacy;
+    if (runtimeId) entry.runtimeId = runtimeId;
+    recentlyDisconnected.delete(targetKey);
+    hosts.set(targetKey, entry);
+    wakeHostWaiters();
+    scheduleClusterBroadcast();
+  }
+
   /**
    * 从会话这条连接的握手走完了没有。becomePeer() 在 connect 时挂上自己的 shook()，
    * 没有从会话时恒为 false（这个函数只被 role==="peer" 那一支用到）。
@@ -442,7 +1330,7 @@ function createBridgeRuntime({
     if (role === "peer") return !!(upstream && !upstream.destroyed && peerShook());
     // CDP 模式的主：工具层在本进程里，桥接就是那个句柄
     if (CDP_MODE) return !!(role === "owner" && cdp && cdp.ready());
-    if (role === "owner") return !!(hostConn && !hostConn.destroyed);
+    if (role === "owner") return activeHosts({ includeProvisional: true }).length > 0;
     return false;
   }
 
@@ -487,6 +1375,14 @@ function createBridgeRuntime({
     if (!p) return false;
     pending.delete(msg.id);
     clearTimeout(p.timer);
+    if (msg.resolvedProfileId && p.sid && !p.isStatus) {
+      if (!localSessionBindings.has(p.sid) || p.bindOnSuccess) {
+        localSessionBindings.set(p.sid, msg.resolvedProfileId);
+      }
+      p.onProfile?.(msg.resolvedProfileId);
+    } else if (msg.resolvedProfileId) {
+      p.onProfile?.(msg.resolvedProfileId);
+    }
     if ("page" in msg) p.onPage?.(msg.page);
     if (msg.ok) p.resolve(msg.data);
     else p.reject(new Error(msg.error || "浏览器侧未知错误"));
@@ -733,7 +1629,7 @@ function createBridgeRuntime({
       try {
         if (role === "owner") {
           if (CDP_MODE) cdp && cdp.send(frame);
-          else sendLine(hostConn, frame);
+          else routeSessionControlFrame(sid, frame, { matchPrefix: false });
         } else if (upstream) {
           sendLine(upstream, frame); // 主那边原样转给扩展，同 session-end 那条路
         }
@@ -827,7 +1723,38 @@ function createBridgeRuntime({
    *
    * 代价只在超时这条路上付：正常调用一次探针都不发。
    */
-  async function timeoutError(tool, args, sid, timeoutMs, probe) {
+  function routeSessionControlFrame(sessionKey, frame, { matchPrefix = false } = {}) {
+    if (!sessionKey) return;
+    const targetPids = new Set();
+    const matchedSids = [];
+    for (const [sid, pidSet] of sessionProfiles) {
+      const hit = matchPrefix ? sid === sessionKey || sid.startsWith(`${sessionKey}::`) : sid === sessionKey;
+      if (!hit) continue;
+      matchedSids.push(sid);
+      for (const pid of pidSet) targetPids.add(pid);
+    }
+    if (targetPids.size > 0) {
+      for (const pid of targetPids) {
+        const h = hosts.get(pid);
+        if (h?.conn && !h.conn.destroyed) sendLine(h.conn, frame);
+      }
+    } else {
+      const online = activeHosts({ includeProvisional: true });
+      if (online.length === 1) sendLine(online[0].conn, frame);
+    }
+    if (frame.type === "session-end") {
+      for (const sid of matchedSids) {
+        sessionProfiles.delete(sid);
+        sessionBindings.delete(sid);
+        ownedNumericTabs.delete(sid);
+      }
+    }
+  }
+
+  /** 记录最近一次派发对应的 hostConn，供 abortOne() 先删 pending 后的 sendCancelFrame(id) 精准投递 */
+  const cancelTargets = new Map();
+
+  async function timeoutError(tool, args, sid, timeoutMs, probe, targetProfileId = null) {
     const base = `浏览器 ${timeoutMs}ms 未响应`;
     // 探针自己超时了就别再套娃：这一层只需要打上标记，让上面那层分得出
     // 「没回」和「回了但报错」——这两者结论完全不同
@@ -845,13 +1772,16 @@ function createBridgeRuntime({
       // 被下面归成 "error"——于是结论成了「扩展本身正常，只是探针自己报错了」，与事实正相反。
       if (!bridgeReady()) return "dead";
       try {
-        await callBrowser(t, a, sid, probeMs, { probe: false });
+        await callBrowser(t, a, sid, probeMs, {
+          probe: false,
+          ...(targetProfileId ? { profileHint: targetProfileId } : {}),
+        });
         return "ok";
       } catch (e) {
         return e && e.bridgeTimeout ? "dead" : "error";
       }
     };
-    const bridge = await ping("status", {});
+    const bridge = await ping("status", targetProfileId ? { profile: targetProfileId } : {});
     if (bridge === "dead") {
       return new Error(
         `${base}，扩展也不回应（${probeMs}ms 内连 status 都没回）。` +
@@ -902,56 +1832,181 @@ function createBridgeRuntime({
     args,
     sid = getSessionId(),
     timeoutMs = CALL_TIMEOUT_MS,
-    { probe = true, onDispatch = null, onPage = null, agent: agentOpt = undefined, batchHint = null } = {}
+    {
+      probe = true,
+      onDispatch = null,
+      onPage = null,
+      onProfile = null,
+      profileHint = undefined,
+      agent: agentOpt = undefined,
+      batchHint = null,
+    } = {}
   ) {
-    if (!(await waitForBridge())) throw new Error(notReadyMessage());
+    const callArgs =
+      profileHint && (!args || args.profile === undefined)
+        ? { ...(args && typeof args === "object" ? args : {}), profile: profileHint }
+        : args && typeof args === "object"
+          ? args
+          : {};
+
+    // CLI/headless 模式：不接受桌面多配置文件参数或复合 tabId，直接失败关闭
+    if (CDP_MODE) {
+      if (typeof callArgs.profile === "string" && callArgs.profile.trim()) {
+        throw new Error(
+          `CLI/headless 模式（STAGEFINCH_LAUNCH=1）不支持桌面多配置文件参数 profile=${JSON.stringify(callArgs.profile)}：` +
+            `CLI 模式请用 STAGEFINCH_PROFILE=<目录> 隔离独立浏览器，去掉 profile 参数后重试。`
+        );
+      }
+      const parsedCliTab = parseTabRef(callArgs.tabId);
+      if (parsedCliTab?.composite) {
+        throw new Error(
+          `CLI/headless 模式（STAGEFINCH_LAUNCH=1）不支持桌面复合 tabId（${JSON.stringify(callArgs.tabId)}）：` +
+            `请传本 CLI 浏览器返回的数字 tabId。`
+        );
+      }
+    }
+
+    // 等待角色定稿（刚启动时 role 可能是 null；peer 要等握手；CDP 要等浏览器启动）
+    if (CDP_MODE || role !== "owner") {
+      if (!(await waitForBridge())) {
+        // 桌面主：waitForBridge 返回 false 意味着当前没有任何 host，下面 waitForRoute 会给出精确报错
+        if (CDP_MODE || role !== "owner") throw new Error(notReadyMessage());
+      }
+    }
+
+    const agent = agentOpt !== undefined ? agentOpt : agentForFrame();
+    AGENT_SIDS.add(sid);
+    if (agent?.session) lastPushedTitle = agent.session;
+
+    // 桌面模式 Owner：走权威确定性路由（不盲等，精准识别多配置聚合 / 失败关闭 / 单配置快路）
+    if (!CDP_MODE && role === "owner") {
+      const boundLocal = localSessionBindings.get(sid) || null;
+      const decision = await waitForRoute(
+        {
+          tool,
+          args: callArgs,
+          sid,
+          envProfile: ENV_CHROME_PROFILE,
+          boundProfile: boundLocal,
+        },
+        { noWait: !probe }
+      );
+      if (decision.action === "error") throw new Error(decision.message);
+      if (decision.action === "status-aggregate") {
+        return await runAggregatedStatus({
+          hosts: decision.hosts,
+          cpCfg: decision.cpCfg,
+          sid,
+          agent,
+          boundProfile: decision.boundProfile,
+          timeoutMs,
+        });
+      }
+      const host = decision.host;
+      const pid = effectiveHostId(host);
+      const outArgs = stripAndNormalizeOutgoingArgs(callArgs, decision.rawTabId);
+      noteSessionProfile(sid, pid);
+      return await new Promise((resolve, reject) => {
+        const id = `c${++seq}`;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          cancelTargets.delete(id);
+          timeoutError(tool, callArgs, sid, timeoutMs, probe, pid).then(reject, reject);
+        }, timeoutMs);
+        pending.set(id, {
+          resolve,
+          reject,
+          timer,
+          onPage,
+          onProfile,
+          hostConn: host.conn,
+          profileId: pid,
+          sid,
+          isStatus: tool === "status",
+          bindOnSuccess: decision.bindOnSuccess,
+          rawTabId: decision.rawTabId,
+        });
+        cancelTargets.set(id, host.conn);
+        if (onDispatch)
+          onDispatch(id, () => {
+            clearTimeout(timer);
+            pending.delete(id);
+            reject(new Error(cancelledError));
+          });
+        const frame = {
+          type: "call",
+          id,
+          tool,
+          args: outArgs,
+          session: sid,
+          ...(batchHint && typeof batchHint === "object"
+            ? { batchHint: { stepIndex: batchHint.stepIndex, isLast: batchHint.isLast } }
+            : {}),
+        };
+        foregroundGuard().arm();
+        if (agent) frame.agent = agent;
+        if (!sendLine(host.conn, frame)) {
+          clearTimeout(timer);
+          pending.delete(id);
+          cancelTargets.delete(id);
+          reject(new Error(`PROFILE_OFFLINE: 写入配置文件 ${pid} 桥接失败`));
+        }
+      });
+    }
+
+    // CDP 模式 Owner 或 Peer 转发
     return new Promise((resolve, reject) => {
       const id = `c${++seq}`;
+      const boundLocal = localSessionBindings.get(sid) || null;
       const timer = setTimeout(() => {
         pending.delete(id);
-        // 分型要在报错**之前**做完，所以这里是异步的；两种结果都走 reject
-        timeoutError(tool, args, sid, timeoutMs, probe).then(reject, reject);
+        cancelTargets.delete(id);
+        const hintPid =
+          parseTabRef(callArgs?.tabId)?.profileId ||
+          (typeof callArgs?.profile === "string" ? callArgs.profile : null) ||
+          boundLocal ||
+          ENV_CHROME_PROFILE ||
+          null;
+        timeoutError(tool, callArgs, sid, timeoutMs, probe, hintPid).then(reject, reject);
       }, timeoutMs);
-      pending.set(id, { resolve, reject, timer, onPage });
-      // 登记给这一次 tools/call：收到 notifications/cancelled 时靠它当场把这条打回，
-      // 并往桥接另一头发一帧 cancel。**必须排在真正发出去之前**——batch 的第 n 步刚
-      // 建好 promise、还没写进 socket 的那一拍，取消照样得拦得住
+      pending.set(id, {
+        resolve,
+        reject,
+        timer,
+        onPage,
+        onProfile,
+        hostConn: role === "peer" ? upstream : null,
+        profileId: null,
+        sid,
+        isStatus: tool === "status",
+        bindOnSuccess: tool !== "status" && !parseTabRef(callArgs?.tabId)?.composite,
+      });
       if (onDispatch)
         onDispatch(id, () => {
           clearTimeout(timer);
           pending.delete(id);
           reject(new Error(cancelledError));
         });
-      // 一段证据都没有（客户端不报家门、ps 也不可用）就一个字段都不加：扩展那头
-      // 不用去分辨「有这个键但是 null」和「压根没这个键」
       const frame = {
         type: "call",
         id,
         tool,
-        args,
+        args: callArgs,
         session: sid,
         ...(batchHint && typeof batchHint === "object"
           ? { batchHint: { stepIndex: batchHint.stepIndex, isLast: batchHint.isLast } }
           : {}),
         ...(role === "peer"
-          ? { ttlMs: Math.min(maxForwardTtlMs, Math.max(FORWARD_TTL_MS, timeoutMs + 5000)) }
+          ? {
+              ttlMs: Math.min(maxForwardTtlMs, Math.max(FORWARD_TTL_MS, timeoutMs + 5000)),
+              ...(ENV_CHROME_PROFILE ? { envProfile: ENV_CHROME_PROFILE } : {}),
+              ...(boundLocal ? { boundProfile: boundLocal } : {}),
+            }
           : {}),
       };
-      // 前台归还的**动作因**。这里是两种模式唯一的下发咽喉，所以判据不挑工具：
-      // 记一笔「此刻用户在哪」，会不会真的还回去由结果因（foreground-restore）决定。
-      // 从会话不武装——它收不到结果因（那一帧只到主），主在代发那一处替它武装。
       if (role !== "peer") foregroundGuard().arm();
-      const agent = agentOpt !== undefined ? agentOpt : agentForFrame();
       if (agent) frame.agent = agent;
-      // 会话名后到的推送（agent-update）只面向发过 call 的 sid；这一帧已经带着当前
-      // 标题过去了，推送基线也同步到这里，免得 20s 后再推一帧一模一样的
-      AGENT_SIDS.add(sid);
-      if (agent?.session) lastPushedTitle = agent.session;
       if (CDP_MODE && role === "owner") {
-        // 工具层就在本进程里，"发一帧"只是一次函数调用；结果照样从 settle() 回来。
-        // 送不出去 = 脚下那条 CDP 连接刚断（waitForBridge 查过之后、发出去之前的
-        // 那一拍）。**不能装作发出去了**：那一帧没有任何东西会来结算它，调用方要
-        // 干等满 CALL_TIMEOUT_MS。当场打回，顺手把重新拉起叫起来，下一次调用就好了。
         if (!cdp.send(frame)) {
           clearTimeout(timer);
           pending.delete(id);
@@ -960,10 +2015,7 @@ function createBridgeRuntime({
         }
         return;
       }
-      const conn = role === "owner" ? hostConn : upstream;
-      // 从会话把它派生好的 sid 原样发给主，主再原样转给扩展（见下面 forwarded 那段）——
-      // 派生只在「收到 tools/call 的那个进程」里做一次，中间任何一跳都不许改写
-      if (!sendLine(conn, frame)) {
+      if (!sendLine(upstream, frame)) {
         clearTimeout(timer);
         pending.delete(id);
         reject(new Error("写入浏览器桥接失败"));
@@ -974,7 +2026,7 @@ function createBridgeRuntime({
   // ------------------------------------------------------------------ 主的职责
 
   function onIncoming(conn) {
-    let kind = null; // "host" | "peer"，由第一条 hello 决定
+    let kind = null; // "host" | "peer" | "diag"，由第一条 hello 决定
     let authed = false; // 第一行验过令牌之前，这条连接什么都干不了
     let rejecting = false; // 已经判了死刑，别再对同一条连接回第二遍
 
@@ -1000,11 +2052,54 @@ function createBridgeRuntime({
     sendLine(conn, { type: "challenge", v: 1, nonce: snonce });
 
     readLines(conn, (msg) => {
-      const asHost = () => {
+      const asHost = (helloMsg = null) => {
         if (kind) return;
-        if (hostConn && hostConn !== conn && !hostConn.destroyed) hostConn.destroy();
         kind = "host";
-        hostConn = conn;
+        const connId = ++hostConnSeq;
+        const provKey = `anon:${connId}`;
+        const entry = {
+          key: provKey,
+          profileId: null,
+          runtimeId: typeof helloMsg?.runtimeId === "string" && helloMsg.runtimeId ? helloMsg.runtimeId : null,
+          provisional: true,
+          provisionalTimer: null,
+          conflictChecking: false,
+          legacy: false,
+          conn,
+          connId,
+          pid: Number.isInteger(helloMsg?.pid) ? helloMsg.pid : null,
+          version: null,
+          bootedAt: null,
+          connectedAt: Date.now(),
+          meta: {
+            browser: "",
+            label: "",
+            note: "",
+            openTabCount: 0,
+            activeSessions: 0,
+            heldTabs: 0,
+            cookieAsks: 0,
+            openHosts: [],
+          },
+          lastExtHello: null,
+        };
+        hostByConn.set(conn, entry);
+        hosts.set(provKey, entry);
+        const initPid = typeof helloMsg?.profileId === "string" ? helloMsg.profileId.trim() : "";
+        if (initPid && CHROME_PROFILE_ID_RE.test(initPid)) {
+          installHostWithKey(entry, initPid, { isLegacy: false, runtimeId: entry.runtimeId }).catch(() => {});
+        } else {
+          // 兼容只发 hello(role:"host") 不发 hello(role:"extension") 的老客户端/裸测试桩：
+          // 超过短暂等待窗自动晋升 legacy（若随后真收到带 profileId 的 hello 仍可平滑升级）。
+          entry.provisionalTimer = setTimeout(() => {
+            entry.provisionalTimer = null;
+            if (entry.provisional && !entry.conn.destroyed && !entry.conflictChecking && hostByConn.get(conn) === entry) {
+              installHostWithKey(entry, "legacy", { isLegacy: true, runtimeId: null }).catch(() => {});
+            }
+          }, PROVISIONAL_SETTLE_MS);
+          entry.provisionalTimer.unref?.();
+          wakeHostWaiters();
+        }
       };
       const asPeer = () => {
         if (kind) return;
@@ -1013,31 +2108,17 @@ function createBridgeRuntime({
       };
 
       // ------------------------------------------------------------ 准入
-      //
-      // 这里以前有个「没打招呼也能认出来」的兜底：发 call 的当从会话，发别的当 host。
-      // 它的代价是**本机任何一个进程**连上来写一行 call 就能开车——那一行会被原样转给
-      // 扩展，在用户登录着的页面上执行。unix socket 认不出对端是谁，所以只能靠一个
-      // 它读不到就拿不到的东西：~/.agent-in-chrome/token（0600）。
-      //
-      // 第一行必须是带对令牌的 hello，别的一律断开。不接受「先干活再打招呼」，
-      // 因为那正是兜底出问题的形状。
       if (!authed) {
         if (rejecting) return; // 已经在断这条连接了，后面的行一概不看
-        const roleOk = msg.type === "hello" && (msg.role === "host" || msg.role === "peer");
+        const roleOk = msg.type === "hello" && (msg.role === "host" || msg.role === "peer" || msg.role === "diag");
         const cnonce = typeof msg.nonce === "string" ? msg.nonce : "";
-        // 新握手：对面拿令牌对「我出的题 + 它出的题」算 HMAC。令牌不上线，抢占者
-        // 就算把这一帧原样收走也复用不了（换一次握手就作废，见 token.mjs 的 handshakeProof）
         const byProof =
           !!cnonce &&
           typeof msg.proof === "string" &&
           timingSafeEqualStr(msg.proof, handshakeProof(authToken(), "client", snonce, cnonce));
-        // 老握手：第一行直接带明文令牌。主这一侧继续认，理由见 LEGACY_TOKEN_HELLO_OK
         const byToken = typeof msg.token === "string" && timingSafeEqualStr(msg.token, authToken());
         if (!roleOk || !(byProof || byToken)) {
           rejecting = true;
-          // end(data, cb) 而不是 write + destroy：destroy 会把还没写出去的字节丢掉，
-          // 那样对方看到的只是「连上就断」，查不出是令牌不对还是根本没连对地方。
-          // 回执冲干净、FIN 发完，再彻底关掉，免得对方赖着不走占着 fd。
           const line = JSON.stringify({ type: "error", code: "unauthorized", message: unauthorizedMessage(dataDirFor(SOCK)) }) + "\n";
           try {
             conn.end(line, () => conn.destroy());
@@ -1048,46 +2129,74 @@ function createBridgeRuntime({
         }
         authed = true;
         clearTimeout(deadline);
-        // 反向证明：让拨号方也能确认「对面确实握着同一份令牌」。
-        //
-        // 只做单向认证是不够的——抢占管道名的人虽然拿不到令牌，却仍然能对着连上来的
-        // host 回写任意帧，而 host 收到什么就 toChrome() 什么，那等于直接开车。
-        // 所以主也要证明自己：同一份令牌、反过来的方向、同样那两个随机数。
         sendLine(conn, { type: "welcome", proof: handshakeProof(authToken(), "server", snonce, cnonce) });
-        // 认下身份的仍然只有第一条 hello（asHost/asPeer 里的 kind 守卫没变），
-        // host 顶掉旧 host 的行为也照旧——但现在只有拿得出令牌的连接才配触发它，
-        // 否则谁都能连上来把真 host 踢下线。
-        if (msg.role === "host") asHost();
+
+        // 认证只读诊断通道（stagefinch check）：发一帧实时 cluster-state 即收尾关闭
+        if (msg.role === "diag") {
+          kind = "diag";
+          const snap = CDP_MODE
+            ? {
+                type: "cluster-state",
+                mode: "cli",
+                ownerPid: process.pid,
+                ownerVersion: version,
+                defaultProfileId: null,
+                defaultOnline: false,
+                offlineDefault: null,
+                shareHostHints: false,
+                profiles: [],
+              }
+            : buildClusterState();
+          try {
+            conn.end(JSON.stringify(snap) + "\n", () => conn.destroy());
+          } catch {
+            conn.destroy();
+          }
+          return;
+        }
+
+        if (msg.role === "host") asHost(msg);
         else asPeer();
-        // 从会话手里没有扩展的 hello（host 只连主），补发一帧给它，见 lastExtHello
         if (kind === "peer") {
           sendExtHello(conn);
-          // 版本感知的让位：连上来的从比本进程新时，把桥接端点交给它（判据见 maybeYieldTo）
+          if (!CDP_MODE) sendLine(conn, buildClusterState());
           maybeYieldTo(conn, msg.version);
         }
         return;
       }
 
       if (msg.type === "hello") {
-        // 扩展的 hello 会被 host 透传上来（role:"extension"）。身份早在第一行定死了；
-        // 这里只把它报的版本记下来——npm 和商店独立发布、商店审核要几天，版本长期
-        // 不一致是常态。不记的话，新 server 调旧扩展没有的工具只会得到一句通用错误，
-        // 模型以为「这个工具坏了」，接着去重试和绕路。
-        if (msg.role === "extension" && typeof msg.version === "string") {
-          extHelloVersion = msg.version;
-          onExtensionVersion?.(msg.version);
-        }
-        // host 会把最近一帧扩展 hello 补发给每个新连上的 agent（见 native-host/host.mjs），
-        // 所以晚启动的 server 也拿得到——以前这里只在「恰好赶上扩展重连」时才有值
-        if (msg.role === "extension" && typeof msg.bootedAt === "number") extBootedAt = msg.bootedAt;
-        // 从会话和扩展之间隔着主：它自己永远等不到这一帧。不转的话它的 browser_status
-        // 里扩展版本恒为「未知」，而同一份返回里 connected:true、工具全都正常——
-        // 排查桥接第一眼看的就是这两个字段，指错方向比不显示更贵
         if (msg.role === "extension") {
+          const entry = hostByConn.get(conn);
+          if (typeof msg.version === "string") {
+            extHelloVersion = msg.version;
+            if (entry) entry.version = msg.version;
+            onExtensionVersion?.(msg.version);
+          }
+          if (typeof msg.bootedAt === "number") {
+            extBootedAt = msg.bootedAt;
+            if (entry) entry.bootedAt = msg.bootedAt;
+          }
+          if (entry) {
+            if (typeof msg.runtimeId === "string" && msg.runtimeId) entry.runtimeId = msg.runtimeId;
+            if (msg.meta && typeof msg.meta === "object") mergeHostMeta(entry, msg.meta);
+            entry.lastExtHello = msg;
+            const rawPid = typeof msg.profileId === "string" ? msg.profileId.trim() : "";
+            if (rawPid && CHROME_PROFILE_ID_RE.test(rawPid)) {
+              installHostWithKey(entry, rawPid, { isLegacy: false, runtimeId: entry.runtimeId }).catch(() => {});
+            } else if (msg.provisional === true) {
+              // 冷启动异步读 storage.local 之前的占位 hello：保持 anon:<connId>，不晋升 legacy
+              wakeHostWaiters();
+            } else {
+              // 旧版扩展 / 兼容测试桩（不带 profileId 且非 provisional）：晋升为 legacy，只替换旧 legacy
+              installHostWithKey(entry, "legacy", { isLegacy: true, runtimeId: null }).catch(() => {});
+            }
+          }
           lastExtHello = msg;
           for (const c of peers) sendExtHello(c);
+          return;
         }
-        if (msg.role === "host") asHost();
+        if (msg.role === "host") asHost(msg);
         else if (msg.role === "peer") {
           asPeer();
           maybeYieldTo(conn, msg.version);
@@ -1095,37 +2204,61 @@ function createBridgeRuntime({
         return;
       }
 
-      // 从会话退出前的告别帧：原样转给扩展（CDP 模式下喂给本进程工具层）。
-      // 没有回执、尽力而为——真正的兜底是扩展侧的宽限期回收
+      if (kind === "host" && msg.type === "host-pong") {
+        const hp = hostPings.get(msg.id);
+        if (hp && hp.conn === conn) {
+          clearTimeout(hp.timer);
+          hostPings.delete(msg.id);
+          hp.resolve(true);
+        }
+        return;
+      }
+
+      if (kind === "host" && msg.type === "profile-state") {
+        const entry = hostByConn.get(conn);
+        if (entry) {
+          if (typeof msg.runtimeId === "string" && msg.runtimeId) entry.runtimeId = msg.runtimeId;
+          if (msg.meta && typeof msg.meta === "object") mergeHostMeta(entry, msg.meta);
+          const rawPid = typeof msg.profileId === "string" ? msg.profileId.trim() : "";
+          if (rawPid && CHROME_PROFILE_ID_RE.test(rawPid) && (entry.provisional || entry.profileId !== rawPid)) {
+            installHostWithKey(entry, rawPid, { isLegacy: false, runtimeId: entry.runtimeId }).catch(() => {});
+          } else {
+            scheduleClusterBroadcast();
+          }
+        }
+        return;
+      }
+
+      // 从会话退出前的告别帧：精准路由到该会话触碰过的配置文件（绝不乱发给其他配置文件）
       if (kind === "peer" && msg.type === "session-end") {
         const frame = { type: "session-end", session: msg.session };
         if (CDP_MODE) cdp && cdp.send(frame);
-        else sendLine(hostConn, frame);
+        else routeSessionControlFrame(String(msg.session || ""), frame, { matchPrefix: true });
         return;
       }
 
-      // 从会话的「会话名后到」推送：同 session-end，原样搬运、尽力而为。
-      // 身份必须是从会话自己拼的那份（它可能是另一家客户端），主只转发不改写
+      // 从会话的「会话名后到」推送：精准路由
       if (kind === "peer" && msg.type === "agent-update") {
         const frame = { type: "agent-update", session: msg.session, agent: msg.agent };
         if (CDP_MODE) cdp && cdp.send(frame);
-        else sendLine(hostConn, frame);
+        else routeSessionControlFrame(String(msg.session || ""), frame, { matchPrefix: false });
         return;
       }
 
-      // 从会话要取消一次代发中的调用。它手里只有**自己那一侧**的 id（origId），
-      // 主这边发给扩展用的是自己编的 inner——翻译只能在这里做。
-      // 找不到就静默丢弃（跑完了 / 连接换过了），取消本来就是尽力而为
+      // 从会话取消代发调用：精准打向当初派发的那条 hostConn
       if (kind === "peer" && msg.type === "cancel") {
         for (const [inner, f] of forwarded) {
           if (f.conn !== conn || f.origId !== msg.id) continue;
+          const targetHostConn = f.hostConn;
           dropForwarded(inner);
           const frame = { type: "cancel", id: inner };
           if (CDP_MODE) {
             try {
               cdp && cdp.send(frame);
             } catch {}
-          } else if (hostConn) sendLine(hostConn, frame);
+          } else if (targetHostConn && !targetHostConn.destroyed) {
+            sendLine(targetHostConn, frame);
+          }
           break;
         }
         return;
@@ -1133,64 +2266,194 @@ function createBridgeRuntime({
 
       // 从会话请求代发
       if (kind === "peer" && msg.type === "call") {
-        const inner = `f${++seq}`;
-        trackForwarded(inner, { conn, origId: msg.id }, msg.ttlMs);
-        // 必须原样带上发起方的 session，否则代发过去的调用会被当成主会话的，
-        // 两个会话就又抢到一起了。msg.session 是**从会话那一侧**按它自己的调用方
-        // 派生好的（sidFor），主这边只负责搬运，绝不能改写成自己的 sid。
-        const frame = { type: "call", id: inner, tool: msg.tool, args: msg.args, session: msg.session };
-        // 从会话的调用同样是一次下发，前台该武装（它自己不武装：foreground-restore
-        // 那一帧只回到主这一个进程，武装和确认必须落在同一个进程里）
-        foregroundGuard().arm();
-        // agent 身份同理：从会话可能是另一家客户端（主是 Claude Code、从是 Cursor），
-        // 这里漏传或者填成主自己的 AGENT_INFO，用户就会看到一整屏都是主的名字
-        if (msg.agent) frame.agent = msg.agent;
-        if (msg.batchHint && typeof msg.batchHint === "object") {
-          frame.batchHint = { stepIndex: msg.batchHint.stepIndex, isLast: msg.batchHint.isLast };
-        }
-        // CDP 模式下「主」不是转给 native host，而是喂给本进程里的工具层。
-        // 会话语义（谁占着哪张标签页、谁在忙）就是靠这条路保持全局唯一的一份的：
-        // 每个进程各跑一份 sw.js 的话，两个会话互相看不见对方占了什么。
-        // cdp.send 在脚下那条 CDP 连接没了的时候会打回 false（见 cdp/bridge.mjs 的 send）。
-        // 这一道是 F1 的正面：以前它恒为 true，于是**浏览器已经没了的主**照样把从会话的
-        // 调用喂进工具层，回给对方一句 isError 的「CDP 连接已关闭」——不是「没就绪」，
-        // 下面这段自愈（waitForBridge → recoverCdp → 重新拉起浏览器）一次都走不到，
-        // 从会话那边看到的就是「重试多少次文案一字不变」。
-        const trySend = () => (CDP_MODE ? !!(cdp && cdp.send(frame)) : sendLine(hostConn, frame));
-        if (!trySend()) {
-          // 主自己还没就绪就把从会话的调用当场打回，是**只有并发才显露**的一条：
-          // CDP 模式下主抢到 socket 之后才开始起浏览器（约 1~2s），而从会话早就连上来了
-          // ——它那边的 waitForBridge 只看得见「到主的连接是活的」，看不见主的浏览器还没起。
-          // 于是几个 MCP 进程同时冷启动时，主成功、从**全部**收到「浏览器还没就绪」。
-          // （实测 6 个进程同时起：1 成 5 败，而且不是等超时，是立刻回的。）
-          //
-          // 主给自己留了 BRIDGE_GRACE_MS 的宽限，就得同样给从会话留——它们等的是同一件事。
-          waitForBridge().then((ok) => {
-            if (!forwarded.has(inner)) return; // 连接已断，gone() 清过了
-            if (conn.destroyed) {
+        if (CDP_MODE) {
+          if (typeof msg.args?.profile === "string" && msg.args.profile.trim()) {
+            sendLine(conn, {
+              type: "result",
+              id: msg.id,
+              ok: false,
+              error:
+                `CLI/headless 模式（STAGEFINCH_LAUNCH=1）不支持桌面多配置文件参数 profile=${JSON.stringify(msg.args.profile)}：` +
+                `CLI 模式请用 STAGEFINCH_PROFILE=<目录> 隔离独立浏览器。`,
+            });
+            return;
+          }
+          const inner = `f${++seq}`;
+          trackForwarded(inner, { conn, origId: msg.id, hostConn: null, profileId: "cli", sid: msg.session, isStatus: msg.tool === "status" }, msg.ttlMs);
+          const frame = { type: "call", id: inner, tool: msg.tool, args: msg.args, session: msg.session };
+          foregroundGuard().arm();
+          if (msg.agent) frame.agent = msg.agent;
+          if (msg.batchHint && typeof msg.batchHint === "object") {
+            frame.batchHint = { stepIndex: msg.batchHint.stepIndex, isLast: msg.batchHint.isLast };
+          }
+          const trySend = () => !!(cdp && cdp.send(frame));
+          if (!trySend()) {
+            waitForBridge().then((ok) => {
+              if (!forwarded.has(inner)) return;
+              if (conn.destroyed) {
+                dropForwarded(inner);
+                return;
+              }
+              if (ok && trySend()) return;
               dropForwarded(inner);
-              return;
-            }
-            if (ok && trySend()) return;
-            dropForwarded(inner);
-            sendLine(conn, { type: "result", id: msg.id, ok: false, error: notReadyMessage() });
-          });
+              sendLine(conn, { type: "result", id: msg.id, ok: false, error: notReadyMessage() });
+            });
+          }
+          return;
         }
+
+        // 桌面模式：统一走 Owner 权威路由
+        (async () => {
+          const decision = await waitForRoute({
+            tool: msg.tool,
+            args: msg.args || {},
+            sid: msg.session,
+            envProfile: msg.envProfile || null,
+            boundProfile: msg.boundProfile || null,
+          });
+          if (conn.destroyed) return;
+          if (decision.action === "error") {
+            sendLine(conn, { type: "result", id: msg.id, ok: false, error: decision.message });
+            return;
+          }
+          if (decision.action === "status-aggregate") {
+            const data = await runAggregatedStatus({
+              hosts: decision.hosts,
+              cpCfg: decision.cpCfg,
+              sid: msg.session,
+              agent: msg.agent || null,
+              boundProfile: decision.boundProfile,
+              timeoutMs: msg.ttlMs || CALL_TIMEOUT_MS,
+            });
+            if (!conn.destroyed) sendLine(conn, { type: "result", id: msg.id, ok: true, data });
+            return;
+          }
+          const host = decision.host;
+          const pid = effectiveHostId(host);
+          const inner = `f${++seq}`;
+          trackForwarded(
+            inner,
+            {
+              conn,
+              origId: msg.id,
+              hostConn: host.conn,
+              profileId: pid,
+              sid: msg.session,
+              isStatus: msg.tool === "status",
+              bindOnSuccess: decision.bindOnSuccess,
+              rawTabId: decision.rawTabId,
+            },
+            msg.ttlMs
+          );
+          const outArgs = stripAndNormalizeOutgoingArgs(msg.args, decision.rawTabId);
+          noteSessionProfile(msg.session, pid);
+          const frame = { type: "call", id: inner, tool: msg.tool, args: outArgs, session: msg.session };
+          foregroundGuard().arm();
+          if (msg.agent) frame.agent = msg.agent;
+          if (msg.batchHint && typeof msg.batchHint === "object") {
+            frame.batchHint = { stepIndex: msg.batchHint.stepIndex, isLast: msg.batchHint.isLast };
+          }
+          if (!sendLine(host.conn, frame)) {
+            dropForwarded(inner);
+            sendLine(conn, { type: "result", id: msg.id, ok: false, error: `PROFILE_OFFLINE: 写入配置文件 ${pid} 桥接失败` });
+          }
+        })().catch((e) => {
+          if (!conn.destroyed) {
+            sendLine(conn, { type: "result", id: msg.id, ok: false, error: String(e?.message || e) });
+          }
+        });
         return;
       }
 
-      // 前台归还的**结果因**：扩展在 onCreated 里凭因果认领了一张我们这一下动作引出的
-      // 新页。host.mjs 的 toAgent 是泛型转发，这一帧不用它认识（那边零改动）。
+      // 前台归还的**结果因**（附带 profileId 供 FG_TRACE 溯源）
       if (msg.type === "foreground-restore") {
-        foregroundGuard().confirm(msg);
+        const entry = hostByConn.get(conn);
+        foregroundGuard().confirm(entry ? { ...msg, profileId: effectiveHostId(entry) } : msg);
         return;
       }
 
       if (msg.type === "result") {
+        const entry = hostByConn.get(conn);
+        const pid = effectiveHostId(entry);
+        const cpCfg = currentChromeProfilesConfig();
+        const online = activeHosts({ includeProvisional: true });
+        const multi = online.length >= 2;
+
         const f = dropForwarded(msg.id);
         if (f) {
-          // 代发的结果，换回对方的 id 送还
-          sendLine(f.conn, { ...msg, id: f.origId });
+          if (msg.ok) {
+            recordOwnedNumericTabs(f.sid, pid, msg.data, msg.page);
+            if (f.bindOnSuccess && f.sid && pid) sessionBindings.set(f.sid, pid);
+            let outData = msg.data;
+            if (f.isStatus && entry) outData = enrichSingleStatus(msg.data, entry, cpCfg, online);
+            else if (multi && pid) outData = qualifyResultData(msg.data, pid, f.rawTabId);
+            const outPage =
+              multi && pid && msg.page && typeof msg.page.tabId === "number"
+                ? { ...msg.page, tabId: qualifyTabId(pid, msg.page.tabId) }
+                : msg.page;
+            sendLine(f.conn, {
+              ...msg,
+              id: f.origId,
+              data: outData,
+              ...(outPage !== undefined ? { page: outPage } : {}),
+              ...(pid ? { resolvedProfileId: pid } : {}),
+            });
+          } else {
+            const errText = decorateHostError(msg.error, entry, cpCfg, multi);
+            const outPage =
+              multi && pid && msg.page && typeof msg.page.tabId === "number"
+                ? { ...msg.page, tabId: qualifyTabId(pid, msg.page.tabId) }
+                : msg.page;
+            sendLine(f.conn, {
+              ...msg,
+              id: f.origId,
+              error: errText,
+              ...(outPage !== undefined ? { page: outPage } : {}),
+              ...(pid ? { resolvedProfileId: pid } : {}),
+            });
+          }
+          return;
+        }
+
+        const p = pending.get(msg.id);
+        if (p) {
+          cancelTargets.delete(msg.id);
+          if (p.rawResult) {
+            settle(msg);
+            return;
+          }
+          if (msg.ok) {
+            recordOwnedNumericTabs(p.sid, pid, msg.data, msg.page);
+            if (p.bindOnSuccess && p.sid && pid) {
+              sessionBindings.set(p.sid, pid);
+              localSessionBindings.set(p.sid, pid);
+            }
+            let outData = msg.data;
+            if (p.isStatus && entry) outData = enrichSingleStatus(msg.data, entry, cpCfg, online);
+            else if (multi && pid) outData = qualifyResultData(msg.data, pid, p.rawTabId);
+            const outPage =
+              multi && pid && msg.page && typeof msg.page.tabId === "number"
+                ? { ...msg.page, tabId: qualifyTabId(pid, msg.page.tabId) }
+                : msg.page;
+            settle({
+              ...msg,
+              data: outData,
+              ...(outPage !== undefined ? { page: outPage } : {}),
+              ...(pid ? { resolvedProfileId: pid } : {}),
+            });
+          } else {
+            const errText = decorateHostError(msg.error, entry, cpCfg, multi);
+            const outPage =
+              multi && pid && msg.page && typeof msg.page.tabId === "number"
+                ? { ...msg.page, tabId: qualifyTabId(pid, msg.page.tabId) }
+                : msg.page;
+            settle({
+              ...msg,
+              error: errText,
+              ...(outPage !== undefined ? { page: outPage } : {}),
+              ...(pid ? { resolvedProfileId: pid } : {}),
+            });
+          }
           return;
         }
         settle(msg);
@@ -1198,14 +2461,33 @@ function createBridgeRuntime({
     }, () => !authed);
 
     const gone = () => {
-      if (kind === "host" && hostConn === conn) {
-        hostConn = null;
-        failAllPending("浏览器桥接中断");
-        // 代发中的也要给回执，别让从会话干等到超时
-        for (const [inner, f] of [...forwarded]) {
-          sendLine(f.conn, { type: "result", id: f.origId, ok: false, error: "浏览器桥接中断" });
-          dropForwarded(inner);
+      if (kind === "host") {
+        const entry = hostByConn.get(conn);
+        hostByConn.delete(conn);
+        let pid = null;
+        let lbl = "";
+        if (entry) {
+          if (entry.provisionalTimer) {
+            clearTimeout(entry.provisionalTimer);
+            entry.provisionalTimer = null;
+          }
+          pid = effectiveHostId(entry);
+          const cpCfg = currentChromeProfilesConfig();
+          lbl = effectiveLabel(entry, cpCfg);
+          if (hosts.get(entry.key) === entry) hosts.delete(entry.key);
+          if (pid && !entry.provisional) {
+            recentlyDisconnected.set(pid, { at: Date.now(), label: lbl });
+            const cutoff = Date.now() - RECENT_DISCONNECT_MS;
+            for (const [k, v] of recentlyDisconnected) if (v.at < cutoff) recentlyDisconnected.delete(k);
+          }
         }
+        const tag = lbl && pid && lbl !== pid ? `「${lbl}」(${pid})` : pid || "";
+        const why = tag
+          ? `PROFILE_OFFLINE: 配置文件 ${tag} 桥接中断（未自动切换到其他配置文件）`
+          : "浏览器桥接中断";
+        failCallsForHostConn(conn, why);
+        wakeHostWaiters();
+        scheduleClusterBroadcast();
       } else if (kind === "peer") {
         peers.delete(conn);
         for (const [inner, f] of [...forwarded]) if (f.conn === conn) dropForwarded(inner);
@@ -1333,6 +2615,18 @@ function createBridgeRuntime({
           onExtensionVersion?.(msg.version);
         }
         if (typeof msg.bootedAt === "number") extBootedAt = msg.bootedAt;
+        return;
+      }
+      if (msg.type === "cluster-state") {
+        latestClusterState = msg;
+        if (Array.isArray(msg.profiles) && msg.profiles.length > 0) {
+          const primary = msg.profiles.find((p) => p.isDefault) || msg.profiles[0];
+          if (primary?.version && !extHelloVersion) {
+            extHelloVersion = primary.version;
+            onExtensionVersion?.(primary.version);
+          }
+          if (typeof primary?.bootedAt === "number" && !extBootedAt) extBootedAt = primary.bootedAt;
+        }
         return;
       }
       // 主主动让位：它已经停了 listen、把手上在飞的调用排空了，端点这会儿是空的。
@@ -1508,11 +2802,25 @@ function createBridgeRuntime({
     sendLine(conn, { type: "yield", from: BRIDGE_VERSION, to: theirVersion, pid: process.pid });
     // 让那一帧冲出去再断连接：destroy() 会把还没写出去的字节丢掉
     await new Promise((r) => setTimeout(r, 30));
-    // ④ 交出去
-    try {
-      hostConn && hostConn.destroy();
-    } catch {}
-    hostConn = null;
+    // ④ 交出去：断掉全部已连的 Chrome 配置文件 host 与全部 peer，让它们 1s 内重连到新主
+    for (const h of hostByConn.values()) {
+      if (h.provisionalTimer) {
+        clearTimeout(h.provisionalTimer);
+        h.provisionalTimer = null;
+      }
+    }
+    for (const c of [...hostByConn.keys()]) {
+      try {
+        c.destroy();
+      } catch {}
+    }
+    hosts.clear();
+    hostByConn.clear();
+    for (const [pingId, hp] of [...hostPings]) {
+      clearTimeout(hp.timer);
+      hostPings.delete(pingId);
+      hp.resolve(false);
+    }
     for (const c of [...peers]) {
       try {
         c.destroy();
@@ -1520,6 +2828,7 @@ function createBridgeRuntime({
     }
     peers.clear();
     for (const [inner] of [...forwarded]) dropForwarded(inner);
+    cancelTargets.clear();
     failAllPending("桥接已让位给更新版本的会话，请重试");
     // ⑤ 自己转从
     rejoinAfterYield();
@@ -1661,10 +2970,46 @@ function createBridgeRuntime({
             // CLI 模式下 sw.js 就在本进程里，那一帧走 shim 的 connectNative 通道回来
             if (msg?.type === "foreground-restore") return void foregroundGuard().confirm(msg);
             if (msg?.type !== "result") return;
+            const enrichCliStatus = (data) => {
+              if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+              const held = Array.isArray(data.tabs) ? data.tabs : [];
+              const other = Array.isArray(data.otherSessions) ? data.otherSessions : [];
+              return {
+                ...data,
+                defaultProfileId: null,
+                defaultOnline: false,
+                offlineDefault: null,
+                activeProfile: "cli",
+                profiles: [
+                  {
+                    profileId: "cli",
+                    label: "CLI",
+                    note: "",
+                    isDefault: true,
+                    legacy: false,
+                    browser: cdp?.info?.kind || "Chrome",
+                    version: cdp?.version || version,
+                    extensionLoadedAt: formatBootedAt(processStartedAt),
+                    openTabCount: data.openTabCount ?? 0,
+                    activeSessions: (held.length > 0 ? 1 : 0) + other.length,
+                    heldTabs: held,
+                    tabCount: held.length,
+                    otherSessions: other,
+                    cookieAsks: 0,
+                  },
+                ],
+              };
+            };
             // 代发的结果要换回发起方的 id 送还，剩下的才是本进程自己的调用
             const f = dropForwarded(msg.id);
             if (f) {
-              sendLine(f.conn, { ...msg, id: f.origId });
+              const outData = msg.ok && f.isStatus ? enrichCliStatus(msg.data) : msg.data;
+              sendLine(f.conn, { ...msg, id: f.origId, data: outData });
+              return;
+            }
+            const p = pending.get(msg.id);
+            if (p && msg.ok && p.isStatus) {
+              settle({ ...msg, data: enrichCliStatus(msg.data) });
               return;
             }
             settle(msg);
@@ -1747,7 +3092,7 @@ function createBridgeRuntime({
     try {
       if (role === "owner") {
         if (CDP_MODE) cdp && cdp.send(frame);
-        else sendLine(hostConn, frame);
+        else routeSessionControlFrame(_sessionId, frame, { matchPrefix: true });
       } else if (upstream) {
         sendLine(upstream, frame);
       }
@@ -1870,8 +3215,26 @@ function createBridgeRuntime({
       } catch {}
       return;
     }
-    const conn = role === "owner" ? hostConn : upstream;
-    if (conn) sendLine(conn, frame);
+    if (role === "owner") {
+      const conn = cancelTargets.get(id) || pending.get(id)?.hostConn || null;
+      cancelTargets.delete(id);
+      if (conn && !conn.destroyed) sendLine(conn, frame);
+      return;
+    }
+    if (upstream) sendLine(upstream, frame);
+  }
+
+  function onConfigUpdated(nextCfg) {
+    if (nextCfg && typeof nextCfg === "object") {
+      cachedGoodCfg = nextCfg;
+      cachedCfgFp = null;
+    }
+    if (role === "owner" && !CDP_MODE) scheduleClusterBroadcast();
+  }
+
+  function boundProfileFor(sid) {
+    if (!sid) return null;
+    return sessionBindings.get(sid) || localSessionBindings.get(sid) || ENV_CHROME_PROFILE || null;
   }
 
   return {
@@ -1898,6 +3261,9 @@ function createBridgeRuntime({
     toolLayerUnknown,
     toolLayerBootedAt,
     versionMismatchNotice,
+    onConfigUpdated,
+    boundProfileFor,
+    getClusterState: () => (role === "owner" && !CDP_MODE ? buildClusterState() : latestClusterState),
     getClientInfo: () => CLIENT_INFO,
     setClientInfo: (ci) => {
       CLIENT_INFO = ci;

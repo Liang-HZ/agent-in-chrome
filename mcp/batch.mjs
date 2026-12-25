@@ -112,6 +112,7 @@ const NO_PLACEHOLDER_ARGS = new Map([
   ["revealSecrets", "凭据打码开关"],
   ["confirmSensitive", "敏感文件上传的放行开关"],
   ["takeover", "征用用户标签页的确认开关"],
+  ["profile", "目标 Chrome 配置文件路由选择"],
 ]);
 
 const TOOL_NO_PLACEHOLDER_ARGS = new Map([
@@ -359,10 +360,16 @@ function createBatchTool({ getByName, hasTool, isVisible, disabledHint, normaliz
       // 于是 status / tabs_list / new_tab / set_label / close_all 这些压根没有 tabId 的
       // 工具全被塞了一个，跟着进 trace，也违背了「批量里那一步和单独调用收到同样的 args」。
       const takesTabId = "tabId" in (spec.inputSchema?.properties || {});
-      const merged =
+      const takesProfile = "profile" in (spec.inputSchema?.properties || {});
+      let merged =
         takesTabId && args.tabId !== undefined && stepArgs.tabId === undefined
           ? { ...stepArgs, tabId: args.tabId }
           : stepArgs;
+      const effTabId = merged.tabId;
+      const hasCompositeTab = typeof effTabId === "string" && /^[a-z][a-z0-9_-]{1,31}:\d+$/.test(effTabId.trim());
+      if (takesProfile && args.profile !== undefined && merged.profile === undefined && !hasCompositeTab) {
+        merged = { ...merged, profile: args.profile };
+      }
       // 占位符的语法和引用方向在这里就查掉（写错的占位符不该等到点掉几步之后才发现）；
       // 取值只能放执行阶段——被引用的步骤此刻还没跑，值不存在
       checkPlaceholders(merged, i, name);
@@ -403,8 +410,15 @@ function createBatchTool({ getByName, hasTool, isVisible, disabledHint, normaliz
     for (let i = 0; i < plan.length; i++) {
       const { spec, args: a, name } = plan[i];
       try {
-        const data = await runTool(spec, resolvePlaceholders(a, i, results), {
+        const resolvedStepArgs = resolvePlaceholders(a, i, results);
+        const stepHasComposite =
+          typeof resolvedStepArgs?.tabId === "string" &&
+          /^[a-z][a-z0-9_-]{1,31}:\d+$/.test(resolvedStepArgs.tabId.trim());
+        const data = await runTool(spec, resolvedStepArgs, {
           ...ctx,
+          ...(args.profile !== undefined && resolvedStepArgs?.profile === undefined && !stepHasComposite
+            ? { batchProfile: args.profile }
+            : {}),
           batch: { of: batchId, index: i + 1, stepIndex: i, isLast: i === plan.length - 1 },
         });
         results.push({ step: i + 1, tool: name, ok: true, result: data });

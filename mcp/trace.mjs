@@ -495,7 +495,7 @@ export function createTrace({ sessionId, dir = defaultTraceDir(), enabled = true
    * 结一步。
    * @param page 该步执行时本会话接管的标签页（工具开工时刷新过），拿不到就 null
    */
-  function end(step, { ok, data, error, page } = {}) {
+  function end(step, { ok, data, error, page, profileId } = {}) {
     if (!step) return null;
     const rec = {
       n: step.n,
@@ -505,6 +505,7 @@ export function createTrace({ sessionId, dir = defaultTraceDir(), enabled = true
       // 收到什么记什么：没有 _meta 的调用就不该多出一个空字段
       ...(step.rpcMeta ? { rpcMeta: step.rpcMeta } : {}),
       ...(step.batchOf ? { batchOf: step.batchOf, stepIndex: step.stepIndex } : {}),
+      ...(profileId ? { profileId: String(profileId) } : {}),
       ok: !!ok,
       ms: Date.now() - step.t0,
       page: page || null,
@@ -593,6 +594,7 @@ export function createTrace({ sessionId, dir = defaultTraceDir(), enabled = true
           ...(s.rpcMeta ? { rpcMeta: s.rpcMeta } : {}),
           // 同理：「哪几步是一次 batch 展开的」只有横着比才看得出来
           ...(s.batchOf ? { batchOf: s.batchOf, stepIndex: s.stepIndex } : {}),
+          ...(s.profileId ? { profileId: s.profileId } : {}),
           ok: s.ok,
           ms: s.ms,
           url: s.page?.url ?? null,

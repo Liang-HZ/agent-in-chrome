@@ -152,11 +152,14 @@ process.stdin.on("data", (chunk) => {
     onFromExtension(msg);
   }
 });
+let stdinEnded = false;
 process.stdin.on("end", () => {
+  stdinEnded = true;
   log("扩展断开（SW 可能被回收），退出");
   process.exit(0);
 });
 process.stdin.on("error", (e) => {
+  stdinEnded = true;
   log("stdin 错误:", e.message);
   process.exit(0);
 });
@@ -243,6 +246,11 @@ const OUTBOUND_QUEUE_MAX = 64;
  * host 的命跨着两头（扩展活着它就在），所以这一帧存在这里，每有 agent 连上就补发一次。
  */
 let lastExtHello = null;
+/**
+ * 扩展最近一次推送的 profile-state 帧（标签/备注/标签页与会话计数/域名线索）。
+ * 与 lastExtHello 同样跨 agent 重启存活：新主连上时紧随 lastExtHello 补发一次。
+ */
+let lastProfileState = null;
 /**
  * 令牌被拒只往日志里记一次，见下面 data 处理。
  *
@@ -350,6 +358,12 @@ function connectSocket() {
     greeted = true;
     provedWith = snonce || null;
     const frame = { type: "hello", role: "host", pid: process.pid };
+    if (typeof lastExtHello?.profileId === "string" && lastExtHello.profileId) {
+      frame.profileId = lastExtHello.profileId;
+    }
+    if (typeof lastExtHello?.runtimeId === "string" && lastExtHello.runtimeId) {
+      frame.runtimeId = lastExtHello.runtimeId;
+    }
     if (snonce) {
       frame.nonce = cnonce;
       frame.proof = handshakeProof(authToken(), "client", snonce, cnonce);
@@ -360,13 +374,23 @@ function connectSocket() {
     // 万一它已经指向下一条连接，这一帧就会打到别人身上
     if (sock !== s) return;
     if (!toAgent(frame)) return;
-    // 认证之后才补发：认证前只允许一行 hello（见 server.mjs 的 onIncoming）
-    if (lastExtHello) toAgent(lastExtHello);
+    // 认证之后才补发：认证前只允许一行 hello（见 server.mjs 的 onIncoming）。
+    // 若握手期间队列里已经扣下了同源的扩展 hello / profile-state，顺手去重以免双发。
+    if (lastExtHello) {
+      outboundQueue = outboundQueue.filter((m) => !(m && m.type === "hello" && m.role === "extension"));
+      toAgent(lastExtHello);
+    }
+    if (lastProfileState) {
+      outboundQueue = outboundQueue.filter((m) => !(m && m.type === "profile-state"));
+      toAgent(lastProfileState);
+    }
     // unix 的老握手到这就定稿了：第一行是我们自己的 hello，后面随便发。
     // 管道/新握手不走这里——出站闸要等 welcome（对面先证明它握着同一份令牌）再开：
     // 在那之前把扩展的帧放出去，等于往一个还没验明正身的对端送料。
     if (LEGACY_TOKEN_HELLO_OK) {
       outboundReady = true;
+      lastDropWhy = null;
+      reconnectDelay = RECONNECT_MS;
       flushOutbound();
     }
   };
@@ -390,8 +414,6 @@ function connectSocket() {
     sockBuf = "";
     outboundReady = false; // 新连接，第一行还得是我们自己的 hello
     flushDropRepeats();
-    lastDropWhy = null;
-    reconnectDelay = RECONNECT_MS; // 连上了，退避从头算
     log("已连上 agent:", SOCK);
     notifyAgentLink(true);
     // 不再一连上就发令牌。等主出题；只有 unix socket 上才允许等不到就退回老握手
@@ -432,11 +454,25 @@ function connectSocket() {
         if (!verified) {
           impostor = true;
           drop("对面拿不出反向证明：占着这个端点的不是主（令牌没有发出去）");
+          continue;
         }
         // 双向都验完了，出站闸才开：这条连接从第一行起全是我们说了算的帧
         outboundReady = true;
+        lastDropWhy = null;
+        reconnectDelay = RECONNECT_MS;
         flushOutbound();
         continue;
+      }
+      // 主用于探测同 profileId 碰撞时的存活性探针：只要扩展 stdin 管道仍活着即立刻应答。
+      if (msg.type === "host-ping") {
+        if (!stdinEnded && sock === s && (!ENDPOINT_IS_PIPE || verified)) {
+          toAgent({ type: "host-pong", id: msg.id });
+        }
+        continue;
+      }
+      // 冲突通知：扩展侧即将轮换 profileId 并重发新 hello，清掉旧 profile-state 避免重放陈账
+      if (msg.type === "profile-id-conflict") {
+        lastProfileState = null;
       }
       // agent 侧不认我们的令牌。**只有老握手才可能走到这里**（新握手不发令牌，
       // 见上面 authWarned 的注释）——对面是旧版本的主。
@@ -524,8 +560,33 @@ function scheduleReconnect() {
 
 function onFromExtension(msg) {
   if (msg.type === "pong") return; // 保活回执，不用往上传
-  // 存一份，之后每个新连上来的 agent 都补发（见 lastExtHello）
-  if (msg.type === "hello" && msg.role === "extension") lastExtHello = msg;
+  // 存一份，之后每个新连上来的 agent 都补发（见 lastExtHello / lastProfileState）
+  if (msg.type === "hello" && msg.role === "extension") {
+    if (msg.provisional === true && !msg.profileId) {
+      if (!lastExtHello) lastExtHello = msg;
+    } else {
+      if (lastExtHello?.profileId && msg.profileId && lastExtHello.profileId !== msg.profileId) {
+        lastProfileState = null;
+      }
+      lastExtHello = msg;
+      // 若握手队列里正扣着一帧冷启动 provisional hello，就地替换成完整 hello
+      const pIdx = outboundQueue.findIndex((m) => m && m.type === "hello" && m.role === "extension" && m.provisional === true && !m.profileId);
+      if (pIdx >= 0) {
+        outboundQueue[pIdx] = msg;
+        return;
+      }
+    }
+  }
+  if (msg.type === "profile-state") {
+    lastProfileState = msg;
+    if (sock && !sock.destroyed && !outboundReady) {
+      const psIdx = outboundQueue.findIndex((m) => m && m.type === "profile-state");
+      if (psIdx >= 0) {
+        outboundQueue[psIdx] = msg;
+        return;
+      }
+    }
+  }
   // 配置读写在 host 本地办，不过桥：这是「弹窗 ↔ 磁盘」的事，跟 agent 在不在无关。
   // server 那边靠 fs.watch 感知落盘（见 mcp/config.mjs），不需要谁去通知它。
   if (msg.type === "config-get") {
@@ -538,18 +599,64 @@ function onFromExtension(msg) {
       // 读-改-写，只动弹窗递来的那几个键，文件里其他设置一个不碰。
       // 原文件损坏（value 为 null）时以默认值为底重建——弹窗改配置是用户的显式动作，
       // 「保住坏文件」在这里没有意义，但要在回执里说明白
-      const patch = msg.patch && typeof msg.patch === "object" ? msg.patch : {};
-      // patch 先过一遍校验再合并。不能靠 saveSync 兜底：它对无效值是「规范化回落」
-      // 不是拒绝——"上帝模式" 会被悄悄写成默认档落盘，弹窗还以为保存成功了
-      const probe = cfgMod.normalize({ tools: patch.tools || {} });
-      if (probe.value === null || probe.problems.length) {
-        toChrome({ type: "config-result", id: msg.id, ok: false, error: `无效设置：${probe.problems.join("；")}` });
+      const patch = msg.patch && typeof msg.patch === "object" && !Array.isArray(msg.patch) ? msg.patch : null;
+      if (!patch) {
+        toChrome({ type: "config-result", id: msg.id, ok: false, error: "无效设置：patch 得是对象" });
         return;
       }
       const cur = cfgMod.loadSync();
       const base = cur.value ?? cfgMod.defaults();
-      if (patch.tools && typeof patch.tools === "object") base.tools = { ...base.tools, ...patch.tools };
-      const clean = cfgMod.saveSync(base);
+      const next = JSON.parse(JSON.stringify(base));
+      for (const k of Object.keys(patch)) {
+        if (k === "tools") {
+          if (patch.tools === null || typeof patch.tools !== "object" || Array.isArray(patch.tools)) {
+            next.tools = patch.tools;
+          } else {
+            next.tools = { ...next.tools, ...patch.tools };
+          }
+        } else if (k === "chromeProfiles") {
+          const cp = patch.chromeProfiles;
+          if (cp === null || typeof cp !== "object" || Array.isArray(cp)) {
+            next.chromeProfiles = cp;
+          } else {
+            const curCp = next.chromeProfiles && typeof next.chromeProfiles === "object" ? next.chromeProfiles : cfgMod.defaults().chromeProfiles;
+            const mergedCp = {
+              ...curCp,
+              profiles: { ...(curCp.profiles && typeof curCp.profiles === "object" ? curCp.profiles : {}) },
+            };
+            for (const ck of Object.keys(cp)) {
+              if (ck === "profiles") {
+                const pMap = cp.profiles;
+                if (pMap === null || typeof pMap !== "object" || Array.isArray(pMap)) {
+                  mergedCp.profiles = pMap;
+                } else {
+                  for (const [pid, pval] of Object.entries(pMap)) {
+                    if (pval === null) {
+                      delete mergedCp.profiles[pid];
+                    } else if (pval && typeof pval === "object" && !Array.isArray(pval)) {
+                      mergedCp.profiles[pid] = { ...(mergedCp.profiles[pid] || {}), ...pval };
+                    } else {
+                      mergedCp.profiles[pid] = pval;
+                    }
+                  }
+                }
+              } else {
+                mergedCp[ck] = cp[ck];
+              }
+            }
+            next.chromeProfiles = mergedCp;
+          }
+        } else {
+          next[k] = patch[k];
+        }
+      }
+      // 合并后统一过 normalize 校验。不能靠 saveSync 兜底：对非法值与未知键必须明确拒收
+      const probe = cfgMod.normalize(next);
+      if (probe.value === null || probe.problems.length) {
+        toChrome({ type: "config-result", id: msg.id, ok: false, error: `无效设置：${probe.problems.join("；")}` });
+        return;
+      }
+      const clean = cfgMod.saveSync(probe.value);
       toChrome({ type: "config-result", id: msg.id, ok: true, value: clean, rebuilt: cur.source === "error" });
     } catch (e) {
       toChrome({ type: "config-result", id: msg.id, ok: false, error: String(e?.message || e) });
