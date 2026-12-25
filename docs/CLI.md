@@ -48,7 +48,7 @@ npx stagefinch cli-browser --stop
 | `STAGEFINCH_HEADLESS=0` | 有头跑，看得见 |
 | `STAGEFINCH_KEEP=1` | 会话结束不收浏览器，下次省掉冷启动（1~2s），页面和登录态都留着。**要 Node 22+**：它把 CDP 从管道切到端口，端口通道用的是 Node 的全局 `WebSocket`（18.20.8 / 20.19.0 实测都没有，Node 22 才无条件有）。老 Node 上设了它，第一次工具调用会被挡回一句「这条 CDP 通道要 Node 的全局 WebSocket」 |
 | `STAGEFINCH_BIN` | 指定浏览器二进制 |
-| `STAGEFINCH_PROFILE` | 换 profile 目录。**设了它就等于换了一个实例**：默认桥接 socket 会自动按 profile 错开，不必再设 `STAGEFINCH_SOCK` |
+| `STAGEFINCH_PROFILE` | **仅 CLI 模式**：换独立浏览器的 `--user-data-dir` 目录。**设了它就等于换了一个实例**，默认桥接 socket 会自动按 profile 错开，不必再设 `STAGEFINCH_SOCK`（注意区分桌面多配置客户端固定变量 `STAGEFINCH_CHROME_PROFILE`，后者用于桌面插件模式定向绑定某个已在线的 Chrome 配置文件，CLI 模式下勿混用） |
 | `STAGEFINCH_ARGS` | 追加启动参数（容器里常要 `--no-sandbox`） |
 | `STAGEFINCH_SOCK` | 显式指定桥接 socket 路径（正常不用：换了 `STAGEFINCH_PROFILE` 时默认 sock 自动跟着错开。要用时注意 unix socket 路径上限 104 字节） |
 | `STAGEFINCH_TIMEOUT_MS` | 工具调用超时 |
@@ -294,11 +294,10 @@ npm test
 - 在你的 agent 的 MCP 配置里给这个 server 带上 `STAGEFINCH_LAUNCH=1`，然后直接对
   agent 说「列一下我打开的标签页」，或跑 `/stagefinch`。能列出标签页就说明整条链路通了。
 
-桌面模式（扩展 + native messaging）那条链路与本模式无关，装完之后自检用：
+桌面模式（扩展 + native messaging，含多 Chrome 配置文件并发在线状态）自检用：
 
 ```bash
-npx stagefinch@latest install --check
+npx stagefinch check
 ```
 
-跑它之前要先完全退出你的 agent 客户端——桥接 socket 是单主的，agent 客户端开着时
-它占着通道，自检插不进去（会明确告诉你是这种情况，不会伪装成「装失败了」）。
+agent 正在运行时也可直接执行：`stagefinch check` 会通过令牌鉴权的只读 `role: "diag"` 通道查询桥接主节点，列出全部在线 Chrome 配置文件的名称/ID、默认配置在线状态与扩展版本一致性，并一并校验 `~/.stagefinch/config.json`。

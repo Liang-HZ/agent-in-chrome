@@ -22,7 +22,18 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import net from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { getToken, tokenPath, ensureDataDir, permStatus, bridgeEndpoint } from "../mcp/token.mjs";
+import {
+  getToken,
+  tokenPath,
+  ensureDataDir,
+  permStatus,
+  bridgeEndpoint,
+  dataDirFor,
+  handshakeNonce,
+  handshakeProof,
+  timingSafeEqualStr,
+} from "../mcp/token.mjs";
+import { loadSync as loadConfigSync } from "../mcp/config.mjs";
 import { readEnv } from "../mcp/env.mjs";
 import { runAgents, buildAgents, agentProblemCount, repointLegacyAgents } from "./agents.mjs";
 import { resolveExtKey } from "./pack-crx.mjs";
@@ -426,18 +437,239 @@ function legacyServerProcs({ procs, err }) {
   return procs.filter((p) => norm(p.cmd).includes("\\.agent-in-chrome\\agent-in-chrome\\server.mjs"));
 }
 
+/**
+ * 只读诊断握手（`role: "diag"`）：复用本机令牌的质询-应答协议，向运行中的桥接主节点
+ * 拉取一帧 `cluster-state` 后立刻关闭。不写盘、不注册会话、不打断任何进行中的工具调用；
+ * 面对尚不认识 `role: "diag"` 的旧版主节点（如 v0.64.0）或令牌缺失时平滑回落，绝不抛错。
+ */
+export function probeClusterState(endpoint, token, ms = 1500) {
+  if (!token) return Promise.resolve({ ok: false, reason: "no-token", state: null });
+  return new Promise((resolve) => {
+    let done = false;
+    let buf = "";
+    let snonce = null;
+    let sawChallenge = false;
+    const cnonce = handshakeNonce();
+    const c = net.connect(endpoint);
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      try {
+        c.destroy();
+      } catch {}
+      resolve(v);
+    };
+    const t = setTimeout(() => finish({ ok: false, reason: sawChallenge ? "unsupported" : "timeout", state: null }), ms);
+    t.unref?.();
+    c.setEncoding("utf8");
+
+    const handleLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "challenge" && typeof msg.nonce === "string" && msg.nonce && !sawChallenge) {
+        sawChallenge = true;
+        snonce = msg.nonce;
+        const proof = handshakeProof(token, "client", snonce, cnonce);
+        try {
+          c.write(JSON.stringify({ type: "hello", role: "diag", pid: process.pid, nonce: cnonce, proof }) + "\n");
+        } catch {
+          finish({ ok: false, reason: "write-failed", state: null });
+        }
+        return;
+      }
+      if (msg.type === "welcome") {
+        if (typeof msg.proof === "string" && snonce) {
+          const expected = handshakeProof(token, "server", snonce, cnonce);
+          if (!timingSafeEqualStr(msg.proof, expected)) {
+            finish({ ok: false, reason: "impostor", state: null });
+          }
+        }
+        return;
+      }
+      if (msg.type === "cluster-state") {
+        if (typeof msg.proof === "string" && snonce) {
+          const expected = handshakeProof(token, "server", snonce, cnonce);
+          if (!timingSafeEqualStr(msg.proof, expected)) {
+            finish({ ok: false, reason: "impostor", state: null });
+            return;
+          }
+        }
+        finish({ ok: true, reason: null, state: msg });
+        return;
+      }
+      if (msg.type === "error") {
+        finish({ ok: false, reason: msg.code || "unsupported", message: msg.message || "", state: null });
+      }
+    };
+
+    c.on("data", (d) => {
+      buf += d;
+      let idx;
+      while (!done && (idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        handleLine(line);
+      }
+    });
+    c.on("end", () => {
+      if (!done && buf.trim()) handleLine(buf);
+      finish({ ok: false, reason: sawChallenge ? "unsupported" : "closed", state: null });
+    });
+    c.on("error", () => finish({ ok: false, reason: "connect-error", state: null }));
+    c.on("close", () => finish({ ok: false, reason: sawChallenge ? "unsupported" : "closed", state: null }));
+  });
+}
+
+function readTokenReadOnly(sockPath) {
+  const dirs = [dataDirFor(sockPath)];
+  if (dirs[0] !== DATA_DIR) dirs.push(DATA_DIR);
+  for (const dir of dirs) {
+    try {
+      const tok = fs.readFileSync(tokenPath(dir), "utf8").trim();
+      if (tok) return tok;
+    } catch {}
+  }
+  return "";
+}
+
+/** 校验 ~/.stagefinch/config.json（纯只读，支持 STAGEFINCH_SOCK 对应的数据目录）。 */
+function checkConfig() {
+  const sock = readEnv("SOCK");
+  const primaryDir = sock ? dataDirFor(sock) : DATA_DIR;
+  const primaryFile = path.join(primaryDir, "config.json");
+  const fallbackFile = path.join(DATA_DIR, "config.json");
+  const cfgPath = fs.existsSync(primaryFile)
+    ? primaryFile
+    : primaryFile !== fallbackFile && fs.existsSync(fallbackFile)
+      ? fallbackFile
+      : primaryFile;
+  const r = loadConfigSync(cfgPath);
+  if (r.source === "error" || r.value === null) {
+    bad(`配置文件无效（${cfgPath}，启动时将失败关闭）：${(r.problems || []).join("；")}`);
+    return { loaded: r, cfgPath };
+  }
+  if (r.source === "default") {
+    skip(`配置文件尚未创建（${cfgPath}，使用默认：工具档位 full · 默认配置未指定 · 已开域名线索开启）`);
+    return { loaded: r, cfgPath };
+  }
+  const tier = r.value.tools?.profile || "full";
+  const cp = r.value.chromeProfiles;
+  const defaultId = cp?.defaultId || null;
+  const defaultLabel = defaultId && cp?.profiles?.[defaultId]?.label ? cp.profiles[defaultId].label : null;
+  const shareHostHints = cp ? cp.shareHostHints !== false : true;
+  const namedCount =
+    cp?.profiles && typeof cp.profiles === "object"
+      ? Object.values(cp.profiles).filter((v) => v && (v.label || v.note)).length
+      : 0;
+  const parts = [
+    `工具档位 ${tier}`,
+    `默认配置 ${defaultId ? (defaultLabel ? `${defaultLabel} (${defaultId})` : defaultId) : "未指定"}`,
+    `已开域名线索 ${shareHostHints ? "开启" : "已关闭"}`,
+  ];
+  if (namedCount > 0) parts.push(`已命名 ${namedCount} 个配置`);
+  if (r.problems?.length) {
+    warn(`配置文件已加载（${cfgPath}：${parts.join(" · ")}），但存在非致命问题：${r.problems.join("；")}`);
+  } else {
+    ok(`配置文件正常（${cfgPath}：${parts.join(" · ")}）`);
+  }
+  return { loaded: r, cfgPath };
+}
+
 /** 桥接端点现在什么状态。install 与 --check 共用一套判定，免得两边说法不一致。 */
-async function bridgeState() {
-  const endpoint = bridgeEndpoint(path.join(DATA_DIR, "bridge.sock"));
+async function bridgeState({ inspectCluster = false } = {}) {
+  const sock = readEnv("SOCK") || path.join(DATA_DIR, "bridge.sock");
+  const endpoint = bridgeEndpoint(sock);
   const owner = await probeBridgeOwner(endpoint);
+  let cluster = null;
+  if (owner === "modern" && inspectCluster) {
+    cluster = await probeClusterState(endpoint, readTokenReadOnly(sock));
+  }
   // 只有出问题时才去翻进程表：那一趟在 Windows 上要起 PowerShell，不便宜
-  return { endpoint, owner, stale: owner === "legacy" ? serverProcs(procSnapshot()) : null };
+  return { sock, endpoint, owner, cluster, stale: owner === "legacy" ? serverProcs(procSnapshot()) : null };
 }
 
 /** 把 bridgeState 的结果说成人话。 */
-function reportBridge({ owner, stale }) {
+function reportBridge({ owner, cluster, stale }, cfgInfo = null) {
   if (owner === "free") return skip("未建立 —— agent 没在跑，或 MCP server 没起来");
-  if (owner === "modern") return ok("已建立，且对面走的是本版握手（agent 侧的 MCP server 在跑）");
+  if (owner === "modern") {
+    if (cluster?.ok && cluster.state) {
+      const st = cluster.state;
+      const pidText = st.ownerPid != null ? `owner pid ${st.ownerPid}` : "owner 在线";
+      const verText = st.ownerVersion ? ` · v${st.ownerVersion}` : "";
+      ok(`已建立，本版握手（${pidText}${verText}）`);
+
+      const list = Array.isArray(st.profiles) ? st.profiles : [];
+      const cfgProfiles = cfgInfo?.loaded?.value?.chromeProfiles?.profiles || {};
+      const defaultId = st.defaultProfileId ?? null;
+      if (defaultId) {
+        const hitOnline = list.find((p) => (p.profileId || p.id) === defaultId);
+        const defLabel =
+          hitOnline?.label || st.offlineDefault?.label || cfgProfiles[defaultId]?.label || null;
+        const defName = defLabel ? `${defLabel} (${defaultId})` : defaultId;
+        if (st.defaultOnline) {
+          ok(`默认配置文件：${defName} [在线]`);
+        } else {
+          warn(
+            `默认配置文件：${defName} [当前离线] —— 严格失败关闭：恢复在线或更改默认前，未显式指定配置的工具调用将被拒绝`
+          );
+        }
+      } else {
+        skip("默认配置文件：未指定（单配置在线自动直连；2 个及以上需显式指定或在弹窗设为默认）");
+      }
+
+      if (list.length === 0) {
+        skip("在线 Chrome 配置文件：0 个（打开已安装 Stagefinch 扩展的 Chrome 窗口后自动接入）");
+      } else {
+        ok(`在线 Chrome 配置文件：${list.length} 个`);
+        const distinctVers = new Set(list.map((p) => p.version || p.extensionVersion).filter(Boolean));
+        for (const p of list) {
+          const pid = p.profileId || p.id || "(未知)";
+          const name = p.label ? `${p.label} (${pid})` : `未命名 (${pid})`;
+          const isDef = !!(p.isDefault || (defaultId && pid === defaultId));
+          const ver = p.version || p.extensionVersion || null;
+          const sessCount = Number(p.activeSessions ?? p.sessions ?? 0) || 0;
+          const tabCount = p.openTabCount ?? p.tabs ?? null;
+          const parts = [];
+          if (isDef) parts.push("[默认]");
+          if (p.browser) parts.push(p.browser);
+          parts.push(ver ? `ext v${ver}` : "ext 版本未知");
+          parts.push(sessCount > 0 ? `${sessCount} 个活跃会话` : "空闲");
+          if (tabCount != null) parts.push(`${tabCount} 页`);
+          if (p.note) parts.push(`备注：${p.note}`);
+
+          const ownerMismatch = !!(ver && st.ownerVersion && ver !== st.ownerVersion);
+          const siblingMismatch = !!(ver && distinctVers.size > 1);
+          if (ownerMismatch || siblingMismatch) {
+            const why = ownerMismatch
+              ? `版本与 MCP server v${st.ownerVersion} 不一致`
+              : "与其他在线配置文件扩展版本不一致";
+            warn(`  ${name} · ${parts.join(" · ")}（${why}）`);
+          } else {
+            console.log(`    · ${name} · ${parts.join(" · ")}`);
+          }
+        }
+      }
+      return;
+    }
+    if (cluster?.reason === "impostor") {
+      return bad("桥接端点反向证明未通过：占着端点的进程拿不出本机令牌");
+    }
+    ok("已建立，且对面走的是本版握手（agent 侧的 MCP server 在跑）");
+    if (cluster && cluster.reason === "no-token") {
+      skip("未找到本地桥接令牌，跳过在线配置文件集群探测");
+    } else if (cluster && !cluster.ok) {
+      skip("主节点未返回多配置集群快照（可能仍是旧版 MCP server，重连 MCP 后可查看全部在线配置文件）");
+    }
+    return;
+  }
 
   const hasPids = !!stale && stale.kind === "found" && stale.procs.length > 0;
   const who =
@@ -1401,16 +1633,19 @@ function extVersion() {
 }
 
 /**
- * 扩展是否已被某个 profile 装载。
+ * 扩展是否已被 Chrome 配置目录装载（枚举全部已装载的 profile 目录，不再在第一个命中处短路）。
  * 两种安装方式落在完全不同的地方，只查一处会误报：
  *   - 打包安装（CRX/商店）→ <Profile>/Extensions/<ID>/ 目录
  *   - 加载已解压        → <Profile>/Secure Preferences 里的 extensions.settings 条目
- * 商店版与本地版同时存在时优先汇报商店版，并标出 unpackedAlso 提醒移除旧开发版。
+ * 返回值保持原有顶层字段（profile / how / store / id / unpackedAlso / unpackedProfile）兼容，
+ * 并附带全部命中目录列表 `profiles` 与同时存在本地开发版的目录列表 `unpackedProfiles`。
  */
-function extensionLoadedIn() {
-  if (!fs.existsSync(CHROME_BASE)) return null;
+export function extensionLoadedIn(chromeBase = CHROME_BASE) {
+  if (!fs.existsSync(chromeBase)) return null;
   let storeHit = null;
   let devHit = null;
+  const profiles = [];
+  const unpackedProfiles = [];
   const hasRealVersionDir = (extDir) => {
     try {
       return fs.existsSync(extDir) && fs.readdirSync(extDir).some((n) => !n.startsWith("."));
@@ -1418,16 +1653,23 @@ function extensionLoadedIn() {
       return false;
     }
   };
-  for (const p of fs.readdirSync(CHROME_BASE)) {
-    const dir = path.join(CHROME_BASE, p);
+  const entries = fs.readdirSync(chromeBase).sort((a, b) => {
+    if (a === "Default") return -1;
+    if (b === "Default") return 1;
+    return a.localeCompare(b);
+  });
+  for (const p of entries) {
+    const dir = path.join(chromeBase, p);
     if (!fs.existsSync(path.join(dir, "Preferences")) && !fs.existsSync(path.join(dir, "Secure Preferences")))
       continue;
+    let pStore = null;
+    let pDev = null;
     // 遍历全部已知 ID：商店版的 ID 和开发版不同，只查开发版 ID 会对着
     // 明晃晃挂在工具栏上的商店版扩展报「尚未装载」
     for (const id of EXT_IDS) {
       if (hasRealVersionDir(path.join(dir, "Extensions", id))) {
-        if (id === STORE_ID) storeHit ||= { profile: p, how: "Chrome 应用商店", store: true, id };
-        else devHit ||= { profile: p, how: "打包安装", store: false, id };
+        if (id === STORE_ID) pStore ||= { profile: p, how: "Chrome 应用商店", store: true, id };
+        else pDev ||= { profile: p, how: "打包安装", store: false, id };
       }
     }
     for (const f of ["Secure Preferences", "Preferences"]) {
@@ -1439,15 +1681,45 @@ function extensionLoadedIn() {
           const s = settings?.[id];
           // Chrome 卸载扩展后有时会在 Secure Preferences 里留一个空对象 {} 残壳，不算已装载
           if (!s || (s.location == null && !s.path && !s.manifest)) continue;
-          if (id === STORE_ID) storeHit ||= { profile: p, how: "Chrome 应用商店", store: true, id };
-          else devHit ||= { profile: p, how: s.location === 4 ? "加载已解压" : `location=${s.location}`, store: false, id };
+          if (id === STORE_ID) pStore ||= { profile: p, how: "Chrome 应用商店", store: true, id };
+          else pDev ||= { profile: p, how: s.location === 4 ? "加载已解压" : `location=${s.location}`, store: false, id };
         }
       } catch {}
     }
+    if (pStore) {
+      storeHit ||= pStore;
+      profiles.push({ ...pStore, unpackedAlso: !!pDev });
+    } else if (pDev) {
+      profiles.push({ ...pDev, unpackedAlso: false });
+    }
+    if (pDev) {
+      devHit ||= pDev;
+      unpackedProfiles.push(p);
+    }
   }
-  if (storeHit) return { ...storeHit, unpackedAlso: !!devHit, unpackedProfile: devHit?.profile || null };
-  if (devHit) return { ...devHit, unpackedAlso: false, unpackedProfile: null };
+  if (storeHit) {
+    return {
+      ...storeHit,
+      unpackedAlso: unpackedProfiles.length > 0,
+      unpackedProfile: devHit?.profile || null,
+      unpackedProfiles,
+      profiles,
+    };
+  }
+  if (devHit) {
+    return {
+      ...devHit,
+      unpackedAlso: false,
+      unpackedProfile: null,
+      unpackedProfiles: [],
+      profiles,
+    };
+  }
   return null;
+}
+
+function formatLoadedProfiles(list) {
+  return list.map((x) => `${x.profile} [${x.how}]`).join("、");
 }
 
 function doCrx() {
@@ -2470,13 +2742,23 @@ export async function run(mode, opts = {}) {
   if (!WITH_CRX && MODE === "install") {
     const hit = extensionLoadedIn();
     if (hit?.store) {
-      ok(`Chrome 已装载商店版扩展（${hit.profile}）`);
+      const where =
+        hit.profiles.length > 1
+          ? `${hit.profiles.length} 个配置目录：${formatLoadedProfiles(hit.profiles)}`
+          : hit.profile;
+      ok(`Chrome 已装载商店版扩展（${where}）`);
       if (hit.unpackedAlso)
-        warn(`检测到本地开发版扩展同时存在（${hit.unpackedProfile}），建议去 chrome://extensions 移除本地开发版避免重复`);
+        warn(
+          `检测到本地开发版扩展同时存在（${hit.unpackedProfiles.join("、")}），建议去 chrome://extensions 移除本地开发版避免重复`
+        );
     } else if (hit) {
+      const where =
+        hit.profiles.length > 1
+          ? `${hit.profiles.length} 个配置目录：${formatLoadedProfiles(hit.profiles)}`
+          : `${hit.profile}，${hit.how}`;
       STORE_URL
-        ? warn(`Chrome 当前装载的是本地版（${hit.profile}，${hit.how}），建议改用 Chrome 应用商店版（自动更新）：${STORE_URL}`)
-        : ok(`Chrome 已装载（${hit.profile}，${hit.how}）`);
+        ? warn(`Chrome 当前装载的是本地版（${where}），建议改用 Chrome 应用商店版（自动更新）：${STORE_URL}`)
+        : ok(`Chrome 已装载（${where}）`);
     } else if (STORE_URL) {
       skip(`Chrome 尚未装载扩展 — 打开 Chrome 应用商店一键添加：${STORE_URL}`);
     } else {
@@ -2485,9 +2767,15 @@ export async function run(mode, opts = {}) {
   } else if (!WITH_CRX && MODE === "check") {
     const hit = extensionLoadedIn();
     if (hit) {
-      ok(`Chrome 已装载（${hit.profile}，${hit.how}）`);
+      const where =
+        hit.profiles.length > 1
+          ? `${hit.profiles.length} 个配置目录：${formatLoadedProfiles(hit.profiles)}`
+          : `${hit.profile}，${hit.how}`;
+      ok(`Chrome 已装载（${where}）`);
       if (hit.unpackedAlso)
-        warn(`检测到本地开发版扩展同时存在（${hit.unpackedProfile}），建议去 chrome://extensions 移除本地开发版避免重复`);
+        warn(
+          `检测到本地开发版扩展同时存在（${hit.unpackedProfiles.join("、")}），建议去 chrome://extensions 移除本地开发版避免重复`
+        );
     } else {
       bad(
         STORE_URL
@@ -2557,8 +2845,9 @@ export async function run(mode, opts = {}) {
     doLeftovers();
   }
   if (MODE === "check") {
-    console.log("\n\x1b[1m6. 桥接通道\x1b[0m");
-    reportBridge(await bridgeState());
+    console.log("\n\x1b[1m6. 桥接通道与多配置状态\x1b[0m");
+    const cfgInfo = step("配置文件", checkConfig);
+    reportBridge(await bridgeState({ inspectCluster: true }), cfgInfo);
   }
   if (MODE === "install") {
     // 装完探一眼端点。「装的时候恰好有旧版 server 占着主」是这次升级最容易踩的坑，
@@ -2610,9 +2899,13 @@ function printOutro(agentResult) {
   这条路要重启（Chrome 只在启动时扫 External Extensions 目录）。
   Chrome 可能弹一个「已添加新扩展程序」的气泡，点启用即可。`;
     } else if (STORE_URL && loaded?.store) {
-      steps = `  \x1b[32m✓ Chrome 应用商店版扩展已就位\x1b[0m（${loaded.profile}），不用重启 Chrome。${
+      const where =
+        loaded.profiles.length > 1
+          ? `${loaded.profiles.length} 个配置目录：${formatLoadedProfiles(loaded.profiles)}`
+          : loaded.profile;
+      steps = `  \x1b[32m✓ Chrome 应用商店版扩展已就位\x1b[0m（${where}），不用重启 Chrome。${
         loaded.unpackedAlso
-          ? `\n  \x1b[33m!\x1b[0m 检测到本地加载版仍在（${loaded.unpackedProfile}），建议到 chrome://extensions 移除旧的本地版。`
+          ? `\n  \x1b[33m!\x1b[0m 检测到本地加载版仍在（${loaded.unpackedProfiles.join("、")}），建议到 chrome://extensions 移除旧的本地版。`
           : ""
       }`;
     } else if (STORE_URL) {
@@ -2654,11 +2947,10 @@ ${steps}
 \x1b[1m然后直接在 agent 里验：\x1b[0m说「列一下我打开的标签页」，或跑 /stagefinch。
 能列出你真实的标签页，就说明整条链路通了。
 
-要是不通，\x1b[33m先退出 agent\x1b[0m，再跑这条逐项自检看卡在哪：
+要是不通，随时跑这条逐项自检看卡在哪（agent 运行中也可直接查桥接主节点与在线配置文件）：
   npx ${PKG_NAME}@latest check
 
-（桥接 socket 是单主的：agent 开着的时候它占着通道，自检插不进去。
- 所以自检要在 agent 关闭时跑。装不上、连不通的完整排查步骤在 /install-stagefinch 里。）
+（装不上、连不通的完整排查步骤在 /install-stagefinch 里。）
 `);
   } else if (MODE === "check") {
     console.log("\n上面有 ✗ 的项就是没装好的地方。全绿仍连不上：点扩展图标看弹窗里的断开原因，或点「重连」（不用重启 Chrome）。\n");

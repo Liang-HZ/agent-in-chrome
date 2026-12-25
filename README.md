@@ -88,7 +88,7 @@ npx stagefinch uninstall          # 卸载，全部可逆
 打开我已登录的后台管理页，帮我核对今天的新增数据并整理成表格
 ```
 
-点扩展图标看弹窗顶部显示**已连接**即表示桥接就绪；如果还不通，退出 agent 后跑 `npx stagefinch check`，每条 ✗ 都自带下一步修复命令。
+点扩展图标看弹窗顶部显示**已连接**即表示桥接就绪；如果还不通，随时跑 `npx stagefinch check`（agent 运行中也能直接查桥接与在线配置文件状态），每条 ✗ 都自带下一步修复命令。
 
 <details>
 <summary>各 agent 的 MCP 配置细节见 <a href="docs/AGENTS.md">docs/AGENTS.md</a>（安装器已自动写好，一般用不到）</summary>
@@ -98,7 +98,7 @@ npx stagefinch uninstall          # 卸载，全部可逆
 
 ## 核心特性
 
-- **接你正在用的 Chrome**——不换浏览器、不迁移数据。你在哪登着，agent 就在哪操作。
+- **接你正在用的 Chrome，支持多配置文件同时在线**——不换浏览器、不迁移数据。工作号、个人号等多个桌面 Chrome 配置文件可同时稳定接入、互不踢线，标签页与凭据借出授权严格按配置隔离，目标配置断线严格失败关闭绝不静默串号。单配置在线时扩展弹窗保持零额外界面元素；2 个及以上配置在线时自动展现紧凑的配置状态条，可在任意配置的弹窗中命名/备注、查看全部在线配置与活跃任务、一键切换全局默认配置。如需将某个客户端工作区固定绑定到指定桌面配置，可设环境变量 `STAGEFINCH_CHROME_PROFILE=<profileId 或唯一名称>`（与 CLI 模式的目录变量 `STAGEFINCH_PROFILE` 相互独立）。
 - **后台运行，不抢前台**。读页面和输入都在后台标签页里进行，你可以同时干别的。页面自己弹出的新页（`target=_blank`、`window.open`、中键点链接）会被 Chrome 提到前面——那一行写死在 Chromium 的浏览器进程里，谁也拦不住；macOS 上有一层本机侧的因果归还，抢走的前台在**几十毫秒内**还回你原来那个 app（实测暴露 11~100ms）。
 - **看得见、拿得回**。agent 开的标签页进入一个按会话上色、命名的标签组；扩展弹窗实时列出每个会话占了哪些页；一键「解除全部托管」或「关闭 agent 开的所有标签页」。想自己插手某一页，在那张卡片上点「手动接管」——调试提示条立刻消失，agent 再碰它会被告知「用户接管中」，点「交给AI接管」再还回去。你拖进标签组的页，收工时是**归还**给你，不是关掉。
 - **穿透 Shadow DOM 与跨源 iframe** 的页面理解。可交互元素带稳定 `ref`，跨进程 iframe 里的模态浮层也扫得到。
@@ -185,7 +185,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 
 | 工具 | 作用 |
 |---|---|
-| `browser_status` | 桥接状态、本会话持有哪些标签页、`sessionOrigin` |
+| `browser_status` | 桥接状态、全部在线 Chrome 配置文件（`profiles[]`、默认/当前配置与客观线索）、本会话持有哪些标签页、`sessionOrigin` |
 | `browser_tabs_list` | 列出用户打开的所有标签页 |
 | `browser_new_tab` | 新开一页并接管，自动收进标签组（默认首选）；支持 `waitUntil: "load" \| "domcontentloaded" \| "commit"`、`settleMs` 与内联 `snapshot` |
 | `browser_tab_use` | 接管一个用户已打开的标签页；支持内联 `snapshot` 一步接管并读取 |
@@ -256,6 +256,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
   - `full`（默认）—— 全部工具：点击/输入、`eval` / `cdp`（任意代码）、cookies 导入导出（整份登录态）、`websocket`、`upload_file`。
   - 老配置里的 `readonly` / `standard` 仍然认：分别按 `observe` / `full` 生效（`standard` 往宽松侧迁移，不悄悄削减你已有的能力）。
 - **`disable` / `enable`** 在档位之上单独关 / 开某个工具（全名，`browser_` 开头）。两边都写了同一个工具时，`disable` 赢。
+- **`chromeProfiles`（多 Chrome 配置文件偏好）**：同样存放在 `~/.stagefinch/config.json`（含 `defaultId` 默认配置、`shareHostHints` 多配置在线时是否向 AI 附带主机名线索、以及各配置的 `label`/`note`），直接在扩展弹窗内管理即可；`npx stagefinch check` 会一并校验配置文件并展示所有在线配置与版本状态。
 - 写坏了不用怕：JSON 不合法时沿用上一份好的配置，**不会悄悄回落成全开**。
 
 **生效时机**：保存文件就生效，不用重启我们这边的任何东西。agent 客户端那侧，实测 Claude Code

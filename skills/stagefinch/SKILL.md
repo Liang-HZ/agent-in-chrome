@@ -6,7 +6,7 @@ description: 用 browser_* 工具驱动用户自己的 Chrome(复用其登录态
 
 # Stagefinch
 
-操作的是**用户本人正在用的浏览器**:你和他共用一个窗口,你的页都在后台标签页里,没有任何工具能把页面切到前台——要他看某页,只能标 `attention` 并在对话里说清。
+操作的是**用户本人正在用的浏览器**（支持单个或多个 Chrome 配置文件同时在线）:单配置文件默认零参数直连；多配置文件按 `profile` / 复合 `tabId` 严格隔离，绝不静默串号。你的页都在后台标签页里,没有任何工具能把页面切到前台——要他看某页,只能标 `attention` 并在对话里说清。
 
 安全与会话的硬规则由 MCP server 在连上时注入,每个工具的参数语义与约束在它自己的描述里。本文只讲**跨工具的选型、流程和坑**。三处打架以更严格者为准。
 
@@ -14,6 +14,8 @@ description: 用 browser_* 工具驱动用户自己的 Chrome(复用其登录态
 
 | 要做的事 | 用 | 而不是 |
 |---|---|---|
+| 多个 Chrome 配置文件在线 / 确认目标账号 | 先 `browser_status` 看 `profiles[]` 客观线索（`label`/`note`/`isDefault`/`openHosts`/`activeSessions`），明确再传 `profile` 定向，歧义或高风险先列候选问用户 | 盲猜直接开页或静默切到别的配置文件 |
+| 并发形态选型（同号多页 / 多号并行 / 无人值守隔离） | 同身份用同配置多页或 subagent；不同真实登录态用跨 Chrome 配置文件并行；无人值守/CI/干净环境用 CLI 模式（`STAGEFINCH_LAUNCH=1` + `STAGEFINCH_PROFILE`） | 把不同账号混进同一配置，或把桌面 `STAGEFINCH_CHROME_PROFILE` 和 CLI `STAGEFINCH_PROFILE` 混用 |
 | 已知按钮/控件的精确角色与文案 | `click` / `type` / `set` / `hover` 直接传 `{ role: "button", name: "保存" }`（精确唯一匹配，不唯一则报错） | 先单调一轮 `read_page` 拿 `ref` 再操作 |
 | 知道目标局部特征（模糊文字/选择器） | `find` | `read_page`（贵一个量级） |
 | 摸不清页面结构、要正文 | `read_page`（省 Token 传 `compact: true`） | 逐个 `find` 试 |
@@ -34,12 +36,13 @@ description: 用 browser_* 工具驱动用户自己的 Chrome(复用其登录态
 
 ## 标准流程
 
-1. `new_tab { url, label: "任务名", waitUntil: "domcontentloaded", snapshot: "compact" }` 起手（需等全部子资源再省去 `waitUntil`），一轮完成开页与首屏结构读取。用户说"打开我的 X 页面"= 用 `tabs_list` 拿 URL 后开自己的一张。
-2. 返回里 `activeDialog` 非空就**先处理那个浮层**，底下整页多半点不动；平时不需要硬塞 `settleMs: 300~800`（带 `snapshot` 时自动按 DOM/网络反应快速沉降）。若动作后页面与上一份快照一致，`snapshot` 自动折叠为 `unchanged: true`（原有 `ref` 仍有效）。
-3. 事先写得出的一串动作合成一个 `batch({ compact: true, steps: [...] })`（`compact: true` 自动折叠中间成功步骤的冗余输出，同时保留完整内存结果供后续 `{{steps[i]...}}` 占位符取值与最后一步完整快照），并在**最后一步**挂 `snapshot: "compact"`。注意：`batch` 内跨步取 `ref` 用 `find` 的 `{{steps[0].matches[0].ref}}` 或 `snapshot: "refs"` 的 `{{steps[0].snapshot.elements[0].ref}}`，或直接用 `{ role, name }` 免去先查 `ref`。遇错即停，**前面的步真做过了**，从断处接着来。
-4. 多字段表单优先一轮 `set({ fields, submit, snapshot: "compact" })` 完成；点击外链/新窗口后若 `click` 返回 `openedTabs`，直接 `tab_use({ tabId: openedTabs[0].tabId, snapshot: "compact" })` 一步接管并读新页，无需再调 `tabs_list`。
-5. 抓接口：先做操作，再 `network_wait` / `network`，再用 `request_detail({ requestIds })` 一次读完相关请求。
-6. 收尾:结果页留给用户看,组名说清是什么;查资料/中转页 `close_all`。多步任务断了先 `trace`,不是从头再来。
+1. **单配置直连，多配置先辨认**：只有 1 个 Chrome 配置文件在线时零额外参数直接走 `new_tab`；当任务涉及特定账号/环境或 `browser_status` 返回 `profiles.length >= 2`（或默认配置离线）时，先依据 `profiles[]` 的客观线索（`label`、`note`、`isDefault`、`openHosts`、`activeSessions`）判断——唯一明确时直接带 `profile` 定向，存在歧义或涉及不可逆/账号敏感操作（发消息、下单支付、改设置、导出 Cookie）时先列编号候选等用户确认。配置中途断开时绝不静默切换。
+2. `new_tab { url, label: "任务名", waitUntil: "domcontentloaded", snapshot: "compact" }` 起手（多配置在线时带 `profile`；需等全部子资源再省去 `waitUntil`），一轮完成开页与首屏结构读取。用户说"打开我的 X 页面"= 用 `tabs_list` 拿 URL 后开自己的一张。
+3. 返回里 `activeDialog` 非空就**先处理那个浮层**，底下整页多半点不动；平时不需要硬塞 `settleMs: 300~800`（带 `snapshot` 时自动按 DOM/网络反应快速沉降）。若动作后页面与上一份快照一致，`snapshot` 自动折叠为 `unchanged: true`（原有 `ref` 仍有效）。
+4. 事先写得出的一串动作合成一个 `batch({ compact: true, steps: [...] })`（`compact: true` 自动折叠中间成功步骤的冗余输出，同时保留完整内存结果供后续 `{{steps[i]...}}` 占位符取值与最后一步完整快照），并在**最后一步**挂 `snapshot: "compact"`。注意：`batch` 内跨步取 `ref` 用 `find` 的 `{{steps[0].matches[0].ref}}` 或 `snapshot: "refs"` 的 `{{steps[0].snapshot.elements[0].ref}}`，或直接用 `{ role, name }` 免去先查 `ref`。遇错即停，**前面的步真做过了**，从断处接着来。
+5. 多字段表单优先一轮 `set({ fields, submit, snapshot: "compact" })` 完成；点击外链/新窗口后若 `click` 返回 `openedTabs`，直接 `tab_use({ tabId: openedTabs[0].tabId, snapshot: "compact" })` 一步接管并读新页，无需再调 `tabs_list`。
+6. 抓接口：先做操作，再 `network_wait` / `network`，再用 `request_detail({ requestIds })` 一次读完相关请求。
+7. 收尾:结果页留给用户看,组名说清是什么;查资料/中转页 `close_all`。多步任务断了先 `trace`,不是从头再来。
 
 ## 跨工具的坑
 
@@ -56,7 +59,7 @@ description: 用 browser_* 工具驱动用户自己的 Chrome(复用其登录态
 
 | 场景 | 读 |
 |---|---|
-| 多标签页、subagent 并发、接管用户的页、**点跳转链接开出来的新页**、收尾、另起实例搬登录态 | [tabs-and-sessions.md](references/tabs-and-sessions.md) |
+| **多 Chrome 配置文件选型与并发**、多标签页、subagent 并发、接管用户的页、**点跳转链接开出来的新页**、收尾、另起实例搬登录态 | [tabs-and-sessions.md](references/tabs-and-sessions.md) |
 | ref 失效、元素被截断、模态浮层、iframe/shadow DOM、页面还没渲染完 | [reading-pages.md](references/reading-pages.md) |
 | 点不动的报错分型、填表、悬停菜单、上传、拖拽/滑块、批量占位符与限制、**页内轮询模板** | [actions-and-waits.md](references/actions-and-waits.md) |
 | 抓接口、看请求体/头/cookie、复现给后端、WebSocket、console | [network-debugging.md](references/network-debugging.md) |

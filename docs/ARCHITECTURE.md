@@ -70,6 +70,16 @@ Chrome 会在关闭窗口时自动永久保存尚未解散的标签组到书签�
 - **四段身份（`mcp/agent-identity.mjs`、`mcp/proc-win.mjs`）**：按「品牌 · 形态 · 工作区 · 会话名」四段展示。严格遵循「**协议级 `params._meta` 优先，本机确定性取证兜底，绝不写硬编码猜测映射表**」——宁可留空也不显示错误身份。
 - **桌面端连接器去重（`scripts/agents.mjs`）**：Claude Desktop 的本地连接器与 Claude Code 的 user scope 注册（`~/.claude.json`）同名；当 user scope 已注册时安装器自动摘除桌面端重复条目，避免抢占工具命名空间导致多会话串台。
 
+### 2.5 多 Chrome 配置文件复用与边界限定（Multi-Profile Multiplexing）
+
+同一台机器上同时打开多个桌面 Chrome 配置文件时，每个配置文件各自拉起一个 `native-host/host.mjs` 连接到同一个本地桥接主节点。架构通过**多宿主映射 + 双令牌防碰撞 + 边界限定 `tabId` + 确定性失败关闭路由**实现零互踢、零串号并发：
+
+- **多宿主并发注册（`mcp/bridge-owner-peer.mjs`、`native-host/host.mjs`）**：主节点用 `hosts: Map<profileId, HostEntry>` 取代单槽 `hostConn`（连接上限 128）。无 `profileId` 的初始连接先暂存于 `anon:<connId>`，收到扩展 `hello` 后按身份晋升；老版本扩展（不带 `profileId`）单独落入 `"legacy"` 槽位，仅互替 `"legacy"`，绝不踢掉现代 `p_*` 配置。单配置断线时 `gone()` 只立即失败该配置名下的在途 `pending`/`forwarded` 调用，不再拖入 60s 超时或波及其他在线配置；`session-end` / `agent-update` 仅发往曾服务该 `sid` 的配置，`cancel` 精准投递到该次调用所属 `hostConn`。
+- **双令牌身份与克隆目录自愈（`extension/sw.js`、`extension/sw/state.js`）**：每个 Chrome 配置在严格按目录隔离的 `chrome.storage.local` 持久化稳定 `aic-profile-id`（`p_<8hex>`，绝不写 `chrome.storage.sync`，避免同 Google 账号多机/多配置撞号），同时在 `chrome.storage.session` 持有本次运行期 `aic-runtime-id`（跨 30s SW 回收保留、重载/重启刷新）。同 `profileId` 再连时：同 `runtimeId` 直接平滑替换；不同 `runtimeId` 且旧连接仍开启时主节点发 300ms `host-ping` 探活——旧连接已死则替换，若旧连接仍存活（磁盘克隆的 profile 目录同时打开），主节点向新连入者下发 `profile-id-conflict` 与建议新 ID，新连入者原地轮换 `aic-profile-id` 并重连，彻底消除互踢震荡。
+- **混合边界限定 `tabId`（Hybrid Boundary Qualification）**：扩展内部始终使用原生整数 `tabId`；单配置在线或 `CDP_MODE` 下对外保持原生整数 `tabId`（并登记 `ownedNumericTabs` 保障 `1 → 2` 热接入不断链）；2 个及以上配置在线时，桥接主节点在出站边界统一将结果中的 `tabId` 字段限定为 `"<profileId>:<numTabId>"`（如 `"p_a1b2c3d4:42"`），入站时剥离前缀还原整数路由到对应宿主。12 个入口/会话级工具接受可选 `profile` 参数，其余标签页动作工具直接由复合 `tabId` 自路由，不膨胀工具 schema。
+- **确定性失败关闭路由与 `chromeProfiles` 真源（`mcp/config.mjs`、`mcp/server.mjs`）**：共享配置真源位于 `~/.stagefinch/config.json` 顶层 `chromeProfiles: { defaultId, shareHostHints, profiles: { [id]: { label, note } } }`（原子写 `0600`，`fs.watch` 热感知，与 `tools.profile` 档位字段完全分离）。路由严格按 8 级确定性优先级判定（复合 `tabId` → 显式 `args.profile` → 客户端环境变量 `STAGEFINCH_CHROME_PROFILE` → 已有 `ownedNumericTabs` → 会话粘性绑定 `sessionBindings` → `chromeProfiles.defaultId` → 单配置快速路径 → 多配置未决），**代码层零关键词/域名语义猜测**：配置了 `defaultId` 但该配置离线时严格失败关闭（`DEFAULT_PROFILE_OFFLINE`，即使仅剩 1 个其他配置在线）；目标配置断线报 `PROFILE_OFFLINE`；多配置未决除 `browser_status` 聚合返回全部在线候选外一律报 `PROFILE_AMBIGUOUS`。`browser_batch` 将 `profile` 加入 `NO_PLACEHOLDER_ARGS`（禁止被页面输出占位符注入跨号切换），同时将顶层 `profile` 向下透传到子步骤。
+- **集群状态反向推送与只读诊断通道**：主节点监听 `config.json` 与各宿主 `profile-state` 变更，经 100ms 防抖向所有在线宿主与从节点广播 `cluster-state`（包含 `ownerPid`、`ownerVersion`、`defaultProfileId`、`defaultOnline`、`offlineDefault`、`shareHostHints` 与各在线配置元数据），支撑任意配置弹窗实时展示全局在线配置与一键切换默认配置；同时开放经令牌 HMAC 鉴权的只读 `role: "diag"` 握手，供 `npx stagefinch check` 在 agent 运行期间直接拉取集群快照并退出。
+
 ---
 
 ## 3. 前台保护（全程后台，不抢用户前台）
@@ -78,7 +88,7 @@ Chrome 会在关闭窗口时自动永久保存尚未解散的标签组到书签�
 - **专属窗口只最大化、绝不原生全屏**：可选的 agent 专属窗口（`sepWin` 偏好）在自动路径上仅静默执行 `windows.update({ state: "maximized" })`，严禁调用 `state: "fullscreen"`（macOS 原生全屏会创建新 Space 并强制切走用户画面）。
 - **自开页因果认领与同窗归还（`extension/sw/cdp-core.js`）**：对 `target=_blank`、`window.open`、表单提交及中键 / Cmd+左键引出的新页，扩展在动作因果窗内认领并立即附加调试器，`restoreForeground()` 将 Chrome 内部活动页与同 Space 窗口焦点当场还回。
 - **macOS 本机侧因果前台归还（`mcp/foreground-guard.mjs` + `native-host/mac-foreground/stagefinch-fg.swift`）**：Chromium 浏览器进程对页面自开新页会无条件将整个 Chrome app 提到前台，扩展层与 CDP 均无法拦截。macOS 上采用双信号因果链：
-  1. `callBrowser()` 下发前向 `stagefinch-fg` 发送 `arm` 记录当前前台 app；
+  1. `callBrowser()` 下发前向 `stagefinch-fg` 发送 `arm` 记录当前前台 app（若当前已在有效期内且存在未确认的抢前台事件，仅延长窗口而不覆盖原 `armBase`/`stealer`，防止多配置并发调用竞态吞掉归还目标）；
   2. 仅当扩展凭因果认领新页并回传 `foreground-restore`（触发 `confirm`）且当前前台仍为抢走焦点的 app 时，才将焦点还给原 app。
   - 全链路不硬编码浏览器名单，失败方向为「宁可不还、绝不硬拽」；已知边界是用户停在 macOS 原生全屏 Space 时，系统激活回原 app 不会回滚 Space 切换。
 
@@ -91,7 +101,7 @@ Chrome 会在关闭窗口时自动永久保存尚未解散的标签组到书签�
 | 两道凭据导出闸 | `extension/sw/cookie-gate.js` + `mcp/secret-gates.mjs` + `mcp/file-guards.mjs` | 导出 Cookie 须先经扩展侧人工确认（CLI 隔离模式除外），落盘前校验目录隔离与 `0700` 权限，任一失败即拒绝 |
 | 敏感字段默认打码 | `extension/sw/network-and-redact.js` + `mcp/secret-shape.mjs` + `mcp/trace.mjs` | 密码/敏感输入框仅报字符数；网络体、WebSocket 帧与留痕默认脱敏，仅显式 `revealSecrets: true` 且档位放行时回传原文 |
 | 两档工具面（`observe ⊂ full`） | `mcp/config.mjs` + `mcp/tool-tiers.mjs` | 配置文件 `~/.stagefinch/config.json` 为真源；老名 `readonly` / `standard` 分别迁至 `observe` / `full`（不静默削权），无效值 fail-closed 落到最严档；含参数级提档（`observe` 禁止 `revealSecrets` 与 `wait_for.js`） |
-| 协议元数据与体积预算 | `mcp/server.mjs` + `mcp/tools-schema.mjs` | 每个工具显式声明四布尔 `TOOL_ANNOTATIONS`；`scripts/test-config.mjs` 守卫 `tools/list` 文案（32 KiB）与 annotations（4 KiB）常驻字节预算 |
+| 协议元数据与体积预算 | `mcp/server.mjs` + `mcp/tools-schema.mjs` | 每个工具显式声明四布尔 `TOOL_ANNOTATIONS`；`scripts/test-config.mjs` 守卫 38 个工具上限、`tools/list` 文案（23 KiB）、annotations（4 KiB）与总字节（27,000 B）常驻预算 |
 
 > 工具档位是面向模型与用户的**产品面裁剪**，不能替代令牌握手与扩展侧 `cookieLoanGate` 的授权边界。
 
@@ -120,10 +130,10 @@ Chrome 会在关闭窗口时自动永久保存尚未解散的标签组到书签�
   - 品牌 `Stagefinch`、官网 `https://stagefinch.dev`、仓库 `Liang-HZ/stagefinch`、npm 包 `stagefinch`、Official MCP Registry `io.github.Liang-HZ/stagefinch`；
   - 本地数据目录：`~/.stagefinch`（运行时同步至 `~/.stagefinch/runtime/`，CLI 隔离 profile 位于 `~/.stagefinch/cli-profile/`，绕开 macOS TCC 对 `~/Documents` 等受保护目录的拦截，并在 launcher 中固化 `node` 绝对路径）；
   - Chrome Native Messaging Host：`dev.stagefinch.host`（全新安装仅写入 `dev.stagefinch.host.json`；存量升级自动迁移 `~/.agent-in-chrome/` 数据与客户端配置，并在扩展尚未更新到新版期间平滑兼容旧清单 `org.liangai.agent_in_chrome`）；
-  - 客户端 MCP 注册键统一为 `stagefinch`，通过 `scripts/agents.mjs` 的 `OUR_NAMES` 自动迁移清理历史旧键；环境变量主前缀统一为 `STAGEFINCH_*`（静默兼容旧前缀 `AGENT_IN_CHROME_*`）。
+  - 客户端 MCP 注册键统一为 `stagefinch`，通过 `scripts/agents.mjs` 的 `OUR_NAMES` 自动迁移清理历史旧键；环境变量主前缀统一为 `STAGEFINCH_*`（静默兼容旧前缀 `AGENT_IN_CHROME_*`；其中 `STAGEFINCH_CHROME_PROFILE` 用于桌面多配置客户端绑定，`STAGEFINCH_PROFILE` 专用于 CLI / headless 模式的独立 `--user-data-dir`）。
 - **不可变外部 ID 与内部兼容常量**：
   - Chrome 应用商店扩展 ID：`menddiogpdbejmgoeikokenecambioml`（`.ext-id.txt` 枚举开发版 `eknmigackgheebnojadpjepdoebpfnil` 与商店版 ID），严禁更改；
-  - `chrome.storage.local` 键（`aic-cookie-grant-*`、`aic-our-*`、`aic-our-group-*`、`aic-agent-window`）、页面注入标记及桥接 `handshakeProof` v1 线协议串作为内部非落盘兼容常量保留，避免破坏已装扩展的授权与混合版本握手。
+  - `chrome.storage.local` 键（`aic-cookie-grant-*`、`aic-our-*`、`aic-our-group-*`、`aic-agent-window`、`aic-profile-id`、`aic-profile-meta`）、`chrome.storage.session` 的 `aic-runtime-id`、页面注入标记及桥接 `handshakeProof` v1 线协议串作为内部非落盘兼容常量保留，避免破坏已装扩展的授权与混合版本握手。
 - **六处版本号强一致**：`extension/manifest.json`、`extension/sw.js`、`mcp/server.mjs`、`package.json`、`.claude-plugin/plugin.json`、`server.json`（含 `packages[0].version`），由 `scripts/test-sw.mjs` 与 `scripts/guard-publish.mjs` 共同强制校验。
 
 ---
