@@ -734,5 +734,91 @@ console.log("\n\x1b[1mP0-3: browser_fetch 档位与 observe 拒绝\x1b[0m");
   check("observe 档调用 browser_fetch 被拒绝", errFetch.result?.isError === true, JSON.stringify(errFetch).slice(0, 200));
 }
 
+console.log("\n\x1b[1mM-12 (B-03): tools 非对象与 disable/enable 非数组严格失败关闭 + 10x Schema 契约\x1b[0m");
+{
+  for (const badTools of ["bad", 123, null, ["browser_eval"], true]) {
+    const r = cfg.normalize({ tools: badTools });
+    check(
+      `M-12: tools 为非对象 (${JSON.stringify(badTools)}) → value===null 失败关闭`,
+      r.value === null && r.problems.some((p) => p.includes("tools 得是对象")),
+      JSON.stringify(r)
+    );
+  }
+  for (const key of ["disable", "enable"]) {
+    for (const badArr of ["browser_eval", { browser_eval: true }, 42, null, false]) {
+      const r = cfg.normalize({ tools: { [key]: badArr } });
+      check(
+        `M-12: tools.${key} 为非数组 (${JSON.stringify(badArr)}) → value===null 失败关闭`,
+        r.value === null && r.problems.some((p) => p.includes(`tools.${key} 得是字符串数组`)),
+        JSON.stringify(r)
+      );
+    }
+  }
+  const mixedBoth = cfg.normalize({
+    tools: {
+      disable: ["browser_eval", 42, null, ""],
+      enable: ["browser_click", false, null],
+    },
+  });
+  check(
+    "M-12: 数组内混入非字符串项仍保留有效字符串过滤（向后兼容不作废）",
+    mixedBoth.value !== null &&
+      JSON.stringify(mixedBoth.value.tools.disable) === '["browser_eval"]' &&
+      JSON.stringify(mixedBoth.value.tools.enable) === '["browser_click"]' &&
+      mixedBoth.problems.some((p) => p.includes("非字符串")),
+    JSON.stringify(mixedBoth)
+  );
+
+  const observeCount = (await listTools({ tools: { profile: "observe" } })).length;
+  for (const [label, rawJson] of [
+    ["tools 是字符串", '{"version":1,"tools":"full"}'],
+    ["tools.disable 是字符串而非数组", '{"version":1,"tools":{"disable":"browser_eval"}}'],
+    ["tools.enable 是对象而非数组", '{"version":1,"tools":{"enable":{"browser_click":true}}}'],
+  ]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aic-cfg-m12-"));
+    fs.writeFileSync(path.join(dir, "config.json"), rawJson);
+    const srv = startServer(dir);
+    try {
+      await srv.rpc("initialize", { protocolVersion: "2024-11-05" });
+      const tools = (await srv.rpc("tools/list")).tools;
+      check(
+        `M-12 server 端到端：${label} → 按最严档 observe 启动（绝不回落 full）`,
+        tools.length === observeCount && !tools.some((t) => t.name === "browser_eval"),
+        `${tools.length} vs observe=${observeCount}`
+      );
+    } finally {
+      srv.kill();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  check("V-14: 工具总数保持 38 个（零新增第 39 个工具）", allTools.length === 38, `count=${allTools.length}`);
+  check("TOOL_TIER.browser_read_page === 'observe'（声明式 extract 在观察档可用）", TOOL_TIER.browser_read_page === "observe");
+  const byName = new Map(allTools.map((t) => [t.name, t.inputSchema?.properties || {}]));
+  const expectedProps = [
+    ["browser_set", ["fields", "submit", "role", "name", "snapshot"]],
+    ["browser_click", ["role", "name", "snapshot"]],
+    ["browser_type", ["role", "name", "snapshot"]],
+    ["browser_hover", ["role", "name", "snapshot"]],
+    ["browser_scroll", ["snapshot"]],
+    ["browser_wait_for", ["snapshot"]],
+    ["browser_tab_use", ["snapshot"]],
+    ["browser_read_page", ["extract", "compact"]],
+    ["browser_new_tab", ["waitUntil", "settleMs", "snapshot"]],
+    ["browser_navigate", ["waitUntil", "settleMs", "snapshot"]],
+    ["browser_fetch", ["urls", "url"]],
+    ["browser_request_detail", ["requestIds", "requestId"]],
+    ["browser_batch", ["compact", "steps"]],
+  ];
+  for (const [toolName, props] of expectedProps) {
+    const schemaProps = byName.get(toolName) || {};
+    check(
+      `10x Schema 暴露检查：${toolName} 含 ${props.join("/")}`,
+      props.every((p) => p in schemaProps),
+      Object.keys(schemaProps).join(",")
+    );
+  }
+}
+
 console.log(`\n${failed ? "\x1b[31m" : "\x1b[32m"}${passed} 通过，${failed} 失败\x1b[0m\n`);
 process.exit(failed ? 1 : 0);

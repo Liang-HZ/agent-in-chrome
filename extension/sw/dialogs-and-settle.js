@@ -38,7 +38,12 @@ async function armActionSettle(tabId) {
   return { sentAt, nav0, sameDocNav0, netSeq0, mutationsByFrame, armed };
 }
 
-async function settleAfterAction(tabId, settleMs, baseline, { keepObserver = false, explicitSettle = false } = {}) {
+async function settleAfterAction(
+  tabId,
+  settleMs,
+  baseline,
+  { keepObserver = false, explicitSettle = false, skipLoadWait = false } = {}
+) {
   const started = Date.now();
   const budget = Math.min(
     DOM_SETTLE_BUDGET_MAX_MS,
@@ -69,7 +74,7 @@ async function settleAfterAction(tabId, settleMs, baseline, { keepObserver = fal
     const netTriggered = (netActionSeq.get(tabId) || 0) > baseline.netSeq0;
     const inflight = countInflightActionNet(tabId, baseline.sentAt - 5);
 
-    if (inflight.hasDoc || crossDocNav) {
+    if (!skipLoadWait && (inflight.hasDoc || crossDocNav)) {
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       if (tab?.status === "loading" || inflight.hasDoc) {
         const rem = Math.max(1000, Math.min(15000, budget - (Date.now() - started)));
@@ -166,7 +171,7 @@ function parseSnapshotMode(snapshot) {
   throw new Error(`snapshot 只能是 "full" | "refs" | "compact"（或布尔 true），收到 ${JSON.stringify(snapshot)}`);
 }
 
-function formatCompactElement(e) {
+function formatCompactElement(e, pageOrigin = "") {
   const at =
     e.coordsUnknown || !Array.isArray(e.box)
       ? "@unknown"
@@ -178,7 +183,14 @@ function formatCompactElement(e) {
   else if (e.checked === false) parts.push("[unchecked]");
   if (e.disabled === true) parts.push("[disabled]");
   if (e.inShadow) parts.push("[inShadow]");
-  if (e.href !== undefined && e.href !== "") parts.push(`href=${JSON.stringify(String(e.href))}`);
+  if (e.href !== undefined && e.href !== "") {
+    const rawHref = String(e.href);
+    const href =
+      typeof pageOrigin === "string" && pageOrigin !== "" && rawHref.startsWith(pageOrigin + "/")
+        ? rawHref.slice(pageOrigin.length)
+        : rawHref;
+    parts.push(`href=${JSON.stringify(href)}`);
+  }
   if (e.options !== undefined) {
     parts.push(`options=${JSON.stringify(e.options)}${e.optionsTruncated ? `(total:${e.optionsTotal})` : ""}`);
   }
@@ -282,17 +294,21 @@ async function cdpDialogNodes(tabId, frame) {
   return { dialogs: out, iframeCount };
 }
 
-const DIALOG_CAND_QUERY = 'dialog,[role~="dialog"],[role~="alertdialog"]';
+const DIALOG_CAND_QUERY =
+  'dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"],[role~="dialog"],[role~="alertdialog"]';
 
 async function cdpDialogNodesViaSearch(tabId, frames) {
   const sessionId = frames[0]?.sessionId || null;
   const send = (m, p) => cdpSession(tabId, sessionId, m, p);
   if (sessionId) await send("DOM.enable", {});
-  await send("DOM.getDocument", { depth: 1 });
-  const s = await send("DOM.performSearch", { query: DIALOG_CAND_QUERY, includeUserAgentShadowDOM: false });
+  const doc1 = await send("DOM.getDocument", { depth: 1 });
+  const topDocBackendId = doc1?.root?.backendNodeId ?? null;
+  const [s, si] = await Promise.all([
+    send("DOM.performSearch", { query: DIALOG_CAND_QUERY, includeUserAgentShadowDOM: false }),
+    sessionId ? null : send("DOM.performSearch", { query: "iframe,frame", includeUserAgentShadowDOM: false }),
+  ]);
   let iframeCount = 0;
-  if (!sessionId) {
-    const si = await send("DOM.performSearch", { query: "iframe,frame", includeUserAgentShadowDOM: false });
+  if (si) {
     iframeCount = Number(si.resultCount || 0);
     send("DOM.discardSearchResults", { searchId: si.searchId }).catch(() => {});
   }
@@ -311,81 +327,106 @@ async function cdpDialogNodesViaSearch(tabId, frames) {
   const hits = [];
   const seen = new Set();
   for (const nodeId of rr.nodeIds || []) {
-    const d = await send("DOM.describeNode", { nodeId });
+    let quad = null;
+    let d = null;
+    try {
+      const q = await send("DOM.getContentQuads", { nodeId });
+      quad = q?.quads?.[0] || null;
+      if (!quad) continue;
+    } catch (err) {
+      if (!/Could not find node with given id/i.test(String(err?.message || err))) continue;
+      d = await send("DOM.describeNode", { nodeId });
+      const bid0 = d?.node?.backendNodeId;
+      if (bid0 == null) throw new Error("describeNode 没给 backendNodeId，退回整树");
+      const q2 = await send("DOM.getContentQuads", { backendNodeId: bid0 }).catch(() => null);
+      quad = q2?.quads?.[0] || null;
+      if (!quad) continue;
+    }
+    if (!d) d = await send("DOM.describeNode", { nodeId });
     const backendNodeId = d?.node?.backendNodeId;
     if (backendNodeId == null) throw new Error("describeNode 没给 backendNodeId，退回整树");
     if (d.node.nodeType !== 1 || seen.has(backendNodeId)) continue;
     seen.add(backendNodeId);
-    hits.push({ backendNodeId });
+    const attrs = new Map();
+    const list = d.node.attributes || [];
+    for (let i = 0; i + 1 < list.length; i += 2) attrs.set(list[i], list[i + 1]);
+    hits.push({
+      backendNodeId,
+      quad,
+      tag: String(d.node.nodeName || "").toLowerCase(),
+      attrs,
+      nodeFrameId: d.node.frameId || null,
+    });
   }
   if (!hits.length) return { dialogs: [], iframeCount };
 
   const byFrameId = new Map(frames.map((f) => [f.id, f]));
   const topFrame = frames.find((f) => f.isTop) || frames[0] || null;
-  const frameOf = new Map();
-  const doc = await send("DOM.getDocument", { depth: -1, pierce: true }).catch(() => null);
-  if (doc?.root)
-    (function walk(n, fid) {
-      const f = n.frameId || fid;
-      if (n.backendNodeId != null) frameOf.set(n.backendNodeId, f);
-      for (const r of n.shadowRoots || []) walk(r, f);
-      if (n.contentDocument) walk(n.contentDocument, n.contentDocument.frameId || f);
-      for (const c of n.children || []) walk(c, f);
-    })(doc.root, doc.root.frameId);
+  let docBidToFrame = null;
+  const resolveSubframeByDocBid = async (docBid) => {
+    if (docBid == null || docBid === topDocBackendId || frames.length <= 1) return topFrame;
+    if (!docBidToFrame) {
+      docBidToFrame = new Map();
+      await Promise.all(
+        frames
+          .filter((f) => !f.isTop && f.id)
+          .map(async (f) => {
+            const own = await send("DOM.getFrameOwner", { frameId: f.id }).catch(() => null);
+            if (own?.backendNodeId == null) return;
+            const od = await send("DOM.describeNode", { backendNodeId: own.backendNodeId }).catch(() => null);
+            const cdocBid = od?.node?.contentDocument?.backendNodeId;
+            if (cdocBid != null) docBidToFrame.set(cdocBid, f);
+          })
+      );
+    }
+    return docBidToFrame.get(docBid) || topFrame;
+  };
 
   const out = [];
-  for (const { backendNodeId } of hits) {
-    const pr = await send("Accessibility.getPartialAXTree", { backendNodeId, fetchRelatives: false });
+  for (const h of hits) {
+    const { backendNodeId, quad, tag, attrs, nodeFrameId } = h;
+    const pr = await send("Accessibility.getPartialAXTree", {
+      backendNodeId,
+      fetchRelatives: frames.length > 1,
+    });
     if (!Array.isArray(pr?.nodes) || !pr.nodes.length) throw new Error("partial AX 回包形状不对，退回整树");
     const n = pr.nodes.find((x) => x.backendDOMNodeId === backendNodeId) || pr.nodes[0];
     const role = String(n.role?.value || "").toLowerCase();
     if (role !== "dialog" && role !== "alertdialog") continue;
     if (n.ignored) continue;
-    const frame = byFrameId.get(frameOf.get(backendNodeId)) || topFrame;
+    let frame = (nodeFrameId && byFrameId.get(nodeFrameId)) || null;
+    if (!frame && frames.length > 1) {
+      const rootAx = pr.nodes.find((x) => x.role?.value === "RootWebArea" && x.backendDOMNodeId != null);
+      frame = await resolveSubframeByDocBid(rootAx?.backendDOMNodeId);
+    }
+    if (!frame) frame = topFrame;
+    const axName = String(n.name?.value || "").trim();
+    let heading = "";
+    if (!axName) {
+      const qh = await send("Accessibility.queryAXTree", { backendNodeId, role: "heading" }).catch(() => null);
+      for (const hn of qh?.nodes || []) {
+        if (hn?.ignored) continue;
+        const t = String(hn?.name?.value || "").trim();
+        if (t) {
+          heading = t;
+          break;
+        }
+      }
+    }
     out.push({
       backendNodeId,
       role,
       modal: axProp(n, "modal") === true,
-      axName: String(n.name?.value || "").trim(),
-      heading: "",
+      axName,
+      heading,
       frameUrl: frame && !frame.isTop ? String(frame.url || "") : "",
-      frameArg: frame && !frame.isTop ? frame.id : null,
       sessionId: frame?.sessionId || null,
       targetId: frame?.targetId || null,
       nested: !!frame?.nested,
+      quad,
+      tag,
+      attrs,
     });
-  }
-  if (out.length) {
-    await send("Accessibility.enable", {});
-    try {
-      for (const c of out) {
-        const pr2 = await send("Accessibility.getPartialAXTree", { backendNodeId: c.backendNodeId, fetchRelatives: false }).catch(() => null);
-        const root = (pr2?.nodes || []).find((x) => x.backendDOMNodeId === c.backendNodeId) || pr2?.nodes?.[0];
-        if (!root?.nodeId) continue;
-        const fid = c.frameUrl && c.frameArg ? c.frameArg : undefined;
-        let budget = 40;
-        const dfs = async (nodes, depth) => {
-          for (const n of nodes) {
-            if (/heading/i.test(String(n.role?.value || ""))) {
-              const t = String(n.name?.value || "").trim();
-              if (t) return t;
-            }
-            if (depth < 4 && budget > 0 && (n.childIds || []).length) {
-              budget--;
-              const ch = await send("Accessibility.getChildAXNodes", { id: n.nodeId, ...(fid ? { frameId: fid } : {}) }).catch(() => null);
-              const t = await dfs(ch?.nodes || [], depth + 1);
-              if (t) return t;
-            }
-          }
-          return "";
-        };
-        const kids = await send("Accessibility.getChildAXNodes", { id: root.nodeId, ...(fid ? { frameId: fid } : {}) }).catch(() => null);
-        c.heading = await dfs(kids?.nodes || [], 0);
-      }
-    } finally {
-      send("Accessibility.disable", {}).catch(() => {});
-      for (const c of out) delete c.frameArg;
-    }
   }
   return { dialogs: out, iframeCount };
 }
@@ -490,7 +531,8 @@ const OVERLAY_PROBE_EXPR = `(() => {
       if (els.length >= 8) break;
     }
     window.__aicOvEls = els;
-    return JSON.stringify({ vw, vh, bodyTextLen: (document.body && document.body.textContent || "").length, facts });
+    const bodyTextLen = facts.length > 0 ? ((document.body && document.body.textContent) || "").length : 0;
+    return JSON.stringify({ vw, vh, bodyTextLen, facts });
   } catch (e) { return "null"; }
 })()`;
 
@@ -535,11 +577,11 @@ async function scanDialogs(tabId) {
   })(tree?.frameTree);
   if (!frames.length) frames.push({ id: null, url: "", isTop: true });
 
-  const [perMain, topIds, ovProbe] = await Promise.all([
+  const [perMain, ovProbe] = await Promise.all([
     cdpDialogCandidates(tabId, frames),
-    cdpTopLayer(tabId, { primed: true }),
     cdpOverlayProbe(tabId),
   ]);
+  const topIdsPending = perMain.dialogs.length ? cdpTopLayer(tabId, { primed: true }) : null;
   const cands = perMain.dialogs.slice();
   let vpPending = cands.length ? cdpViewport(tabId) : null;
   const iframeCount = perMain.iframeCount;
@@ -630,7 +672,10 @@ async function scanDialogs(tabId) {
       }
     }
     if (!cands.length) return { active: null, ids: [] };
-    const vp = await (vpPending || (vpPending = cdpViewport(tabId)));
+    const [vp, topIds] = await Promise.all([
+      vpPending || (vpPending = cdpViewport(tabId)),
+      topIdsPending || Promise.resolve(new Set()),
+    ]);
 
     const vw = vp?.w || 0;
     const vh = vp?.h || 0;
@@ -638,7 +683,7 @@ async function scanDialogs(tabId) {
       cands.map(async (c) => {
         const send = (m, p) => cdpSession(tabId, c.sessionId || null, m, p);
         const [q, d] = await Promise.all([
-          send("DOM.getContentQuads", { backendNodeId: c.backendNodeId }).catch(() => null),
+          c.quad ? { quads: [c.quad] } : send("DOM.getContentQuads", { backendNodeId: c.backendNodeId }).catch(() => null),
           c.attrs ? null : send("DOM.describeNode", { backendNodeId: c.backendNodeId }).catch(() => null),
         ]);
         const quad = q?.quads?.[0];

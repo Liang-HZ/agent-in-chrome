@@ -13,28 +13,31 @@ description: 用 browser_* 工具驱动用户自己的 Chrome(复用其登录态
 
 | 要做的事 | 用 | 而不是 |
 |---|---|---|
-| 知道目标长什么样(文字/选择器) | `find` | `read_page`(贵一个量级) |
+| 已知按钮/控件的精确角色与文案 | `click` / `type` / `set` / `hover` 直接传 `{ role: "button", name: "保存" }`（精确唯一匹配，不唯一则报错） | 先单调一轮 `read_page` 拿 `ref` 再操作 |
+| 知道目标局部特征（模糊文字/选择器） | `find` | `read_page`（贵一个量级） |
 | 摸不清页面结构、要正文 | `read_page`（省 Token 传 `compact: true`） | 逐个 `find` 试 |
+| 结构化提取列表/卡片字段（零 JS） | `read_page({ extract: { root: ".row", fields: { title: "h3@text", link: "a@href" } } })`（观察档可用，自动脱敏） | 开 `eval` 手写 `querySelectorAll().map()` |
 | 只想给新元素拿号 | `refresh_refs`（或上一步动作直接带 `snapshot: "compact"` / `"refs"`） | 再单调一轮整页 `read_page` |
-| 开页/导航/点击/输入后立刻看页面 | 在动作上带 `snapshot: "compact"`（或 `"refs"` / `"full"`）一步拿回结果 | 拆成「动作一轮 + `read_page` 一轮」两次推理 |
-| 同源带登录态请求接口 | `fetch`（自带 `HttpOnly` Cookie，支持 `outFile`） | `eval` 里手写 `fetch()` |
-| 批量取数据、读尾部正文 | 一条 `eval` 在页内 map 完 / `read_page` 负 `textOffset` | 逐元素读页面 |
-| 填下拉/勾选/单选/日期/滑块 | `set`(支持 `ref_N`、`ref_b…` 或唯一 CSS `selector`;`read_page` 已为 `<select>` 附带 `options` 摘要) | `type`(对它们静默无效) |
-| 知道在等什么（含取单个表达式返回值） | `wait_for`（`js` 直接返回 `jsValue`，`selector` 返回 `matchedText`，能塞进 `batch`） | `eval` 里手写 `while`/`setTimeout` 轮询 |
-| 不知道在等什么 | `settleMs`（`read_page` / `click` 均支持） | 固定 sleep(永远不用) |
+| 开页/导航/点击/输入/悬停/滚动/切页/等待后看页面 | 动作直接带 `snapshot: "compact"`（广告重站开页加 `waitUntil: "domcontentloaded"`） | 拆成「动作一轮 + `read_page` 一轮」 |
+| 多字段填表 + 提交 | `set({ fields: [{ selector, value }, { role, name, value }], submit: { role: "button", name: "提交" }, snapshot: "compact" })` | 逐个字段调 N 轮 `set` / `type` + `click` |
+| 同源带登录态请求 1~10 个接口 | `fetch`（单接口传 `url`，并发多接口传 `urls: [...]`，自带 `HttpOnly` Cookie） | `eval` 里手写 `fetch()` 或分多轮串行调 |
+| 批量查看多条抓包详情 | `request_detail({ requestIds: [...] })` | 逐个 `requestId` 调多轮 |
+| 复杂页内投影、读尾部正文 | 一条 `eval` 在页内算完 / `read_page` 负 `textOffset` | 逐元素读页面 |
+| 知道在等什么（含等完立刻读页面） | `wait_for`（支持 `snapshot: "compact"`、`js` 返 `jsValue`、`selector` 返 `matchedText`） | `eval` 里手写 `while`/`setTimeout` 轮询 |
+| 不知道在等什么 | `settleMs`（`new_tab` / `navigate` / `read_page` / `click` 均支持） | 固定 sleep（永远不用） |
 | 版式、对齐、遮挡 | `screenshot` | 读文字猜 |
-| 拖滑块/拖放/画布手势 | `batch` 串一列 `cdp` 的 `Input.dispatchMouseEvent` | `eval` 合成事件(`isTrusted` 假,真验证码拒) |
-| 视口/暗色/限速/定位仿真 | `emulate`(回读校验实际视口,有显式 `reset`) | `cdp` 直发 `Emulation.*`(不验证、也没人还原) |
+| 拖滑块/拖放/画布手势 | `batch` 串一列 `cdp` 的 `Input.dispatchMouseEvent` | `eval` 合成事件（`isTrusted` 假，真验证码拒） |
+| 视口/暗色/限速/定位仿真 | `emulate`（回读校验实际视口，有显式 `reset`） | `cdp` 直发 `Emulation.*`（不验证、也没人还原） |
 | 别的工具都不覆盖 | `cdp` | 手写 `eval` 模拟 |
 | 性能 / a11y / SEO 跑分 | Bash 里 `npx lighthouse <url> --view` | 用这套工具凑一个分数 |
 
 ## 标准流程
 
-1. `new_tab { url, label: "任务名", snapshot: "compact" }` 起手，一轮同时完成开页与首屏结构读取。用户说"打开我的 X 页面"= 用 `tabs_list` 拿 URL 后开自己的一张。
-2. 返回里 `activeDialog` 非空就**先处理那个浮层**,底下整页多半点不动；平时不需要给 `read_page` / `click` 硬塞 `settleMs: 300~800`（带 `snapshot` 且不传 `settleMs` 时自动按事前布防的 DOM/网络反应快速沉降；仅在确需强制等满固定静默窗时再显式传 `settleMs`）。若动作后页面与本会话上一份快照完全一致，`snapshot` 会自动折叠为 `unchanged: true`（原有 `ref` 仍有效）。
-3. 事先写得出的一串动作合成一个 `batch`(判据:有没有哪一步必须先看到前面某步的返回内容才知道怎么写)，并在**最后一步**动作上挂 `snapshot: "compact"` 把新状态一步带回（注意:`batch` 内部跨步用占位符取 `ref` 时用 `find` 的 `{{steps[0].matches[0].ref}}` 或 `snapshot: "refs"` 的 `{{steps[0].snapshot.elements[0].ref}}`,不要对 `compact` 单行字符串做占位符切片）。遇错即停,**前面的步是真做过的**,从断处接着来,别整批重跑。
-4. 单步操作 `click` / `type` / `set` / `press_key`:需要紧接着看新界面时直接带 `snapshot: "compact"`(或 `"refs"`);异步慢接口/跳转用 `wait_for` 等明确条件(`selector` 或 `js`),不等裸 URL——SPA 先改 URL 再渲染。
-5. 抓接口:先做操作,再 `network_wait`,再 `request_detail`。
+1. `new_tab { url, label: "任务名", waitUntil: "domcontentloaded", snapshot: "compact" }` 起手（需等全部子资源再省去 `waitUntil`），一轮完成开页与首屏结构读取。用户说"打开我的 X 页面"= 用 `tabs_list` 拿 URL 后开自己的一张。
+2. 返回里 `activeDialog` 非空就**先处理那个浮层**，底下整页多半点不动；平时不需要硬塞 `settleMs: 300~800`（带 `snapshot` 时自动按 DOM/网络反应快速沉降）。若动作后页面与上一份快照一致，`snapshot` 自动折叠为 `unchanged: true`（原有 `ref` 仍有效）。
+3. 事先写得出的一串动作合成一个 `batch({ compact: true, steps: [...] })`（`compact: true` 自动折叠中间成功步骤的冗余输出，同时保留完整内存结果供后续 `{{steps[i]...}}` 占位符取值与最后一步完整快照），并在**最后一步**挂 `snapshot: "compact"`。注意：`batch` 内跨步取 `ref` 用 `find` 的 `{{steps[0].matches[0].ref}}` 或 `snapshot: "refs"` 的 `{{steps[0].snapshot.elements[0].ref}}`，或直接用 `{ role, name }` 免去先查 `ref`。遇错即停，**前面的步真做过了**，从断处接着来。
+4. 多字段表单优先一轮 `set({ fields, submit, snapshot: "compact" })` 完成；点击外链/新窗口后若 `click` 返回 `openedTabs`，直接 `tab_use({ tabId: openedTabs[0].tabId, snapshot: "compact" })` 一步接管并读新页，无需再调 `tabs_list`。
+5. 抓接口：先做操作，再 `network_wait` / `network`，再用 `request_detail({ requestIds })` 一次读完相关请求。
 6. 收尾:结果页留给用户看,组名说清是什么;查资料/中转页 `close_all`。多步任务断了先 `trace`,不是从头再来。
 
 ## 跨工具的坑

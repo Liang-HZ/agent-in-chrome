@@ -1,11 +1,11 @@
 // 页面交互动作工具处理器（click、hover、set_value、type_text、press_key、scroll、upload_file）
 
 import { DOM_SETTLE_MAX_MS, POST_ACTION_REACTION_MS, armActionSettle, parseSnapshotMode, scanDialogsDiff, settleAfterAction, settleDom, stopActionSettle } from "./dialogs-and-settle.js";
-import { withTarget } from "./tabs-and-groups.js";
-import { KEYS, aim, cdpClearHit, cdpElementInfo, cdpResolveNode, cdpSetValue, clearStamp, clickAt, clickVerified, clickVerifiedNode, focusForKeys, handleFromRef, keySpec, modMask, parseNodeRef, parseRef, redactIfSecret, resolveSelector, scrollTarget } from "./geometry-and-hit.js";
+import { pendingSpawnStatus, withTarget } from "./tabs-and-groups.js";
+import { KEYS, aim, batchSettleTargets, cdpClearHit, cdpElementInfo, cdpResolveNode, cdpSetValue, clearStamp, clickAt, clickVerified, clickVerifiedNode, fastBatchResolveFrame0Fields, focusForKeys, handleFromRef, keySpec, modMask, parseNodeRef, parseRef, redactIfSecret, resolveRoleName, resolveSelector, resolveTarget, scrollTarget, tryTightOverlayFocus } from "./geometry-and-hit.js";
 import { cdp, cdpSession, cursorPulse, cursorTo, ensureInteractive, grabMarkedElement, holdOopifSessions, inAllFrames, inFrame, nodeSendTarget, noteClickSpawn, releaseOopifSessions } from "./cdp-core.js";
 import { attachActionSnapshot, capturePostActionSnapshot } from "./tools-read.js";
-import { markTabDirty, nap } from "./state.js";
+import { lastNav, markTabDirty, nap, sessions, tabOwner, tabsOf } from "./state.js";
 import { markFileInputInPage, readFileInputInPage } from "./injected-page.js";
 
 // ------------------------------------------------------------------- 工具集
@@ -50,6 +50,155 @@ async function dispatchSelectAll(send, { deleteSelection = false } = {}) {
   await Promise.all(cmds);
 }
 
+function snapshotOwnedTabIds(sid) {
+  const s = new Set();
+  for (const [tid, owner] of tabOwner.entries()) {
+    if (owner === sid) s.add(tid);
+  }
+  return s;
+}
+
+async function collectCausalOpenedTabs(sid, ownedBefore, { openerTabId = null, sinceAt = 0 } = {}) {
+  await Promise.resolve();
+  const deadlineWindowOpen = Date.now() + 250;
+  const deadlineClickOnly = Date.now() + 80;
+  for (;;) {
+    let found = false;
+    for (const [tid, owner] of tabOwner.entries()) {
+      if (owner === sid && !ownedBefore.has(tid)) {
+        found = true;
+        break;
+      }
+    }
+    const pending = pendingSpawnStatus(sid, openerTabId, sinceAt);
+    if (!pending) break;
+    const cap = pending === "click" && !found ? deadlineClickOnly : deadlineWindowOpen;
+    if (Date.now() >= cap) break;
+    await nap(10);
+  }
+  const newIds = [];
+  for (const [tid, owner] of tabOwner.entries()) {
+    if (owner === sid && !ownedBefore.has(tid)) newIds.push(tid);
+  }
+  if (!newIds.length) return [];
+  const sessMap = new Map(tabsOf(sessions.get(sid)).map((t) => [t.tabId, t]));
+  const tabs = await Promise.all(newIds.map((tid) => chrome.tabs.get(tid).catch(() => null)));
+  const out = [];
+  for (let i = 0; i < newIds.length; i++) {
+    const tid = newIds[i];
+    if (tabOwner.get(tid) !== sid) continue;
+    const t = tabs[i];
+    const rec = sessMap.get(tid);
+    if (!t && !rec) continue;
+    out.push({
+      tabId: tid,
+      url: String(t?.pendingUrl || t?.url || rec?.url || ""),
+      title: String(t?.title || rec?.title || ""),
+    });
+  }
+  return out;
+}
+
+function normalizeSubmitArg(submit, verb = "设值") {
+  if (submit === undefined || submit === null || submit === false) return null;
+  if (typeof submit === "string") {
+    const s = submit.trim();
+    if (!s) throw new Error(`submit 不能为空字符串，什么都没${verb}。`);
+    if (parseRef(s) || parseNodeRef(s)) return { ref: s };
+    return { selector: s };
+  }
+  if (typeof submit === "object" && !Array.isArray(submit)) {
+    const hasRef = submit.ref !== undefined && submit.ref !== null && String(submit.ref).trim() !== "";
+    const hasSel = submit.selector !== undefined && submit.selector !== null && String(submit.selector).trim() !== "";
+    const hasRole = submit.role !== undefined && submit.role !== null && String(submit.role).trim() !== "";
+    const hasName = submit.name !== undefined && submit.name !== null && String(submit.name).trim() !== "";
+    const given = [hasRef ? "ref" : null, hasSel ? "selector" : null, hasRole || hasName ? "role/name" : null].filter(Boolean);
+    if (given.length !== 1) {
+      throw new Error(`submit 对象必须且只能指定 ref、selector 或 role/name 之一，什么都没${verb}。`);
+    }
+    return {
+      ...(hasRef ? { ref: String(submit.ref).trim() } : {}),
+      ...(hasSel ? { selector: String(submit.selector).trim() } : {}),
+      ...(hasRole ? { role: submit.role } : {}),
+      ...(hasName ? { name: submit.name } : {}),
+    };
+  }
+  throw new Error(`submit 必须是 ref / CSS selector 字符串，或含 { ref | selector | role, name } 的对象，什么都没${verb}。`);
+}
+
+async function runSubmitClick(tabId, sid, submitTarget, { force = false, keepObserver = false } = {}) {
+  const ownedBefore = snapshotOwnedTabIds(sid);
+  const clickStartedAt = Date.now();
+  const navBefore = lastNav.get(tabId) || 0;
+  const subHeld = submitTarget.ref && parseNodeRef(submitTarget.ref)?.targetId ? await holdOopifSessions(tabId) : null;
+  let baseline = null;
+  let settleCleaned = true;
+  try {
+    const { cx, cy, what, info, target, backendNodeId, hitCtx } = await aim(
+      tabId,
+      { ...submitTarget, force: !!force },
+      "提交"
+    );
+    if (!hitCtx?.sessionId) cursorTo(tabId, cx, cy, "click", "提交");
+    let cleaned = false;
+    try {
+      await ensureInteractive(tabId);
+      if (keepObserver) {
+        baseline = await armActionSettle(tabId);
+        settleCleaned = !baseline.armed;
+      }
+      const opts = { button: "left", clickCount: 1, modifiers: 0 };
+      noteClickSpawn(sid, tabId, { button: "left", mask: 0 });
+      if (target && !force) {
+        const p = parseRef(target);
+        Object.assign(info, await clickVerified(tabId, p.frameId, p.idx, cx, cy, opts));
+        cleaned = true;
+      } else if (backendNodeId != null && !force) {
+        Object.assign(info, await clickVerifiedNode(tabId, backendNodeId, cx, cy, opts, hitCtx));
+        cleaned = true;
+      } else {
+        await clickAt(tabId, cx, cy, { ...opts, sessionId: hitCtx?.sessionId || null });
+      }
+    } finally {
+      if (!cleaned && hitCtx?.mark) {
+        await cdpClearHit(tabId, hitCtx.mark, { sessionId: hitCtx.sessionId || null }).catch(() => {});
+      }
+    }
+    let settle = null;
+    if (baseline) {
+      try {
+        settle = await settleAfterAction(tabId, POST_ACTION_REACTION_MS, baseline, {
+          keepObserver,
+          explicitSettle: false,
+        });
+        settleCleaned = !keepObserver;
+      } catch {
+        settleCleaned = true;
+        await stopActionSettle(tabId);
+      }
+    }
+    const openedTabs = await collectCausalOpenedTabs(sid, ownedBefore, {
+      openerTabId: tabId,
+      sinceAt: clickStartedAt,
+    });
+    const navigated = info.verified === "navigated" || !!settle?.navChanged || (lastNav.get(tabId) || 0) > navBefore;
+    return {
+      submitted: {
+        clicked: what,
+        at: [cx, cy],
+        verified: info.verified || (force ? "forced" : "unknown"),
+        ...(navigated ? { navigated: true } : {}),
+        ...(openedTabs.length ? { openedTabs } : {}),
+      },
+      navTriggered: navigated,
+      settleCleaned,
+    };
+  } finally {
+    if (!keepObserver && !settleCleaned) await stopActionSettle(tabId);
+    if (subHeld) await releaseOopifSessions(tabId);
+  }
+}
+
 function isAtScrollEnd(pos, direction) {
   if (!pos) return false;
   if (direction === "down") return pos.ch > 0 && pos.y + pos.vh >= pos.ch - 1;
@@ -72,18 +221,24 @@ const actTools = {
    * activeDialog 兜住——工具描述里写明了这一点。
    */
   async click(
-    { ref, selector, x, y, button = "left", clickCount = 1, modifiers, force = false, settleMs, snapshot, tabId: wantTab } = {},
+    { ref, selector, role, name, x, y, button = "left", clickCount = 1, modifiers, force = false, settleMs, snapshot, tabId: wantTab } = {},
     sid
   ) {
     const snapMode = parseSnapshotMode(snapshot);
     const tabId = await withTarget(sid, wantTab);
+    const ownedBefore = snapshotOwnedTabIds(sid);
+    const clickStartedAt = Date.now();
     const held = parseNodeRef(ref)?.targetId ? await holdOopifSessions(tabId) : null;
     const wantSettle = Math.min(DOM_SETTLE_MAX_MS, Math.max(0, Number(settleMs) || 0));
     const effSettle = wantSettle > 0 ? wantSettle : snapMode ? POST_ACTION_REACTION_MS : 0;
     let baseline = null;
     let settleCleaned = true;
     try {
-      const { cx, cy, what, info, target, backendNodeId, hitCtx } = await aim(tabId, { ref, selector, x, y, force }, "点");
+      const { cx, cy, what, info, target, backendNodeId, hitCtx } = await aim(
+        tabId,
+        { ref, selector, role, name, x, y, force },
+        "点"
+      );
       if (!hitCtx?.sessionId) cursorTo(tabId, cx, cy, "click", Number(clickCount) > 1 ? "双击" : "点击");
       let cleaned = false;
       try {
@@ -137,11 +292,21 @@ const actTools = {
       } else {
         dlg = await scanDialogsDiff(tabId);
       }
-      const fromPage = ["clicked", ...(dlg?.active ? ["activeDialog"] : []), ...(snapRes?.snapshot ? ["snapshot"] : [])];
+      const openedTabs = await collectCausalOpenedTabs(sid, ownedBefore, {
+        openerTabId: tabId,
+        sinceAt: clickStartedAt,
+      });
+      const fromPage = [
+        "clicked",
+        ...(dlg?.active ? ["activeDialog"] : []),
+        ...(openedTabs.length ? ["openedTabs"] : []),
+        ...(snapRes?.snapshot ? ["snapshot"] : []),
+      ];
       return {
         clicked: what,
         at: [cx, cy],
         ...info,
+        ...(openedTabs.length ? { openedTabs } : {}),
         ...(wantSettle > 0 && settle
           ? {
               settleMs: wantSettle,
@@ -180,22 +345,45 @@ const actTools = {
 
   // 把鼠标移过去停住，不按下：一整类内容只有悬停才出现（顶栏下拉菜单、行尾操作按钮、tooltip）。
   // 走和 click 完全同一条寻址与校验管线，只是最后下发的是 mouseMoved 而不是 press+release。
-  async hover({ ref, selector, x, y, force = false, settleMs, tabId: wantTab } = {}, sid) {
+  async hover({ ref, selector, role, name, x, y, force = false, settleMs, snapshot, tabId: wantTab } = {}, sid) {
+    const snapMode = parseSnapshotMode(snapshot);
     const tabId = await withTarget(sid, wantTab);
     const held = parseNodeRef(ref)?.targetId ? await holdOopifSessions(tabId) : null;
+    let baseline = null;
+    let settleCleaned = true;
     try {
-      const { cx, cy, what, info, hitCtx } = await aim(tabId, { ref, selector, x, y, force }, "悬停");
+      const { cx, cy, what, info, hitCtx } = await aim(tabId, { ref, selector, role, name, x, y, force }, "悬停");
       const sessionId = hitCtx?.sessionId || null;
       if (!sessionId) cursorTo(tabId, cx, cy, "move", "悬停");
       await cdpClearHit(tabId, hitCtx?.mark, { sessionId });
       await ensureInteractive(tabId);
+      if (settleMs === undefined) {
+        baseline = await armActionSettle(tabId);
+        settleCleaned = !baseline.armed;
+      }
       await Promise.all([
         cdpSession(tabId, sessionId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0, button: "none" }),
         cdpSession(tabId, sessionId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy, button: "none" }),
       ]);
-      const wait = Math.min(DOM_SETTLE_MAX_MS, Math.max(0, settleMs === undefined ? 300 : Number(settleMs) || 0));
-      const settle = wait ? await settleDom(tabId, wait) : null;
-      return {
+      let settle = null;
+      if (settleMs === undefined) {
+        if (baseline) {
+          try {
+            settle = await settleAfterAction(tabId, 80, baseline, {
+              keepObserver: !!snapMode,
+              explicitSettle: false,
+            });
+            settleCleaned = !snapMode;
+          } catch {
+            settleCleaned = true;
+            await stopActionSettle(tabId);
+          }
+        }
+      } else {
+        const wait = Math.min(DOM_SETTLE_MAX_MS, Math.max(0, Number(settleMs) || 0));
+        settle = wait ? await settleDom(tabId, wait) : null;
+      }
+      const baseOut = {
         hovered: what,
         at: [cx, cy],
         waitedMs: settle ? settle.waitedMs : 0,
@@ -205,28 +393,343 @@ const actTools = {
         ...info,
         _fromPage: ["hovered"],
       };
+      if (!snapMode) return baseOut;
+      settleCleaned = true;
+      return await attachActionSnapshot(tabId, sid, snapMode, baseOut, { navTriggered: !!settle?.navChanged });
     } finally {
+      if (!settleCleaned) await stopActionSettle(tabId);
       if (held) await releaseOopifSessions(tabId);
     }
   },
 
   // 给表单控件设值——按控件类型选对机制，并且**设完回读校验**：checkbox / radio 与 ARIA 控件
   // 走真点击，select 按 value / 文本 / 序号匹配选项再派发 input+change，文本类走可信输入。
-  async set_value({ ref, selector, value, values, force = false, snapshot, tabId: wantTab } = {}, sid) {
+  async set_value({ ref, selector, role, name, value, values, fields, submit, force = false, snapshot, tabId: wantTab } = {}, sid) {
     const snapMode = parseSnapshotMode(snapshot);
+    const submitTarget = normalizeSubmitArg(submit, "设值");
+
+    if (fields !== undefined) {
+      if (!Array.isArray(fields) || fields.length < 1 || fields.length > 30) {
+        throw new Error("fields 必须是包含 1..30 个字段项的数组（每项提供 ref / selector / role+name 与 value），什么都没设值。");
+      }
+      const hasTopSingle =
+        (ref !== undefined && ref !== null && String(ref).trim() !== "") ||
+        (selector !== undefined && selector !== null && String(selector).trim() !== "") ||
+        (role !== undefined && role !== null) ||
+        (name !== undefined && name !== null) ||
+        value !== undefined ||
+        values !== undefined;
+      if (hasTopSingle) {
+        throw new Error("fields 不能与顶层单字段参数（ref / selector / role / name / value）同时传，什么都没设值。");
+      }
+      for (let i = 0; i < fields.length; i++) {
+        const f = fields[i];
+        if (!f || typeof f !== "object" || Array.isArray(f)) {
+          throw new Error(`fields[${i}] 必须是对象，什么都没设值。`);
+        }
+        const fHasRef = f.ref !== undefined && f.ref !== null && String(f.ref).trim() !== "";
+        const fHasSel = f.selector !== undefined && f.selector !== null && String(f.selector).trim() !== "";
+        const fRoleProv = f.role !== undefined && f.role !== null;
+        const fNameProv = f.name !== undefined && f.name !== null;
+        const fRoleValid = fRoleProv && String(f.role).trim() !== "";
+        const fNameValid = fNameProv && String(f.name).trim() !== "";
+        if ((fRoleProv || fNameProv) && !fRoleValid && !fNameValid) {
+          throw new Error(`fields[${i}] 的 role / name 不能为空字符串，什么都没设值。`);
+        }
+        const fGiven = [fHasRef ? "ref" : null, fHasSel ? "selector" : null, fRoleProv || fNameProv ? "role/name" : null].filter(Boolean);
+        if (fGiven.length === 0) {
+          throw new Error(`fields[${i}] 缺少目标（需要 ref、selector 或 role/name 之一），什么都没设值。`);
+        }
+        if (fGiven.length > 1) {
+          throw new Error(`fields[${i}] 的目标寻址方式只能给一个（收到了 ${fGiven.join(" 和 ")}），什么都没设值。`);
+        }
+        const fVals = Array.isArray(f.values) ? f.values : Array.isArray(f.value) ? f.value : null;
+        if (fVals === null && (f.value === undefined || f.value === null)) {
+          throw new Error(`fields[${i}] 缺少 value（清空传空字符串 ""），什么都没设值。`);
+        }
+      }
+
+      const tabId = await withTarget(sid, wantTab);
+      markTabDirty(tabId);
+      const unstamps = [];
+      let heldCount = 0;
+      let settleCleaned = true;
+      let baseline = null;
+      const resultsSoFar = [];
+      const failField = (idx, err) => {
+        const msg = String((err && err.message) || err);
+        const detail = { failedFieldIndex: idx, resultsSoFar };
+        throw Object.assign(new Error(`fields[${idx}] 设值失败：${msg}｜${JSON.stringify(detail)}`), detail);
+      };
+
+      try {
+        const preResolved = [];
+        const fastBatch = await fastBatchResolveFrame0Fields(tabId, fields);
+        if (fastBatch?.batchUnstamp) unstamps.push(fastBatch.batchUnstamp);
+
+        for (let i = 0; i < fields.length; i++) {
+          const f = fields[i];
+          const fastHit = fastBatch?.resolved?.[i];
+          if (fastHit?.ok && fastHit.handle) {
+            preResolved.push({
+              key: i,
+              ref: fastHit.ref,
+              handle: fastHit.handle,
+              sessionId: null,
+              info: null,
+              force: !!(f.force ?? force),
+            });
+            continue;
+          }
+          try {
+            const tgt = await resolveTarget(tabId, f, {
+              verb: "设值",
+              tool: "browser_set",
+              singleSelectorControl: true,
+            });
+            const bridged = await handleFromRef(tabId, tgt.ref);
+            if (bridged.unstamp) unstamps.push(bridged.unstamp);
+            if (bridged.held) heldCount++;
+            else if (bridged.handle.targetId) {
+              await holdOopifSessions(tabId);
+              heldCount++;
+            }
+            const { sessionId } = await nodeSendTarget(tabId, bridged.handle, tgt.ref);
+            preResolved.push({
+              key: i,
+              ref: tgt.ref,
+              handle: bridged.handle,
+              sessionId,
+              info: null,
+              force: !!(f.force ?? force),
+            });
+          } catch (e) {
+            if (i === 0) failField(0, e);
+            preResolved.push({ key: i, deferred: true });
+          }
+        }
+
+        await Promise.all(
+          preResolved.map(async (p) => {
+            if (p.deferred) return;
+            p.info = await cdpElementInfo(tabId, p.handle.backendNodeId, { sessionId: p.sessionId });
+          })
+        );
+
+        const preSettled = await batchSettleTargets(
+          tabId,
+          preResolved.filter((p) => !p.deferred)
+        );
+
+        let ensuredInteractive = false;
+        let domMayHaveMutated = false;
+        if (snapMode && !submitTarget) {
+          baseline = await armActionSettle(tabId);
+          settleCleaned = !baseline.armed;
+        }
+
+        for (let i = 0; i < fields.length; i++) {
+          const f = fields[i];
+          const fForce = !!(f.force ?? force);
+          const fVals = Array.isArray(f.values) ? f.values : Array.isArray(f.value) ? f.value : null;
+          const fScalar = fVals === null ? f.value : fVals.length === 1 ? fVals[0] : undefined;
+
+          let entry = preResolved[i];
+          try {
+            if (!entry || entry.deferred) {
+              const tgt = await resolveTarget(tabId, f, {
+                verb: "设值",
+                tool: "browser_set",
+                singleSelectorControl: true,
+              });
+              const bridged = await handleFromRef(tabId, tgt.ref);
+              if (bridged.unstamp) unstamps.push(bridged.unstamp);
+              if (bridged.held) heldCount++;
+              else if (bridged.handle.targetId) {
+                await holdOopifSessions(tabId);
+                heldCount++;
+              }
+              const { sessionId } = await nodeSendTarget(tabId, bridged.handle, tgt.ref);
+              const info = await cdpElementInfo(tabId, bridged.handle.backendNodeId, { sessionId });
+              entry = { key: i, ref: tgt.ref, handle: bridged.handle, sessionId, info, force: fForce };
+            } else if (domMayHaveMutated) {
+              entry.info = await cdpElementInfo(tabId, entry.handle.backendNodeId, { sessionId: entry.sessionId });
+            }
+
+            const { ref: fRef, handle: fHandle, sessionId: fSid, info } = entry;
+            const nodeId = fHandle.backendNodeId;
+            const at = { sessionId: fSid };
+            const kind = info.kind;
+            const isSecret = !!info.secret || info.type === "password" || info.type === "hidden";
+            const point = (px, py, lbl) => {
+              if (!fSid) cursorTo(tabId, px, py, "click", lbl);
+            };
+
+            if (fVals !== null && kind !== "select" && fVals.length !== 1) {
+              throw new Error(`只有 <select multiple> 收一组值，<${info.tag}${info.type ? " type=" + info.type : ""}> 收不了（给了 ${fVals.length} 个）。`);
+            }
+            if (info.disabled) {
+              throw new Error(`<${info.tag}${info.type ? " type=" + info.type : ""}> 是 disabled 的，设不进去。`);
+            }
+            if (info.readOnly) {
+              throw new Error(`<${info.tag}${info.type ? " type=" + info.type : ""}> 是 readonly 的，设不进去。`);
+            }
+            if (kind === "file") {
+              throw new Error(`<input type=file> 不能用 browser_set 设值，请改用 browser_upload_file。`);
+            }
+            if (kind === "other" && !info.hasValueProp) {
+              throw new Error(
+                `<${info.tag}>${info.role ? ` role="${info.role}"` : ""} 不是表单控件，也没有 value 属性，设不进去。` +
+                  (info.controlHint ? `关联控件是 ${info.controlHint}。` : "")
+              );
+            }
+
+            if (kind === "aria-toggle") {
+              if (!ensuredInteractive) {
+                await ensureInteractive(tabId);
+                ensuredInteractive = true;
+              }
+              const want = fScalar === true || fScalar === "true" || fScalar === 1 || fScalar === "1" || fScalar === "on";
+              const attr = info.toggleAttr;
+              if (info.toggleRadio && !want) {
+                throw new Error(`role=${info.role} 是单选语义，不能「取消选中」。`);
+              }
+              if (info.toggleState === String(want)) {
+                resultsSoFar.push({ index: i, ref: fRef, kind, role: info.role, value: want, changed: false, ok: true, [attr]: info.toggleState });
+                continue;
+              }
+              const r = await cdpResolveNode(tabId, fHandle, {
+                force: fForce,
+                preSettledCenter: preSettled.get(i) || null,
+              });
+              point(r.x, r.y, want ? "打开" : "关闭");
+              const v = fForce
+                ? (await clickAt(tabId, r.x, r.y, { sessionId: fSid }), { forced: true })
+                : await clickVerifiedNode(tabId, nodeId, r.x, r.y, {}, r.hitCtx);
+              const after = await cdpElementInfo(tabId, nodeId, at);
+              if (after.toggleState !== String(want)) {
+                throw new Error(`点了 <${info.tag} role="${info.role}"> 但 ${attr} 没变成 ${want}（当前 ${JSON.stringify(after.toggleState)}）。`);
+              }
+              domMayHaveMutated = true;
+              resultsSoFar.push({ index: i, ref: fRef, kind, role: info.role, value: want, changed: true, ok: true, [attr]: after.toggleState, ...v });
+              continue;
+            }
+
+            if (kind === "checkbox" || kind === "radio") {
+              if (!ensuredInteractive) {
+                await ensureInteractive(tabId);
+                ensuredInteractive = true;
+              }
+              const want = fScalar === true || fScalar === "true" || fScalar === 1 || fScalar === "1" || fScalar === "on";
+              if (kind === "radio" && !want) {
+                throw new Error("单选框不能「取消选中」，只能选中同组里的另一个。");
+              }
+              if (info.checked === want) {
+                resultsSoFar.push({ index: i, ref: fRef, kind, value: want, changed: false, ok: true });
+                continue;
+              }
+              const r = await cdpResolveNode(tabId, fHandle, {
+                force: fForce,
+                preSettledCenter: preSettled.get(i) || null,
+              });
+              point(r.x, r.y, want ? "勾选" : "取消勾选");
+              const v = fForce
+                ? (await clickAt(tabId, r.x, r.y, { sessionId: fSid }), { forced: true })
+                : await clickVerifiedNode(tabId, nodeId, r.x, r.y, {}, r.hitCtx);
+              const after = await cdpElementInfo(tabId, nodeId, at);
+              if (after.checked !== want) {
+                throw new Error(`点了 ${info.tag}（${r.x}, ${r.y}）但状态没变成 ${want}（当前 ${after.checked}）。`);
+              }
+              domMayHaveMutated = true;
+              resultsSoFar.push({ index: i, ref: fRef, kind, value: want, changed: true, ok: true, ...v });
+              continue;
+            }
+
+            const targetVal = fVals !== null && kind === "select" ? fVals : fScalar;
+            const res = await cdpSetValue(tabId, nodeId, targetVal, kind, { sessionId: fSid, secret: isSecret });
+            if (res.error) throw new Error(res.error);
+            if (kind === "select") domMayHaveMutated = true;
+            if (isSecret) {
+              resultsSoFar.push({ index: i, ref: fRef, kind, ok: res.ok !== false, valueRedacted: true });
+            } else if (kind === "text" || kind === "contenteditable") {
+              resultsSoFar.push({
+                index: i,
+                ref: fRef,
+                kind,
+                ok: res.ok !== false,
+                value: String(fScalar),
+                readBack: typeof res.value === "string" ? res.value : String(fScalar),
+              });
+            } else {
+              resultsSoFar.push({ index: i, ref: fRef, kind, ...res });
+            }
+          } catch (e) {
+            failField(i, e);
+          }
+        }
+
+        let submitOut = null;
+        let navTriggered = false;
+        if (submitTarget) {
+          const subRes = await runSubmitClick(tabId, sid, submitTarget, {
+            force: !!force,
+            keepObserver: !!snapMode,
+          });
+          submitOut = subRes.submitted;
+          navTriggered = subRes.navTriggered;
+          settleCleaned = subRes.settleCleaned;
+        } else if (snapMode && baseline) {
+          const settle = await settleAfterAction(tabId, POST_ACTION_REACTION_MS, baseline, { keepObserver: true }).catch(() => null);
+          navTriggered = !!settle?.navChanged;
+          settleCleaned = true;
+        }
+
+        const fromPage = [];
+        if (resultsSoFar.some((r) => r.label !== undefined || r.labels !== undefined)) fromPage.push("results");
+        if (submitOut) {
+          fromPage.push("submitted");
+          if (submitOut.openedTabs?.length) fromPage.push("openedTabs");
+        }
+        const multiOut = {
+          ok: true,
+          tabId,
+          count: resultsSoFar.length,
+          results: resultsSoFar,
+          ...(submitOut ? { submitted: submitOut } : {}),
+          ...(fromPage.length ? { _fromPage: fromPage } : {}),
+        };
+        if (!snapMode) return multiOut;
+        settleCleaned = true;
+        return await attachActionSnapshot(tabId, sid, snapMode, multiOut, { navTriggered });
+      } finally {
+        if (!settleCleaned) await stopActionSettle(tabId);
+        if (unstamps.length) await Promise.all(unstamps.map((fn) => fn()));
+        for (let h = 0; h < heldCount; h++) await releaseOopifSessions(tabId);
+      }
+    }
+
     const tabId = await withTarget(sid, wantTab);
     markTabDirty(tabId);
     const hasRef = ref !== undefined && ref !== null && String(ref).trim() !== "";
     const hasSel = selector !== undefined && selector !== null && String(selector).trim() !== "";
-    if (hasRef && hasSel) {
+    const roleProv = role !== undefined && role !== null;
+    const nameProv = name !== undefined && name !== null;
+    const hasRoleName =
+      (roleProv && String(role).trim() !== "") ||
+      (nameProv && String(name).trim() !== "");
+    if ((roleProv || nameProv) && !hasRoleName && !hasRef && !hasSel) {
+      throw new Error("role / name 不能为空字符串，什么都没设值。");
+    }
+    const given = [hasRef ? "ref" : null, hasSel ? "selector" : null, roleProv || nameProv ? "role/name" : null].filter(Boolean);
+    if (given.length > 1) {
       throw new Error(
-        `ref 和 selector 只能给一个，收到了两个（ref=${JSON.stringify(ref)}、selector=${JSON.stringify(selector)}），什么都没设值。` +
-          `手上有 ref 就只给 ref；否则给能唯一匹配目标控件的 CSS selector。`
+        `${given.join(" 和 ")} 只能给一个，收到了多个（ref=${JSON.stringify(ref)}、selector=${JSON.stringify(selector)}），什么都没设值。` +
+          `手上有 ref 就只给 ref；否则给能唯一匹配目标控件的 CSS selector 或精确的 role/name。`
       );
     }
-    if (!hasRef && !hasSel) {
+    if (!given.length) {
       throw new Error(
-        "需要 ref 或 selector 之一：ref 来自 browser_read_page（ref_N / ref_N@f7）或 browser_find（ref_b123）；" +
+        "需要 ref 或 selector 之一（或给精确的 role/name，批量设值传 fields）：ref 来自 browser_read_page（ref_N / ref_N@f7）或 browser_find（ref_b123）；" +
           "或者给唯一匹配目标表单控件的 CSS selector（如 \"#status-filter\"）。"
       );
     }
@@ -243,6 +746,8 @@ const actTools = {
         );
       }
       ref = found.ref;
+    } else if (hasRoleName) {
+      ref = (await resolveRoleName(tabId, { role, name }, { verb: "设值", tool: "browser_set" })).ref;
     }
     const bridged = await handleFromRef(tabId, ref);
     const handle = bridged.handle;
@@ -287,7 +792,7 @@ const actTools = {
         if (kind === "checkbox" || kind === "radio" || kind === "text" || kind === "contenteditable" || kind === "aria-toggle")
           await ensureInteractive(tabId);
 
-        if (snapMode) {
+        if (snapMode && !submitTarget) {
           baseline = await armActionSettle(tabId);
           settleCleaned = !baseline.armed;
         }
@@ -351,10 +856,26 @@ const actTools = {
         }
 
         if (kind === "text" || kind === "contenteditable") {
-          const r = await cdpResolveNode(tabId, handle, { force: !!force });
-          point(r.x, r.y, "填写");
-          if (force) await clickAt(tabId, r.x, r.y, { sessionId });
-          else await clickVerifiedNode(tabId, nodeId, r.x, r.y, {}, r.hitCtx);
+          let focusedViaOverlay = false;
+          try {
+            const r = await cdpResolveNode(tabId, handle, { force: !!force });
+            point(r.x, r.y, "填写");
+            if (force) await clickAt(tabId, r.x, r.y, { sessionId });
+            else await clickVerifiedNode(tabId, nodeId, r.x, r.y, {}, r.hitCtx);
+          } catch (e) {
+            if (!force && /不可操作（occluded）/.test(String(e?.message || ""))) {
+              const ov = await tryTightOverlayFocus(tabId, ref, { handle, sessionId });
+              if (ov) {
+                point(ov.x, ov.y, "填写");
+                focusedViaOverlay = true;
+              } else {
+                throw e;
+              }
+            } else {
+              throw e;
+            }
+          }
+          void focusedViaOverlay;
           if (String(scalar) === "") {
             await dispatchSelectAll(send, { deleteSelection: true });
           } else {
@@ -372,18 +893,37 @@ const actTools = {
           };
         }
 
-        const res = await cdpSetValue(tabId, nodeId, vals !== null && kind === "select" ? vals : scalar, kind, at);
+        const isSecret = !!info.secret || info.type === "password" || info.type === "hidden";
+        const res = await cdpSetValue(tabId, nodeId, vals !== null && kind === "select" ? vals : scalar, kind, {
+          ...at,
+          secret: isSecret,
+        });
         if (res.error) throw new Error(res.error);
         return { ref, kind, ...res };
       })();
 
-      if (!snapMode) return coreOut;
-      let settle = null;
-      if (baseline) {
-        settle = await settleAfterAction(tabId, POST_ACTION_REACTION_MS, baseline, { keepObserver: true }).catch(() => null);
+      let finalOut = coreOut;
+      let navTriggered = false;
+      if (submitTarget) {
+        const subRes = await runSubmitClick(tabId, sid, submitTarget, {
+          force: !!force,
+          keepObserver: !!snapMode,
+        });
+        const fp = Array.isArray(finalOut._fromPage) ? [...finalOut._fromPage] : [];
+        if (!fp.includes("submitted")) fp.push("submitted");
+        if (subRes.submitted.openedTabs?.length && !fp.includes("openedTabs")) fp.push("openedTabs");
+        finalOut = { ...finalOut, submitted: subRes.submitted, _fromPage: fp };
+        navTriggered = subRes.navTriggered;
+        settleCleaned = subRes.settleCleaned;
+      } else if (snapMode && baseline) {
+        const settle = await settleAfterAction(tabId, POST_ACTION_REACTION_MS, baseline, { keepObserver: true }).catch(() => null);
+        navTriggered = !!settle?.navChanged;
+        settleCleaned = true;
       }
+
+      if (!snapMode) return finalOut;
       settleCleaned = true;
-      return attachActionSnapshot(tabId, sid, snapMode, coreOut, { navTriggered: !!settle?.navChanged });
+      return attachActionSnapshot(tabId, sid, snapMode, finalOut, { navTriggered });
     } finally {
       if (!settleCleaned) await stopActionSettle(tabId);
       if (bridged.unstamp) await bridged.unstamp();
@@ -392,12 +932,30 @@ const actTools = {
   },
 
   // 打字。默认走可信输入（Input.insertText，perKey 时逐键发）；clear 先清空、pressEnter 打完回车；
-  // 带 ref / selector 时先照 click 那条管线把目标聚焦好再打。
-  async type_text({ text, ref, selector, clear = false, pressEnter = false, perKey = false, force = false, snapshot, tabId: wantTab } = {}, sid) {
+  // 带 ref / selector / role+name 时先照 click 那条管线把目标聚焦好再打。
+  async type_text(
+    { text, ref, selector, role, name, clear = false, pressEnter = false, perKey = false, force = false, snapshot, tabId: wantTab } = {},
+    sid
+  ) {
     const snapMode = parseSnapshotMode(snapshot);
+    const hasRef = ref !== undefined && ref !== null && String(ref).trim() !== "";
+    const hasSel = selector !== undefined && selector !== null && String(selector).trim() !== "";
+    const roleProv = role !== undefined && role !== null;
+    const nameProv = name !== undefined && name !== null;
+    const hasRoleName =
+      (roleProv && String(role).trim() !== "") ||
+      (nameProv && String(name).trim() !== "");
+    if ((roleProv || nameProv) && !hasRoleName && !hasRef && !hasSel) {
+      throw new Error("role / name 不能为空字符串，什么都没输入。");
+    }
+    const given = [hasRef ? "ref" : null, hasSel ? "selector" : null, roleProv || nameProv ? "role/name" : null].filter(Boolean);
+    if (given.length > 1) {
+      throw new Error(`ref、selector、role/name 只能给一个（收到了 ${given.join(" 和 ")}），什么都没输入。`);
+    }
     const tabId = await withTarget(sid, wantTab);
     markTabDirty(tabId);
-    if (selector && !ref) ref = (await resolveSelector(tabId, selector)).ref;
+    if (hasSel) ref = (await resolveSelector(tabId, selector, { verb: "输入", tool: "browser_type" })).ref;
+    else if (hasRoleName) ref = (await resolveRoleName(tabId, { role, name }, { verb: "输入", tool: "browser_type" })).ref;
     const handle = ref ? parseNodeRef(ref) : null;
     const held = handle?.targetId ? await holdOopifSessions(tabId) : null;
     let baseline = null;
@@ -522,13 +1080,17 @@ const actTools = {
 
   // 滚动。**滚完要回答「到底滚没滚」**：mouseWheel 的回执只表示事件被派发出去了，落点不可滚、
   // 被 overscroll-behavior 吃掉、或落在 overflow:hidden 的元素上时页面纹丝不动。校验默认开、无开关。
-  async scroll({ direction = "down", amount = 400, x = 300, y = 300, ref, selector, tabId: wantTab } = {}, sid) {
+  async scroll({ direction = "down", amount = 400, x = 300, y = 300, ref, selector, snapshot, tabId: wantTab } = {}, sid) {
+    const snapMode = parseSnapshotMode(snapshot);
     const tabId = await withTarget(sid, wantTab);
     if (ref && selector)
       throw new Error(
         `ref 和 selector 只能给一个，收到了两个（ref=${JSON.stringify(ref)}、selector=${JSON.stringify(selector)}），什么都没滚。`
       );
-    if (ref || selector) return scrollTarget(tabId, { direction, amount, ref, selector });
+    if (ref || selector) {
+      const targetOut = await scrollTarget(tabId, { direction, amount, ref, selector });
+      return snapMode ? await attachActionSnapshot(tabId, sid, snapMode, targetOut) : targetOut;
+    }
     await ensureInteractive(tabId);
     const d = Number(amount);
     const delta = {
@@ -563,11 +1125,11 @@ const actTools = {
     });
 
     const out = { scrolled: direction, amount: d };
-    if (!before) return out;
+    if (!before) return snapMode ? await attachActionSnapshot(tabId, sid, snapMode, out) : out;
 
     const wasAtEnd = isAtScrollEnd(before, direction);
     let after = before;
-    for (const wait of [0, 40, 80, 160, 120]) {
+    for (const wait of [0, 16, 32, 80, 120]) {
       if (wait) await nap(wait);
       const p = await readPos();
       if (p) after = p;
@@ -596,7 +1158,7 @@ const actTools = {
           "换个 x/y 落到真正要滚的区域上，或者用 browser_eval 里 el.scrollTop / scrollIntoView 直接滚那个容器。";
       }
     }
-    return out;
+    return snapMode ? await attachActionSnapshot(tabId, sid, snapMode, out) : out;
   },
 
   /*

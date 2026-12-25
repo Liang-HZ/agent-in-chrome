@@ -63,9 +63,9 @@ const NO_PLACEHOLDER_ARGS = new Map([
 ]);
 
 const TOOL_NO_PLACEHOLDER_ARGS = new Map([
-  ["browser_fetch", new Set(["url", "headers", "query", "body", "json", "outFile"])],
+  ["browser_fetch", new Set(["url", "urls", "headers", "query", "body", "json", "outFile"])],
   ["browser_wait_for", new Set(["js", "expression"])],
-  ["browser_eval", new Set(["expression", "code", "script"])],
+  ["browser_eval", new Set(["expression", "code", "script", "fn", "function"])],
 ]);
 
 function assertNoSwitchPlaceholder(v, at, toolName = null, isTop = true, underBlockedKey = null) {
@@ -271,6 +271,24 @@ function createBatchTool({ getByName, hasTool, isVisible, disabledHint, normaliz
       plan.push({ spec, args: normMerged, name });
     }
 
+    const formatResults = (rows, compact) => {
+      if (!compact) return rows;
+      const last = rows.length - 1;
+      return rows.map((r, idx) => {
+        if (!r.ok || idx === last) return r;
+        const d = r.result && typeof r.result === "object" ? r.result : null;
+        return {
+          index: idx,
+          tool: r.tool,
+          ok: true,
+          ...(d?.tabId != null ? { tabId: d.tabId } : {}),
+          ...(d?.verified !== undefined ? { verified: d.verified } : {}),
+          ...(d?.openedTabs ? { openedTabs: d.openedTabs } : {}),
+        };
+      });
+    };
+
+    const compactOut = args?.compact === true;
     const batchId = `batch#${++batchSeq}`;
     const results = [];
     for (let i = 0; i < plan.length; i++) {
@@ -278,7 +296,7 @@ function createBatchTool({ getByName, hasTool, isVisible, disabledHint, normaliz
       try {
         const data = await runTool(spec, resolvePlaceholders(a, i, results), {
           ...ctx,
-          batch: { of: batchId, index: i + 1 },
+          batch: { of: batchId, index: i + 1, stepIndex: i, isLast: i === plan.length - 1 },
         });
         results.push({ step: i + 1, tool: name, ok: true, result: data });
       } catch (e) {
@@ -291,7 +309,7 @@ function createBatchTool({ getByName, hasTool, isVisible, disabledHint, normaliz
           failedAt: i + 1,
           failedTool: name,
           error: msg,
-          results,
+          results: formatResults(results, compactOut),
           hint:
             `第 ${i + 1} 步失败，后面 ${plan.length - i - 1} 步没有执行。` +
             `前 ${i} 步已经真的做过了，不要整批重跑——先按上面的 results 确认页面现在是什么状态，` +
@@ -299,7 +317,7 @@ function createBatchTool({ getByName, hasTool, isVisible, disabledHint, normaliz
         };
       }
     }
-    return { ok: true, ran: plan.length, total: plan.length, results };
+    return { ok: true, ran: plan.length, total: plan.length, results: formatResults(results, compactOut) };
   }
 
   return batchTool;

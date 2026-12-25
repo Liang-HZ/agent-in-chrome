@@ -9,7 +9,12 @@ MCP server ── 内存里的假 port ── extension/sw.js（同进程 import
 ```
 
 **工具行为和桌面模式一致**——两边跑的是同一个 `extension/sw.js`，只是脚下那层
-`chrome.*` 换成了 `mcp/cdp/chrome-shim.mjs` 用 CDP 实现的一份。
+`chrome.*` 换成了 `mcp/cdp/chrome-shim.mjs` 用 CDP 实现的一份。包括单步内联
+`snapshot: "compact"`（`<= 8,500 B`）、`waitUntil: "domcontentloaded" | "commit"`、
+复合填表 `browser_set({ fields, submit })`、精确 `{ role, name }` 寻址、声明式
+`browser_read_page({ extract })`、批量 `browser_fetch({ urls })` / `browser_request_detail({ requestIds })`、
+`browser_batch({ compact: true })`、`click.openedTabs` 以及 O(1) 并行 `browser_close_all`，
+在 CLI 模式下行为完全相同。
 
 用的是**你机器上那个正式版 Chrome**，不是 Chrome for Testing：指纹就该是它本来的样子
 （CfT 的 `userAgentData.brands` 里写着 "Google Chrome for Testing"，版本还落后好几个大版本）。

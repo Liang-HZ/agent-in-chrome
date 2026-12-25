@@ -72,7 +72,7 @@ function sweepClient(sessionId) {
     process.env.AGENT_IN_CHROME_E2E_LAUNCHER || defaultMcpLauncher();
   const p = spawnMcpLauncher(launcher, {
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, AGENT_IN_CHROME_SESSION_ID: sessionId },
+    env: { ...process.env, AGENT_IN_CHROME_SESSION_ID: sessionId, AGENT_IN_CHROME_TRACE: "off" },
   });
   let buf = "";
   const waiters = new Map();

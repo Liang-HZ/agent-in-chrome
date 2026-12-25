@@ -2,7 +2,7 @@
 
 import { DEFAULT_STATE, DORMANT_COLOR, DORMANT_GRACE_MS, DORMANT_SWEEP_ALARM, GROUP_COLORS, GROUP_TITLE, RECLAIM_GRACE_MS, S, STATES, STATE_COLORS, SW_HOOKS, agentBySid, attached, bodyBytes, clearSnapSigForSid, consoleRing, emulated, ensureRestored, groupLedgerDrop, groupLedgerWrite, humanHold, isOurGroup, ledgerDrop, ledgerInvalidate, ledgerRead, ledgerWrite, netMark, networkRing, ourTabs, persist, prefGet, pruneLedgers, ringBreaks, sess, sessions, tabDirty, tabOwner, tabsOf, throwIfHeld, wsRing } from "./state.js";
 import { pruneCookieGate } from "./cookie-gate.js";
-import { CDP_RECOVER_GRACE_MS, SPAWN_INTENT_GRACE_MS, attach, cdp, cdpRecoveredAt, createOwnTab, creatingOwnTab, detach, forgetCdp, injectCapped, lastActionAt, pendingFocusLoss, primeForeground, renewOverlay, restoreForeground, takeSpawnIntent, wakeTab } from "./cdp-core.js";
+import { CDP_RECOVER_GRACE_MS, SPAWN_INTENT_GRACE_MS, attach, cdp, cdpRecoveredAt, createOwnTab, creatingOwnTab, detach, forgetCdp, hasPendingSpawnIntent, injectCapped, lastActionAt, pendingFocusLoss, primeForeground, renewOverlay, restoreForeground, takeSpawnIntent, wakeTab } from "./cdp-core.js";
 import { removeOverlayAgent } from "./injected-page.js";
 
 /*
@@ -274,7 +274,11 @@ function envelopePageFor(sidStr, rawArgs, data) {
   return null;
 }
 
+const WAKE_COALESCE_MS = 500;
+const lastWakeOverlayAt = new Map();
+
 function forgetTab(tabId) {
+  lastWakeOverlayAt.delete(tabId);
   forgetCdp(tabId);
   consoleRing.delete(tabId);
   networkRing.delete(tabId);
@@ -294,6 +298,7 @@ function forgetTab(tabId) {
 
 const handleDebuggerDetach = async (source) => {
   if (source.tabId != null) {
+    lastWakeOverlayAt.delete(source.tabId);
     await ensureRestored();
     const recoveredAt = cdpRecoveredAt.get(source.tabId);
     if (recoveredAt && Date.now() - recoveredAt < CDP_RECOVER_GRACE_MS && attached.has(source.tabId)) return;
@@ -318,9 +323,17 @@ const handleTabGroupRemoved = (group) => {
   if (group && typeof group.id === "number") groupLedgerDrop(group.id);
 };
 
+let inFlightSpawnClaims = 0;
+
+function pendingSpawnStatus(sid, openerTabId, sinceAt = 0) {
+  if (inFlightSpawnClaims > 0) return "claiming";
+  return hasPendingSpawnIntent(sid, openerTabId, sinceAt);
+}
+
 const handleTabCreated = async (tab) => {
+  if (!tab || typeof tab.id !== "number" || creatingOwnTab) return;
+  inFlightSpawnClaims++;
   try {
-    if (!tab || typeof tab.id !== "number") return;
     await ensureRestored();
     if (tabOwner.has(tab.id)) return;
     if (creatingOwnTab) return;
@@ -340,6 +353,8 @@ const handleTabCreated = async (tab) => {
     await attach(tab.id).catch((e) => console.warn("认领的新页挂调试器失败:", e));
   } catch (e) {
     console.warn("认领页面自开的标签页失败:", e);
+  } finally {
+    inFlightSpawnClaims = Math.max(0, inFlightSpawnClaims - 1);
   }
 };
 
@@ -384,6 +399,7 @@ function holdTab(sid, tabId, url, title, openedAs = undefined) {
 }
 
 function dropTab(sid, tabId) {
+  lastWakeOverlayAt.delete(tabId);
   clearSnapSigForSid(tabId, sid);
   const s = sessions.get(sid);
   if (!s) return;
@@ -493,7 +509,7 @@ async function requireTarget(sid, tabId) {
   );
 }
 
-async function withTarget(sid, tabId) {
+async function withTarget(sid, tabId, fn, _opts) {
   const id = await requireTarget(sid, tabId);
   // 用户手动接管中：这一页对工具暂停服务。挂在目标解析的必经路上，
   // 所有按 tabId 干活的工具（含 cdp_raw、batch 里的每一步）都过这道闸
@@ -505,11 +521,17 @@ async function withTarget(sid, tabId) {
     throw new Error(`之前的标签页 ${id} 已经关掉了。用 new_tab 开一个新的，或 tab_use 接管别的。`);
   }
   holdTab(sid, id, tab.url, tab.title);
+  const wasAttached = attached.has(id);
   // attach 是幂等的：SW 被回收后调试器会掉，这里自动补上，调用方无感
   await attach(id);
-  await wakeTab(id);
+  const now = Date.now();
+  const prevWake = wasAttached ? lastWakeOverlayAt.get(id) : null;
+  if (!prevWake || prevWake.sid !== sid || now - prevWake.at >= WAKE_COALESCE_MS) {
+    lastWakeOverlayAt.set(id, { sid, at: now });
+    await wakeTab(id);
+  }
   renewOverlay(id);
-  return id;
+  return typeof fn === "function" ? fn(id) : id;
 }
 
 /* 放开一个标签页：断调试器、解除归属、从会话的持有列表里摘掉 */
@@ -989,6 +1011,7 @@ export {
   onSessionEnd,
   openAgentWindow,
   orphanGroups,
+  pendingSpawnStatus,
   reclaimForSid,
   releaseBookkeeping,
   releaseTab,

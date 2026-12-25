@@ -12,11 +12,22 @@
 
 ## 页面自己开出来的新页
 
-在你的页上点了 `target=_blank` 链接、或者页面自己 `window.open`(OAuth 弹窗之类),开出来的新页**一出生就归你**:进本会话的持有清单、进角标计数、带上接管遮蔽,`browser_status` 里能直接看到它的 `tabId`,拿这个 tabId 照常读页面/点/输入。收尾时 `browser_close_all` 把它当你自己开的页关掉。
+在你的页上点了 `target=_blank` 链接、或者页面自己 `window.open`(OAuth 弹窗之类),开出来的新页**一出生就归你**:进本会话的持有清单、进角标计数、带上接管遮蔽,收尾时 `browser_close_all` 把它当你自己开的页关掉。
 
-所以点完跳转链接之后,先 `browser_status` 拿新页的 `tabId`,不用再 `tabs_list` + `tab_use` 去"捡"它。
+`browser_click` 与 `browser_set({ submit })` 会直接返回因果新开的标签页数组 `openedTabs: [{ tabId, url, title }]`。拿到后直接一步接管并读取新页,无需再调 `tabs_list` 或 `browser_status`:
+
+```
+browser_tab_use { tabId: openedTabs[0].tabId, snapshot: "compact" }
+```
+
+只有在非点击触发的异步弹窗、或忘记了已有 `tabId` 时,才用 `browser_status` 兜底查看持有清单。
 
 新页出生的那一瞬间 Chrome 会把它放到前台(你的点击算用户手势),扩展当场就把用户原来那张活动页换回去,几十毫秒的事——**你不用为此做任何事,也别自己去 activate 任何页**。用户在别的 app 时 Chrome 仍会被提到前面,那一格扩展兜不住。
+
+## 开页速度与收尾
+
+- 广告/tracker 较重的站点用 `browser_new_tab` / `browser_navigate` 时传 `waitUntil: "domcontentloaded"`（或 `"commit"`）+ 可选 `settleMs` 与 `snapshot: "compact"`:跳过等待全部慢图片与统计脚本（`load`），立即拿回已水合的紧凑快照。
+- `browser_close_all` 对待关/待还页走 O(1) 并行收尾（`detach({ closing: true })` + 批量 `ungroup`/`remove`），多页任务收工无须逐个关。
 
 ## subagent 并发
 

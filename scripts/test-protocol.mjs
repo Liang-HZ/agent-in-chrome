@@ -1137,6 +1137,239 @@ console.log("\n\x1b[1m14. OPT-4 & P0-1: 桥接回包捎带 page 零探针往返�
   owner.p.kill();
 }
 
+console.log("\n\x1b[1m15. A-06 / A-07 / M-04 / A-10: 参数别名归一、batch({ compact:true })、batchHint 与 patch 版本漂移提示\x1b[0m");
+{
+  const sock = path.join(TMP, "ws5-proto.sock");
+  const traceDir = path.join(TMP, "ws5-traces");
+  fs.mkdirSync(path.dirname(sock), { recursive: true });
+  fs.mkdirSync(traceDir, { recursive: true });
+  const token = getToken(path.dirname(sock));
+  const srv = startServer("ws5-proto", {
+    AGENT_IN_CHROME_SOCK: sock,
+    AGENT_IN_CHROME_TRACE_DIR: traceDir,
+    AGENT_IN_CHROME_FAKE_VERSION: "0.62.2",
+  });
+  await initClient(srv);
+  await until(() => fs.existsSync(sock), 4000);
+
+  const seenFrames = [];
+  const hConn = net.connect(ep(sock));
+  hConn.setEncoding("utf8");
+  let hBuf = "";
+  hConn.on("data", (d) => {
+    hBuf += d;
+    let i;
+    while ((i = hBuf.indexOf("\n")) >= 0) {
+      const line = hBuf.slice(0, i).trim();
+      hBuf = hBuf.slice(i + 1);
+      if (!line) continue;
+      const m = JSON.parse(line);
+      if (m.type === "challenge") {
+        const cnonce = handshakeNonce();
+        hConn.write(
+          JSON.stringify({
+            type: "hello",
+            role: "host",
+            pid: 88,
+            nonce: cnonce,
+            proof: handshakeProof(token, "client", m.nonce, cnonce),
+          }) + "\n"
+        );
+        hConn.write(JSON.stringify({ type: "hello", role: "extension", version: "0.62.1" }) + "\n");
+      } else if (m.type === "call") {
+        seenFrames.push(m);
+        if (m.tool === "click" && m.args?.selector === "#fail-here") {
+          hConn.write(
+            JSON.stringify({
+              id: m.id,
+              type: "result",
+              ok: false,
+              error: "目标按钮不存在",
+              page: { tabId: 9, url: "https://app.test/list", title: "列表" },
+            }) + "\n"
+          );
+        } else if (m.tool === "click") {
+          hConn.write(
+            JSON.stringify({
+              id: m.id,
+              type: "result",
+              ok: true,
+              page: { tabId: 9, url: "https://app.test/list", title: "列表" },
+              data: {
+                clicked: "ref_1 <a> 详情",
+                at: [40, 50],
+                verified: "hit",
+                tabId: 9,
+                openedTabs: [{ tabId: 12, url: "https://app.test/detail/42", title: "详情页 42" }],
+                verboseIntermediate: "X".repeat(1200),
+                _fromPage: ["clicked", "openedTabs"],
+              },
+            }) + "\n"
+          );
+        } else if (m.tool === "tab_use") {
+          hConn.write(
+            JSON.stringify({
+              id: m.id,
+              type: "result",
+              ok: true,
+              page: { tabId: m.args?.tabId || 12, url: "https://app.test/detail/42", title: "详情页 42" },
+              data: {
+                tabId: m.args?.tabId || 12,
+                url: "https://app.test/detail/42",
+                title: "详情页 42",
+                note: "Y".repeat(800),
+                _fromPage: ["title"],
+              },
+            }) + "\n"
+          );
+        } else if (m.tool === "read_page") {
+          hConn.write(
+            JSON.stringify({
+              id: m.id,
+              type: "result",
+              ok: true,
+              page: { tabId: m.args?.tabId || 12, url: "https://app.test/detail/42", title: "详情页 42" },
+              data: {
+                tabId: m.args?.tabId || 12,
+                url: "https://app.test/detail/42",
+                title: "详情页 42",
+                elementsCompact: ['ref_1 button "批准" @50,60'],
+                text: "订单详情正文",
+                _fromPage: ["title", "text", "elementsCompact"],
+              },
+            }) + "\n"
+          );
+        } else {
+          hConn.write(
+            JSON.stringify({
+              id: m.id,
+              type: "result",
+              ok: true,
+              page: { tabId: 9, url: "https://app.test/", title: "App" },
+              data: { ok: true, echoArgs: m.args },
+            }) + "\n"
+          );
+        }
+      }
+    }
+  });
+  await sleep(250);
+
+  const rFirst = await srv.rpc("tools/call", { name: "browser_status", arguments: {} });
+  const firstText = (rFirst.result?.content || []).map((c) => c.text || "").join("\n");
+  check(
+    "A-10: 同 major.minor 不同 patch (0.62.2 vs 0.62.1) 准确报出版本不一致提示且不自动 reload_extension",
+    /版本不一致/.test(firstText) && /0\.62\.1/.test(firstText) && !seenFrames.some((f) => f.tool === "reload_extension"),
+    firstText.slice(-260)
+  );
+
+  seenFrames.length = 0;
+  await srv.rpc("tools/call", { name: "browser_read_page", arguments: { snapshot: "compact" } });
+  await srv.rpc("tools/call", { name: "browser_read_page", arguments: { snapshot: "refs" } });
+  await srv.rpc("tools/call", { name: "browser_refresh_refs", arguments: { snapshot: "compact" } });
+  await srv.rpc("tools/call", { name: "browser_eval", arguments: { fn: "1 + 1" } });
+  await srv.rpc("tools/call", { name: "browser_eval", arguments: { function: "() => 42" } });
+
+  check(
+    "A-07: browser_read_page({ snapshot:'compact' }) 归一为 { compact:true } 且剥离 snapshot",
+    seenFrames[0]?.tool === "read_page" && seenFrames[0]?.args?.compact === true && !("snapshot" in seenFrames[0].args),
+    JSON.stringify(seenFrames[0]?.args)
+  );
+  check(
+    "A-07: browser_read_page({ snapshot:'refs' }) 归一为 { maxText:0 } 且剥离 snapshot",
+    seenFrames[1]?.tool === "read_page" && seenFrames[1]?.args?.maxText === 0 && !("snapshot" in seenFrames[1].args),
+    JSON.stringify(seenFrames[1]?.args)
+  );
+  check(
+    "A-07: browser_refresh_refs({ snapshot:'compact' }) 归一为 { compact:true } 且剥离 snapshot",
+    seenFrames[2]?.tool === "refresh_refs" && seenFrames[2]?.args?.compact === true && !("snapshot" in seenFrames[2].args),
+    JSON.stringify(seenFrames[2]?.args)
+  );
+  check(
+    "A-07: browser_eval 的 fn 与 function 均归一为 expression 且剥离原别名键",
+    seenFrames[3]?.args?.expression === "1 + 1" &&
+      !("fn" in seenFrames[3].args) &&
+      seenFrames[4]?.args?.expression === "() => 42" &&
+      !("function" in seenFrames[4].args),
+    JSON.stringify([seenFrames[3]?.args, seenFrames[4]?.args])
+  );
+
+  seenFrames.length = 0;
+  const rBatch = await srv.rpc("tools/call", {
+    name: "browser_batch",
+    arguments: {
+      compact: true,
+      steps: [
+        { tool: "browser_click", args: { selector: "#open-popup" } },
+        { tool: "browser_tab_use", args: { tabId: "{{steps[0].openedTabs[0].tabId}}" } },
+        { tool: "browser_read_page", args: { tabId: "{{steps[1].tabId}}", snapshot: "compact" } },
+      ],
+    },
+  });
+  const batchOut = JSON.parse(rBatch.result?.content?.[0]?.text || "{}");
+  check(
+    "A-06: batch({ compact:true }) 占位符仍按完整内存结果解析（openedTabs[0].tabId=12 → steps[1].tabId=12）",
+    batchOut.ok === true &&
+      seenFrames[1]?.args?.tabId === 12 &&
+      seenFrames[2]?.args?.tabId === 12 &&
+      seenFrames[2]?.args?.compact === true,
+    JSON.stringify(seenFrames.map((f) => f.args))
+  );
+  check(
+    "A-06: batch({ compact:true }) 折叠中间步骤冗余字段，保留 tabId/verified/openedTabs，且最后一步保留完整返回",
+    batchOut.results?.[0]?.index === 0 &&
+      batchOut.results?.[0]?.verified === "hit" &&
+      batchOut.results?.[0]?.openedTabs?.[0]?.tabId === 12 &&
+      !("result" in batchOut.results[0]) &&
+      batchOut.results?.[1]?.index === 1 &&
+      batchOut.results?.[1]?.tabId === 12 &&
+      !("result" in batchOut.results[1]) &&
+      batchOut.results?.[2]?.step === 3 &&
+      batchOut.results?.[2]?.result?.text === "订单详情正文",
+    JSON.stringify(batchOut.results)
+  );
+  check(
+    "M-04: batch 向桥接帧精确透传 batchHint { stepIndex, isLast } 且全批共享同一份 agent 身份",
+    seenFrames.length === 3 &&
+      seenFrames[0]?.batchHint?.stepIndex === 0 &&
+      seenFrames[0]?.batchHint?.isLast === false &&
+      seenFrames[1]?.batchHint?.stepIndex === 1 &&
+      seenFrames[1]?.batchHint?.isLast === false &&
+      seenFrames[2]?.batchHint?.stepIndex === 2 &&
+      seenFrames[2]?.batchHint?.isLast === true,
+    JSON.stringify(seenFrames.map((f) => f.batchHint))
+  );
+
+  seenFrames.length = 0;
+  const rBatchFail = await srv.rpc("tools/call", {
+    name: "browser_batch",
+    arguments: {
+      compact: true,
+      steps: [
+        { tool: "browser_click", args: { selector: "#open-popup" } },
+        { tool: "browser_click", args: { selector: "#fail-here" } },
+        { tool: "browser_read_page", args: { compact: true } },
+      ],
+    },
+  });
+  const failOut = JSON.parse(rBatchFail.result?.content?.[0]?.text || "{}");
+  check(
+    "A-06: batch({ compact:true }) 中途失败时第 1 步折叠、第 2 步保留完整失败详情且第 3 步未下发",
+    failOut.ok === false &&
+      failOut.failedAt === 2 &&
+      failOut.results?.length === 2 &&
+      failOut.results[0]?.index === 0 &&
+      !("result" in failOut.results[0]) &&
+      failOut.results[1]?.ok === false &&
+      /目标按钮不存在/.test(failOut.results[1]?.error || "") &&
+      seenFrames.length === 2,
+    JSON.stringify(failOut)
+  );
+
+  hConn.destroy();
+  srv.p.kill();
+}
+
 console.log(failed ? `\n\x1b[31m${passed} 通过, ${failed} 失败\x1b[0m` : `\n\x1b[32m${passed} 通过, ${failed} 失败\x1b[0m`);
 try {
   fs.rmSync(TMP, { recursive: true, force: true });

@@ -187,11 +187,11 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 |---|---|
 | `browser_status` | 桥接状态、本会话持有哪些标签页、`sessionOrigin` |
 | `browser_tabs_list` | 列出用户打开的所有标签页 |
-| `browser_new_tab` | 新开一页并接管，自动收进标签组（默认首选） |
-| `browser_tab_use` | 接管一个用户已打开的标签页 |
+| `browser_new_tab` | 新开一页并接管，自动收进标签组（默认首选）；支持 `waitUntil: "load" \| "domcontentloaded" \| "commit"`、`settleMs` 与内联 `snapshot` |
+| `browser_tab_use` | 接管一个用户已打开的标签页；支持内联 `snapshot` 一步接管并读取 |
 | `browser_set_label` | 给本会话的标签组按当前任务命名 |
 | `browser_tab_group` | 把接管中的页收进标签组 |
-| `browser_close_tab` / `browser_close_all` | 关单个标签页 / 清理本次任务开的页（`scope:"session"` 清整份会话清单，`scope:"all"` 是跨会话大扫除） |
+| `browser_close_tab` / `browser_close_all` | 关单个标签页 / O(1) 并行清理本次任务开的页（`scope:"session"` 清整份会话清单，`scope:"all"` 是跨会话大扫除） |
 | `browser_tab_release` | 放开，断开调试器，还给用户（不关） |
 | `browser_set_task_state` | 改标签组上的任务状态（running / attention / failed），agent 唯一不打扰的表达通道 |
 | `browser_cookies_export` / `_import` | 给另一个实例搬登录态；默认不回明文，落 `0600` 文件只回路径，导入端 `inFile` 直接读文件——明文两头都不进上下文。导出真值前**按域要你授权**：没授权的域当场被拒，你在扩展弹窗「偏好 → 凭据借出」点「允许」后原样重试即可（长期授权 30 天到期） |
@@ -200,9 +200,9 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 
 | 工具 | 作用 |
 |---|---|
-| `browser_navigate` | 导航 / 前进后退 / 刷新，等加载完成 |
-| `browser_read_page` | 可交互元素表（带 `ref_N`）+ 正文，穿透 Shadow DOM 与 iframe；`activeDialog` 报出挡在前面的模态浮层 |
-| `browser_refresh_refs` | 只刷新元素表和 ref 映射，不返回正文（便宜得多） |
+| `browser_navigate` | 导航 / 前进后退 / 刷新；支持 `waitUntil`、`settleMs` 与内联 `snapshot` |
+| `browser_read_page` | 可交互元素表（带 `ref_N`，含 `cursor: pointer` 裸元素捕获）+ 正文，穿透 Shadow DOM 与 iframe；支持零 JS 声明式 `extract`（`<= 8,000 B`、自动脱敏）、`snapshot` 别名与 `activeDialog` 模态检测 |
+| `browser_refresh_refs` | 只刷新元素表和 ref 映射，不返回正文（支持 `snapshot` 别名） |
 | `browser_find` | 走 Chrome 全页搜索找元素（文本/CSS/XPath，穿 iframe 与 shadow DOM，无元素数上限） |
 | `browser_screenshot` | 可视区 / 整页 / 单元素；默认落盘只回元信息 |
 
@@ -210,28 +210,28 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 
 | 工具 | 作用 |
 |---|---|
-| `browser_click` / `browser_hover` | 点击 / 悬停；点前验证点得到、点后验证打中了 |
-| `browser_set` | 给表单控件设值（下拉/勾选/单选/日期/滑块），设完回读校验。只收 `browser_find` 给的 `ref_b…` 句柄，`read_page` 的 `ref_N` 请走 `browser_click` / `browser_type` |
-| `browser_type` / `browser_press_key` | 输入文本 / 按键 |
-| `browser_scroll` | 滚动 |
+| `browser_click` / `browser_hover` | 点击 / 悬停；支持 `ref`、`selector`、精确 `{ role, name }` 或 `x/y`，验可见与命中；`click` 直接返回因果新开的 `openedTabs`，均支持内联 `snapshot: "compact"`（`<= 8,500 B`） |
+| `browser_set` | 给表单/ARIA 控件设值（下拉/勾选/单选/日期/滑块等），支持 `ref_N`/`ref_b…`/`selector`/`{ role, name }` 及多字段复合 `fields` + `submit`，密码/敏感字段返回与 trace 自动打码 |
+| `browser_type` / `browser_press_key` | 输入文本 / 按键（`type` 支持 `{ role, name }` 与内联 `snapshot`） |
+| `browser_scroll` | 滚动（支持内联 `snapshot`） |
 | `browser_emulate` | 视口 / 暗色 / 限速 / 地理位置仿真：回读校验视口是否真的生效（`mobile` 撞上没有 viewport meta 的页面会退回 980 宽），定位连站点权限一起给，`reset:true` 一次还原 |
-| `browser_batch` | 一次跑完一串动作，遇错即停并报断在第几步 |
+| `browser_batch` | 一次跑完一串动作，遇错即停并报断在第几步；`compact: true` 可折叠中间成功步骤输出同时保留完整占位符引用 |
 | `browser_upload_file` | 把本机文件放进 `<input type=file>`（隐藏的、shadow、iframe 里的都行） |
 
 **数据与网络**
 
 | 工具 | 作用 |
 |---|---|
-| `browser_eval` | 页面内求值取数据；结果不截断，可 `outFile` 落盘 |
-| `browser_fetch` | 在当前标签页上下文发同源 HTTP 请求（自动带 `HttpOnly` Cookie，可 `outFile` 落盘） |
+| `browser_eval` | 页面内求值取数据（兼容 `fn` / `function` 别名）；结果不截断，可 `outFile` 落盘 |
+| `browser_fetch` | 在当前标签页上下文发同源 HTTP 请求（单接口 `url` 或并发 1–10 个 `urls`，自动带 `HttpOnly` Cookie，可 `outFile` 落盘） |
 | `browser_cdp` | 原始 CDP 直通（逃生舱） |
 | `browser_console` | console 输出与页面异常 |
 | `browser_network` | 请求列表（`type:"api"` 过滤、`bodyContains` 直接搜响应体） |
-| `browser_request_detail` | 原始头（含 Set-Cookie 与被拒原因）/ 请求体 / 响应体 / 耗时 / 发起调用栈 |
+| `browser_request_detail` | 原始头（含 Set-Cookie 与被拒原因）/ 请求体 / 响应体 / 耗时 / 发起调用栈；支持单条 `requestId` 或批量 1–20 条 `requestIds` |
 | `browser_network_wait` | 拿到某个接口这一次的结果 |
 | `browser_websocket` | WebSocket 连接与收发的消息 |
 | `browser_as_curl` | 导出成 curl 重放（用网络层原始请求头，含真正发出的 Cookie） |
-| `browser_wait_for` / `browser_handle_dialog` / `browser_trace` | 等条件 / 预设下一个弹窗怎么处理 / 回看操作留痕 |
+| `browser_wait_for` / `browser_handle_dialog` / `browser_trace` | 等条件（前置 CSS 语法校验，支持内联 `snapshot`）/ 预设下一个弹窗怎么处理 / 回看操作留痕 |
 
 </details>
 

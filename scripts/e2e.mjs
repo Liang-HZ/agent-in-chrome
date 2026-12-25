@@ -1046,7 +1046,7 @@ const MCP_LAUNCHER = path.join(RUNTIME_DIR, "mcp-launcher.sh");
   {
     check("MCP 启动器已生成", fs.existsSync(MCP_LAUNCHER), MCP_LAUNCHER);
     const mp = spawn(MCP_LAUNCHER, [], {
-      env: { PATH: "/usr/bin:/bin", HOME: runtimeHome, AGENT_IN_CHROME_DEV: "1" },
+      env: { PATH: "/usr/bin:/bin", HOME: runtimeHome, AGENT_IN_CHROME_DEV: "1", AGENT_IN_CHROME_SOCK: path.join(TMP, "d-mcp.sock") },
       stdio: ["pipe", "pipe", "pipe"],
     });
     const got = new Map();
@@ -4028,6 +4028,257 @@ console.log("\n\x1b[1mO. 测试站扛得住客户端半路走掉\x1b[0m");
     check("正常的 POST 一切照旧", ok.status === 200 && /order-payload-marker/.test(ok.body), JSON.stringify(ok).slice(0, 160));
     check("路由抛错在 stderr 上留了痕（e2e 的 stderr 尾巴捞得到）", /\[fixture\]/.test(f.getErr()), f.getErr().slice(0, 200));
     try { f.p.kill("SIGKILL"); } catch {}
+  }
+}
+
+console.log("\n\x1b[1mP. 10x 核心能力真无头浏览器端到端回归（M-01..M-11 & A-01..A-09）\x1b[0m");
+{
+  const CHROME = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+  ].find((p) => fs.existsSync(p));
+
+  if (!CHROME) {
+    skipSection("本机没装正式版 Chrome，跳过真浏览器 10x 端到端回归");
+  } else {
+    const P10_HOME = path.join(TMP, "p10-home");
+    const P10_PROF = path.join(TMP, "p10-prof");
+    const P10_SOCK = path.join(TMP, "p10.sock");
+    for (const d of [P10_HOME, P10_PROF]) fs.mkdirSync(d, { recursive: true });
+
+    const fx = await new Promise((resolve, reject) => {
+      const p = spawn(process.execPath, [path.join(ROOT, "scripts", "fixture-server.mjs")], {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const t = setTimeout(() => reject(new Error("fixture 8s 未就绪")), 8000);
+      let out = "";
+      let base = null;
+      let alt = null;
+      p.stdout.setEncoding("utf8");
+      p.stdout.on("data", (c) => {
+        out += c;
+        for (const l of out.split("\n")) {
+          if (l.startsWith("FIXTURE_READY ")) base = l.slice("FIXTURE_READY ".length).trim();
+          if (l.startsWith("FIXTURE_ALT ")) alt = l.slice("FIXTURE_ALT ".length).trim();
+        }
+        if (base && alt) {
+          clearTimeout(t);
+          resolve({ p, base, alt });
+        }
+      });
+    });
+
+    const cliSrv = startServer({
+      HOME: P10_HOME,
+      USERPROFILE: P10_HOME,
+      AGENT_IN_CHROME_BIN: CHROME,
+      AGENT_IN_CHROME_PROFILE: P10_PROF,
+      AGENT_IN_CHROME_SOCK: P10_SOCK,
+      AGENT_IN_CHROME_LAUNCH: "1",
+      AGENT_IN_CHROME_HEADLESS: "1",
+      AGENT_IN_CHROME_TRACE: "off",
+      AGENT_IN_CHROME_NO_FG_GUARD: "1",
+    });
+
+    const callCli = async (name, args = {}) => {
+      const r = await cliSrv.rpc("tools/call", { name, arguments: args });
+      const text = r.result?.content?.[0]?.text || "";
+      let data = null;
+      try {
+        data = JSON.parse(text);
+      } catch {}
+      return { isError: !!r.result?.isError, text, data, bytes: Buffer.byteLength(text, "utf8") };
+    };
+
+    try {
+      await cliSrv.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "e2e-p10", version: "1.0" } });
+
+      const tHome = await callCli("browser_new_tab", {
+        url: `${fx.base}/`,
+        waitUntil: "domcontentloaded",
+        snapshot: "compact",
+      });
+      check("P10-1 (M-11): 真浏览器 new_tab({ waitUntil:'domcontentloaded', snapshot:'compact' }) 首轮即返回快照", !tHome.isError && Array.isArray(tHome.data?.snapshot?.elementsCompact), tHome.text.slice(0, 200));
+      const homeTab = tHome.data?.tabId;
+
+      {
+        let imgServed = false;
+        const slowImgTimers = new Set();
+        const slowSrv = http.createServer((req, res) => {
+          const u = new URL(req.url, "http://127.0.0.1");
+          if (u.pathname === "/hang-img") {
+            const tm = setTimeout(() => {
+              slowImgTimers.delete(tm);
+              imgServed = true;
+              res.writeHead(200, { "content-type": "image/gif", "cache-control": "no-store" });
+              res.end(Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64"));
+            }, 3200);
+            slowImgTimers.add(tm);
+            req.on("close", () => {
+              clearTimeout(tm);
+              slowImgTimers.delete(tm);
+            });
+            return;
+          }
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+          res.end(
+            `<!doctype html><meta charset="utf-8"><title>慢子资源报表台</title>` +
+              `<body><h1>订单控制台</h1><button id="export-btn">导出报表</button>` +
+              `<img src="/hang-img?r=${Date.now()}" alt="slow"></body>`
+          );
+        });
+        await new Promise((r) => slowSrv.listen(0, "127.0.0.1", r));
+        const slowBase = `http://127.0.0.1:${slowSrv.address().port}`;
+        try {
+          const tSlow0 = Date.now();
+          const tSlow = await callCli("browser_new_tab", {
+            url: `${slowBase}/report`,
+            waitUntil: "domcontentloaded",
+            snapshot: "compact",
+          });
+          const slowElapsed = Date.now() - tSlow0;
+          const hasExportBtn = (tSlow.data?.snapshot?.elementsCompact || []).some((l) => l.includes("导出报表"));
+          check(
+            "P10-1b (M-11 + M-06): 真浏览器 3.2s 慢 <img> 页 new_tab({ waitUntil:'domcontentloaded', snapshot:'compact' }) 在子资源返回前快速完成 (<1000ms vs 3200ms) 并拿到交互快照",
+            !tSlow.isError && !imgServed && slowElapsed < 1000 && hasExportBtn,
+            `elapsed=${slowElapsed}ms imgServed=${imgServed} hasExportBtn=${hasExportBtn}`
+          );
+          if (tSlow.data?.tabId) await callCli("browser_close_tab", { tabId: tSlow.data.tabId });
+        } finally {
+          for (const tm of slowImgTimers) clearTimeout(tm);
+          slowSrv.closeAllConnections?.();
+          await new Promise((r) => slowSrv.close(r));
+        }
+      }
+
+      const clkClosed = await callCli("browser_click", {
+        tabId: homeTab,
+        role: "button",
+        name: "封闭影子按钮",
+        snapshot: "compact",
+      });
+      check(
+        "P10-2 (M-01 & M-03): 真浏览器穿透原生 <div id='host-closed'> 封闭影子根并按 { role:'button', name:'封闭影子按钮' } 精确点击成功",
+        !clkClosed.isError && clkClosed.data?.snapshot?.text?.includes("closed-shadow-clicked"),
+        clkClosed.text.slice(0, 260)
+      );
+
+      const badWf = await callCli("browser_wait_for", { tabId: homeTab, selector: "74.7%" });
+      check('P10-3 (A-08): 真浏览器 wait_for({ selector:"74.7%" }) 确定性拒绝并提示 textContains', badWf.isError && /无效的 CSS selector/.test(badWf.text) && /textContains/.test(badWf.text), badWf.text.slice(0, 200));
+
+      const tForms = await callCli("browser_new_tab", { url: `${fx.base}/forms`, waitUntil: "domcontentloaded" });
+      const formsTab = tForms.data?.tabId;
+      await fetch(`${fx.base}/form-submits?clear=1`);
+      const setAll = await callCli("browser_set", {
+        tabId: formsTab,
+        fields: [
+          { selector: "#name", value: "张三" },
+          { selector: "#email", value: "zhangsan@example.com" },
+          { selector: "#password", value: "LiveSecretPw!88" },
+          { selector: "#qty", value: "6" },
+          { selector: "#city", value: "上海" },
+          { selector: "#agree", value: true },
+          { selector: "#plan-pro", value: true },
+        ],
+        submit: { role: "button", name: "提交表单" },
+        snapshot: "compact",
+      });
+      const subBody = await (await fetch(`${fx.base}/form-submits`)).json();
+      const rec = subBody.submits?.[0]?.received || {};
+      check(
+        "P10-4 (M-02): 真浏览器单次 browser_set({ fields, submit, snapshot:'compact' }) 填完 7 类控件并提交到后端，密码字段与快照元素表零明文回显",
+        !setAll.isError &&
+          setAll.data?.results?.[2]?.valueRedacted === true &&
+          !JSON.stringify(setAll.data?.results || []).includes("LiveSecretPw!88") &&
+          !JSON.stringify(setAll.data?.snapshot?.elementsCompact || []).includes("LiveSecretPw!88") &&
+          (setAll.data?.snapshot?.text || "").includes("form-submit-marker") &&
+          rec.name === "张三" &&
+          rec.email === "zhangsan@example.com" &&
+          rec.password === "LiveSecretPw!88" &&
+          rec.city === "sh" &&
+          rec.agree === "yes" &&
+          rec.plan === "pro",
+        JSON.stringify({ setErr: setAll.isError, r2: setAll.data?.results?.[2], rec })
+      );
+
+      const tAdopt = await callCli("browser_new_tab", { url: `${fx.base}/adopt` });
+      const adoptTab = tAdopt.data?.tabId;
+      const extAdopt = await callCli("browser_read_page", {
+        tabId: adoptTab,
+        extract: {
+          root: "form#f",
+          fields: {
+            card: "#card@value",
+            cvv: "#cvv@value",
+            pw: "#pw@value",
+            addr: "#addr@value",
+          },
+        },
+      });
+      const extRow = extAdopt.data?.extracted?.rows?.[0] || {};
+      check(
+        "P10-5 (M-09): 真浏览器 read_page({ extract }) 对 cc-number / cc-csc / password 页内脱敏为 [REDACTED]，正常地址完整返回",
+        !extAdopt.isError &&
+          extRow.card === "[REDACTED]" &&
+          extRow.cvv === "[REDACTED]" &&
+          extRow.pw === "[REDACTED]" &&
+          extRow.addr === "北京市朝阳区" &&
+          !extAdopt.text.includes("4111111111111111") &&
+          !extAdopt.text.includes("hunter2"),
+        extAdopt.text.slice(0, 260)
+      );
+
+      const okUrls = await callCli("browser_fetch", {
+        tabId: adoptTab,
+        urls: ["/api/user", "/form-submits"],
+      });
+      const redirUrls = await callCli("browser_fetch", {
+        tabId: adoptTab,
+        urls: ["/api/user", "/redir-external"],
+      });
+      check(
+        "P10-6 (M-10): 真浏览器 browser_fetch({ urls }) 同源并发返回 2 条结果，302 跨源重定向被拦截且不泄露跨源响应体",
+        !okUrls.isError &&
+          okUrls.data?.count === 2 &&
+          !redirUrls.text.includes("cross-origin-secret-marker") &&
+          (redirUrls.isError || redirUrls.data?.results?.[1]?.ok === false),
+        JSON.stringify({ okCount: okUrls.data?.count, redirErr: redirUrls.isError, r1: redirUrls.data?.results?.[1] })
+      );
+
+      const tSpawn = await callCli("browser_new_tab", { url: `${fx.base}/spawn` });
+      const spawnTab = tSpawn.data?.tabId;
+      const popBatch = await callCli("browser_batch", {
+        compact: true,
+        steps: [
+          { tool: "browser_click", args: { tabId: spawnTab, selector: "#a-blank" } },
+          { tool: "browser_tab_use", args: { tabId: "{{steps[0].openedTabs[0].tabId}}", snapshot: "compact" } },
+        ],
+      });
+      const lastStepRes = popBatch.data?.results?.[1]?.result;
+      check(
+        "P10-7 (A-09 & M-05 & M-06 & A-06): 真无头浏览器 batch({ compact:true }) 单轮完成 target=_blank 点击 → openedTabs[0].tabId 认领 → tab_use({ snapshot:'compact' }) 读回子页",
+        !popBatch.isError &&
+          popBatch.data?.ok === true &&
+          popBatch.data?.results?.[0]?.openedTabs?.[0]?.tabId > 0 &&
+          !/我是子页/.test(JSON.stringify(popBatch.data?.results?.[0])) &&
+          /我是子页/.test(lastStepRes?.snapshot?.text || ""),
+        popBatch.text.slice(0, 340)
+      );
+
+      const closedAll = await callCli("browser_close_all", { scope: "all" });
+      check(
+        "P10-8 (A-04): 真浏览器 browser_close_all 一次性关掉本轮全部自开标签页",
+        !closedAll.isError && closedAll.data?.closedCount >= 5,
+        JSON.stringify(closedAll.data)
+      );
+    } finally {
+      cliSrv.p.kill();
+      try {
+        fx.p.kill("SIGKILL");
+      } catch {}
+      await sleep(300);
+    }
   }
 }
 

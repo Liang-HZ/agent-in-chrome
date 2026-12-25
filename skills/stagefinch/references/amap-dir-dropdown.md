@@ -2,13 +2,15 @@
 
 适用：`www.amap.com`（2026-09 的 ssr-next + React/antd 版本，`/ssr/dir`、`/ssr/search`）。同类"自定义下拉建议列表"（无 ARIA 角色、React 重渲染频繁）都可套用。实测环境：Chrome 152 + Stagefinch 0.53.8。
 
+> **新版提示（优先尝试）**：Stagefinch 现已支持 CSS `cursor: pointer` 继承边界捕获（单次扫描上限 600 个节点），许多无 ARIA 角色的裸 `<div>` 可点击建议项会直接出现在 `read_page({ snapshot: "compact" })` / `refresh_refs` 里作为 `ref_N`（可直接 `click { ref }` 或 `click { role, name }`）。下面基于 CSS / `eval` 的配方保留作为**兜底方案**，用于未设 `cursor: pointer` 或虚拟滚动的下拉列表。
+
 ## 三个症状与真因
 
 | 症状 | 真因 | 对策 |
 |---|---|---|
-| "下拉闪一下就消失，来不及读" | 浮层其实稳定存在（实测聚焦状态下 10 秒+/215 个采样无一次隐藏），只是 `find`/`read_page`/`refresh_refs` 走无障碍树，**列表项是裸 div、无 a11y 角色，读不到** | 别再靠 a11y 工具找列表项，直接用 CSS 选择器 + `eval` |
+| "下拉闪一下就消失，来不及读" | 浮层其实稳定存在（实测聚焦状态下 10 秒+/215 个采样无一次隐藏），早期版本走纯无障碍树导致无 ARIA 角色的裸 `div` 读不到 | 先试 `refresh_refs` / `read_page({ snapshot: "compact" })`（已支持 `cursor: pointer` 捕获）；仍读不到（非 pointer 或虚拟列表）再兜底用 CSS 选择器 + `eval` |
 | `click(selector)` 报"目标动了" | React 在 hover/mousedown 时重渲染，按下和抬起之间节点被替换 | `force: true`（实测点中且生效） |
-| `refresh_refs`/`find` 在列表上两眼一抹黑 | 同症状 1；a11y 提取把无角色元素折叠/丢弃 | 见下"感知" |
+| `refresh_refs`/`find` 在列表上两眼一抹黑 | 同症状 1；非 pointer 且无角色的元素仍可能被跳过 | 兜底见下"感知" |
 
 ## 感知：浮层在哪、活多久
 

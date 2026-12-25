@@ -58,7 +58,7 @@ export function normalize(raw) {
   const t = raw.tools;
   if (t !== undefined) {
     if (t === null || typeof t !== "object" || Array.isArray(t)) {
-      problems.push("tools 得是对象");
+      return { value: null, problems: ["tools 得是对象"], notes };
     } else {
       if (t.profile !== undefined) {
         if (PROFILES.includes(t.profile)) {
@@ -75,8 +75,7 @@ export function normalize(raw) {
       for (const key of ["disable", "enable"]) {
         if (t[key] === undefined) continue;
         if (!Array.isArray(t[key])) {
-          problems.push(`tools.${key} 得是字符串数组`);
-          continue;
+          return { value: null, problems: [`tools.${key} 得是字符串数组`], notes };
         }
         const bad = t[key].filter((x) => typeof x !== "string" || !x);
         if (bad.length) problems.push(`tools.${key} 里有非字符串项：${JSON.stringify(bad)}`);

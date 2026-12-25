@@ -1,7 +1,7 @@
 // ref/CDP 节点解析、跨帧几何偏移合成、输入聚焦、点击命中校验与截图准备
 
-import { cdp, cdpSession, cursorTo, holdOopifSessions, inAllFrames, inFrame, nodeSendTarget, releaseOopifSessions } from "./cdp-core.js";
-import { pageAgent, removeStampInPage } from "./injected-page.js";
+import { cdp, cdpSession, cursorTo, holdOopifSessions, inAllFrames, inFrame, nodeSendTarget, oopifSessions, releaseOopifSessions } from "./cdp-core.js";
+import { boxOfRefInPage, pageAgent, removeStampInPage, stampRefInPage, witnessRefInPage } from "./injected-page.js";
 import { HIT_BINDING, SECRET_AC_RE_SRC, focusEmulated, hitReports, lastNav, nap, sessions } from "./state.js";
 
 let overlayBarsCache = null;
@@ -70,13 +70,13 @@ async function handleFromRef(tabId, ref) {
   const attr = `data-aic-ref-${Math.random().toString(36).slice(2, 10)}`;
   const unstamp = async () => {
     try {
-      await inFrame(tabId, p.frameId, pageAgent, ["stampref", { idx: p.idx, attr, clear: true }]);
+      await inFrame(tabId, p.frameId, stampRefInPage, ["stampref", { idx: p.idx, attr, clear: true }]);
     } catch {}
   };
 
   let stamped;
   try {
-    stamped = await inFrame(tabId, p.frameId, pageAgent, ["stampref", { idx: p.idx, attr }]);
+    stamped = await inFrame(tabId, p.frameId, stampRefInPage, ["stampref", { idx: p.idx, attr }]);
   } catch (e) {
     throw new Error(
       `${ref} 所在的帧（frameId=${p.frameId}）注入失败：${String(e?.message || e)}。` +
@@ -454,9 +454,23 @@ async function cdpProbeHit(tabId, mark, x, y, { sessionId = null } = {}) {
         const v = e.getAttribute && e.getAttribute(k);
         if (v) attrs.push(k + '="' + String(v).slice(0, 40) + '"');
       }
-      const gotMark = owner ? owner.getAttribute("data-aic-hit") : null;
+      let gotMark = owner ? owner.getAttribute("data-aic-hit") : null;
+      if (!gotMark) {
+        try {
+          const lbl = e.closest ? e.closest("label") : null;
+          if (lbl) {
+            let ctl = lbl.control || null;
+            if (!ctl) {
+              const forId = lbl.htmlFor || (lbl.getAttribute && lbl.getAttribute("for"));
+              if (forId && document.getElementById) ctl = document.getElementById(forId);
+            }
+            if (ctl && ctl.getAttribute) gotMark = ctl.getAttribute("data-aic-hit") || null;
+          }
+        } catch {}
+      }
       let fixed = false;
       let coversVp = false;
+      let busy = false;
       if (!gotMark) {
         try {
           const vw = innerWidth || 0, vh = innerHeight || 0;
@@ -466,6 +480,11 @@ async function cdpProbeHit(tabId, mark, x, y, { sessionId = null } = {}) {
             const pos = getComputedStyle(n).position;
             if (pos === "fixed" || pos === "sticky") { fixed = true; break; }
           }
+          const busyEl = e.closest ? e.closest('[aria-busy="true"], [role="progressbar"]') : null;
+          if (busyEl) {
+            const bs = getComputedStyle(busyEl);
+            busy = bs.display !== "none" && bs.visibility !== "hidden" && String(bs.opacity) !== "0";
+          }
         } catch {}
       }
       return {
@@ -473,6 +492,7 @@ async function cdpProbeHit(tabId, mark, x, y, { sessionId = null } = {}) {
         desc: "<" + e.tagName.toLowerCase() + (attrs.length ? " " + attrs.join(" ") : "") + ">",
         fixed,
         coversVp,
+        busy,
       };
     })()`,
   }).catch(() => null);
@@ -487,6 +507,7 @@ async function cdpProbeHit(tabId, mark, x, y, { sessionId = null } = {}) {
     blocker: v.desc || null,
     blockerFixed: !!v.fixed,
     blockerCoversVp: !!v.coversVp,
+    blockerBusy: !!v.busy,
   };
 }
 
@@ -551,7 +572,7 @@ function isTransientLoaderText(str) {
   );
 }
 
-async function cdpResolveNode(tabId, handle, { force = false, label = null } = {}) {
+async function cdpResolveNode(tabId, handle, { force = false, label = null, preSettledCenter = null } = {}) {
   const h = typeof handle === "number" ? { backendNodeId: handle, targetId: null } : handle;
   const backendNodeId = h.backendNodeId;
   const shown = label || nodeRefOf(backendNodeId, h.targetId);
@@ -623,6 +644,8 @@ async function cdpResolveNode(tabId, handle, { force = false, label = null } = {
   if (force) {
     await send("DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(() => {});
     c = await cdpCenter(tabId, backendNodeId, { sessionId });
+  } else if (preSettledCenter) {
+    c = preSettledCenter;
   } else {
     await send("DOM.scrollIntoViewIfNeeded", { backendNodeId }).catch(() => {});
     const [probe, vpNow] = await Promise.all([
@@ -645,7 +668,7 @@ async function cdpResolveNode(tabId, handle, { force = false, label = null } = {
         `display:none、尺寸为 0、或者被祖先容器整个裁掉了。先把承载它的容器展开/滚出来，再重新定位。`
     );
   }
-  if (!force) {
+  if (!force && !preSettledCenter) {
     c = await settleCoords(c);
   }
 
@@ -682,6 +705,12 @@ async function cdpResolveNode(tabId, handle, { force = false, label = null } = {
     if (!force && !hit.ok && hit.kind !== "nohit" && isTransientLoaderText(hit.blocker)) {
       for (let lr = 0; lr < 2 && !hit.ok && hit.kind !== "nohit" && isTransientLoaderText(hit.blocker); lr++) {
         await new Promise((s) => setTimeout(s, 250));
+        hit = await cdpHitCheck(tabId, backendNodeId, c.x, c.y, hitCtx, { sessionId });
+      }
+    } else if (!force && !hit.ok && hit.kind !== "nohit" && hit.blockerBusy) {
+      for (const waitMs of [60, 120, 180, 240]) {
+        if (hit.ok || hit.kind === "nohit" || !hit.blockerBusy) break;
+        await new Promise((s) => setTimeout(s, waitMs));
         hit = await cdpHitCheck(tabId, backendNodeId, c.x, c.y, hitCtx, { sessionId });
       }
     }
@@ -932,14 +961,18 @@ async function cdpElementInfo(tabId, backendNodeId, { sessionId = null } = {}) {
   return r?.result?.value || { kind: "other", probeError: cdpExceptionText(r) || undefined };
 }
 
-async function cdpSetValue(tabId, backendNodeId, value, kind, { sessionId = null } = {}) {
+async function cdpSetValue(tabId, backendNodeId, value, kind, { sessionId = null, secret = false } = {}) {
   const send = (m, p) => cdpSession(tabId, sessionId, m, p);
   const o = await send("DOM.resolveNode", { backendNodeId });
   const r = await send("Runtime.callFunctionOn", {
     objectId: o.object.objectId,
     returnByValue: true,
-    arguments: [{ value: Array.isArray(value) ? value.map(String) : String(value) }, { value: kind }],
-    functionDeclaration: `function(v, kind){
+    arguments: [
+      { value: Array.isArray(value) ? value.map(String) : String(value) },
+      { value: kind },
+      { value: !!secret },
+    ],
+    functionDeclaration: `function(v, kind, isSecret){
       if (this.disabled) return { error: "这个控件是 disabled 的，设不进去（页面上也点不了）。先让它可用，或换一个。" };
       if (this.readOnly) return { error: "这个控件是 readonly 的，设不进去。" };
       const fire = () => {
@@ -964,11 +997,15 @@ async function cdpSetValue(tabId, backendNodeId, value, kind, { sessionId = null
           if (i < 0) i = opts.findIndex(o => (o.textContent||"").trim().includes(w));
           if (i < 0 && /^\\d+$/.test(w) && Number(w) < opts.length) i = Number(w);
           if (i < 0) {
-            return { error: "选项里没有 " + JSON.stringify(w) + "。现有选项：" +
+            const shownW = isSecret ? "[REDACTED]" : JSON.stringify(w);
+            return { error: "选项里没有 " + shownW + "。现有选项：" +
               JSON.stringify(opts.map(o => ({ value: o.value, label: (o.textContent||"").trim() })).slice(0, 30)) +
               "。value、显示文本、或序号都可以，但必须对得上。" };
           }
-          if (opts[i].disabled) return { error: "选项 " + JSON.stringify(w) + " 是 disabled 的，选不了。" };
+          if (opts[i].disabled) {
+            const shownW = isSecret ? "[REDACTED]" : JSON.stringify(w);
+            return { error: "选项 " + shownW + " 是 disabled 的，选不了。" };
+          }
           idx.push(i);
         }
         if (this.multiple) {
@@ -988,10 +1025,19 @@ async function cdpSetValue(tabId, backendNodeId, value, kind, { sessionId = null
         fire();
         return { ok: this.value === opts[idx[0]].value, value: this.value, label: (opts[idx[0]].textContent||"").trim(), index: idx[0] };
       }
+      if (kind === "contenteditable") {
+        try { if (typeof this.focus === "function") this.focus({ preventScroll: true }); } catch (e) {}
+        this.textContent = String(v);
+        fire();
+        const ceBack = String(this.textContent || "");
+        return { ok: ceBack === String(v), value: ceBack };
+      }
+      try { if (typeof this.focus === "function") this.focus({ preventScroll: true }); } catch (e) {}
       const before = typeof this.value === "string" ? this.value : "";
       const proto = Object.getPrototypeOf(this);
       const desc = Object.getOwnPropertyDescriptor(proto, "value");
       if (desc && desc.set) desc.set.call(this, v); else this.value = v;
+      try { if (this._valueTracker) this._valueTracker.setValue(before); } catch (e) {}
       fire();
       const back = typeof this.value === "string" ? this.value : "";
       if (back !== v) {
@@ -999,16 +1045,20 @@ async function cdpSetValue(tabId, backendNodeId, value, kind, { sessionId = null
         // 尝试就把之前填好的值抹掉了——报错是对的，顺手毁掉数据不对
         if (before !== back) {
           if (desc && desc.set) desc.set.call(this, before); else this.value = before;
+          try { if (this._valueTracker) this._valueTracker.setValue(back); } catch (e) {}
           fire();
         }
+        const shownV = isSecret ? "[REDACTED]" : JSON.stringify(v);
+        const shownBack = isSecret ? "[REDACTED]" : JSON.stringify(back);
+        const shownBefore = isSecret ? "[REDACTED]" : JSON.stringify(before);
         // 原生控件会拒绝不合法的值（日期格式不对、range 超界、color 不是 #rrggbb），
         // 表现是**静悄悄地保持原值**。回读不一致就必须报出来
-        return { error: "设成 " + JSON.stringify(v) + " 之后回读到的是 " + JSON.stringify(back) +
+        return { error: "设成 " + shownV + " 之后回读到的是 " + shownBack +
           "——这个控件不接受这个值。" +
           (this.type ? "它是 <input type=" + this.type + ">" : "") +
           (this.min || this.max ? "，允许范围 " + (this.min||"?") + " ~ " + (this.max||"?") : "") +
           "。日期要 YYYY-MM-DD、时间要 HH:MM、颜色要 #rrggbb。" +
-          (before !== back ? "（原来的值 " + JSON.stringify(before) + " 已还原，没被这次尝试冲掉）" : "") };
+          (before !== back ? "（原来的值 " + shownBefore + " 已还原，没被这次尝试冲掉）" : "") };
       }
       return { ok: true, value: back };
     }`,
@@ -1108,7 +1158,7 @@ async function scrollTarget(tabId, { direction, amount, ref, selector }) {
     };
     const wasAtEnd = targetAtBoundary(doIt.before);
     let after = null;
-    for (const wait of [0, 40, 80, 160, 120]) {
+    for (const wait of [0, 16, 32, 80, 120]) {
       if (wait) await nap(wait);
       after = (await call(readFn)) || after;
       if (after && (Math.abs(after.top - doIt.before.top) > 0.5 || Math.abs(after.left - doIt.before.left) > 0.5)) break;
@@ -1249,14 +1299,15 @@ function composeOffsets(frames) {
   return { offsets, notes };
 }
 
-async function frameGeometry(tabId, { snapshotRes = null, args = {} } = {}) {
+async function frameGeometry(tabId, { snapshotRes = null, args = {}, immediate = false } = {}) {
   const nonce = frameNonce();
-  const res = snapshotRes || (await inAllFrames(tabId, pageAgent, ["frames", { ...args, nonce }]));
+  const injOpts = immediate ? { injectImmediately: true } : undefined;
+  const res = snapshotRes || (await inAllFrames(tabId, pageAgent, ["frames", { ...args, nonce }], injOpts));
   let frames = res.map((r) => ({ frameId: r.frameId, ...r.result }));
   const needProbe = frames.some((f) => !f.isTop && !(f.offset && f.offset.exact));
   if (needProbe) {
     for (let i = 0; i < 3; i++) {
-      const got = await inAllFrames(tabId, pageAgent, ["collect", {}]);
+      const got = await inAllFrames(tabId, pageAgent, ["collect", {}], injOpts);
       const map = new Map(got.map((r) => [r.frameId, r.result?.got || []]));
       for (const f of frames) if (map.has(f.frameId)) f.got = map.get(f.frameId);
       const known = new Set();
@@ -1299,6 +1350,8 @@ async function resolveRef(tabId, ref, { force = false, label = null } = {}) {
   let moveFrom = null;
   let moveTo = null;
   let loaderRetries = 0;
+  let busyIdx = 0;
+  const BUSY_WAITS = [60, 120, 180, 240];
   for (let attempt = 0; ; attempt++) {
     try {
       r = await inFrame(tabId, p.frameId, pageAgent, ["resolve", { ref: shown, idx: p.idx, force: !!force }]);
@@ -1316,10 +1369,14 @@ async function resolveRef(tabId, ref, { force = false, label = null } = {}) {
       await new Promise((s) => setTimeout(s, 250));
       continue;
     }
+    if (!force && r.code === "occluded" && r.transientBusy && busyIdx < BUSY_WAITS.length) {
+      await new Promise((s) => setTimeout(s, BUSY_WAITS[busyIdx++]));
+      continue;
+    }
     if (force || !r.box) break;
 
     await new Promise((s) => setTimeout(s, SETTLE_GAP_MS));
-    const after = await inFrame(tabId, p.frameId, pageAgent, ["boxof", { idx: p.idx }]).catch(() => null);
+    const after = await inFrame(tabId, p.frameId, boxOfRefInPage, ["boxof", { idx: p.idx }]).catch(() => null);
     if (!after || !after.ok || sameBox(after.box, r.box)) break;
     moveFrom = r.box;
     moveTo = after.box;
@@ -1403,6 +1460,30 @@ async function resolveRef(tabId, ref, { force = false, label = null } = {}) {
   };
 }
 
+async function isSingleFrameTab(tabId) {
+  if (oopifSessions.get(tabId)?.size > 0) return false;
+  try {
+    const tree = await cdp(tabId, "Page.getFrameTree", {});
+    const kids = tree?.frameTree?.childFrames;
+    return Array.isArray(kids) ? kids.length === 0 : !kids;
+  } catch {
+    return false;
+  }
+}
+
+async function locateInTabFrames(tabId, locateArg) {
+  if (await isSingleFrameTab(tabId)) {
+    const r0 = await inFrame(tabId, 0, pageAgent, ["locate", locateArg]);
+    if (r0) {
+      const hasMatch = locateArg.byRoleName ? (Number(r0.totalMatched) || 0) > 0 : !!r0.ok;
+      if (r0.badSelector || hasMatch || !r0.hasFrames) {
+        return [{ frameId: 0, result: r0 }];
+      }
+    }
+  }
+  return await inAllFrames(tabId, pageAgent, ["locate", locateArg]);
+}
+
 async function resolveSelector(tabId, selector, { verb = "点", tool = "browser_click" } = {}) {
   const sel = String(selector == null ? "" : selector).trim();
   if (!sel) {
@@ -1410,7 +1491,7 @@ async function resolveSelector(tabId, selector, { verb = "点", tool = "browser_
   }
   let res;
   try {
-    res = await inAllFrames(tabId, pageAgent, ["locate", { selector: sel }]);
+    res = await locateInTabFrames(tabId, { selector: sel });
   } catch (e) {
     throw new Error(`按 selector 找元素时注入失败：${String(e?.message || e)}。页面可能正在导航，稍后重试。`);
   }
@@ -1419,7 +1500,7 @@ async function resolveSelector(tabId, selector, { verb = "点", tool = "browser_
   if (bad) {
     throw new Error(
       `${bad.error}。什么都没${verb}。写成能直接喂给 document.querySelector 的形式（不支持 :contains()、XPath 这类非标准写法；` +
-        `按文字找元素用 browser_read_page 看可访问名，再用 ref ${verb}）。`
+        `按文字找元素用 browser_find 或 browser_read_page 看可访问名，再用 ref ${verb}）。`
     );
   }
   const hits = all.filter((r) => r.ok);
@@ -1429,8 +1510,8 @@ async function resolveSelector(tabId, selector, { verb = "点", tool = "browser_
     throw new Error(
       `selector ${JSON.stringify(sel)} 在页面上一个元素都没匹配到（主文档、shadow DOM、${frames} 个 iframe 里都找过了）。` +
         `${verb === "点" ? "没有点任何东西" : `什么都没${verb}`}，页面没有任何变化。` +
-        `先确认选择器：browser_eval 跑 document.querySelectorAll(${JSON.stringify(sel)}).length，` +
-        `或 browser_read_page 看看页面结构。目标在弹层/折叠面板里的话，得先把那层展开它才存在。`
+        `先用 browser_find 按文字定位或 browser_read_page 看看页面结构（确需校验选择器可调 browser_eval 跑 document.querySelectorAll(${JSON.stringify(sel)}).length）。` +
+        `目标在弹层/折叠面板里的话，得先把那层展开它才存在。`
     );
   }
 
@@ -1452,6 +1533,7 @@ async function resolveSelector(tabId, selector, { verb = "点", tool = "browser_
   const others = cands.filter((h) => h !== picked).map(refOf);
   return {
     ref: refOf(picked),
+    frameId: picked.frameId || 0,
     what: picked.what,
     matchCount: hits.reduce((n, h) => n + (Number(h.count) || 0), 0),
     visibleCount: hits.reduce((n, h) => n + (Number(h.visibleCount) || 0), 0),
@@ -1459,6 +1541,345 @@ async function resolveSelector(tabId, selector, { verb = "点", tool = "browser_
     pickedVisible: (picked.visibleCount || 0) > 0,
     otherRefs: others.length ? others : undefined,
   };
+}
+
+function normRoleNameSpec(args) {
+  const rawRole = args?.role;
+  const rawName = args?.name;
+  const roleProvided = rawRole !== undefined && rawRole !== null;
+  const nameProvided = rawName !== undefined && rawName !== null;
+  const role = roleProvided ? String(rawRole).replace(/\s+/g, " ").trim().toLowerCase() : "";
+  const name = nameProvided ? String(rawName).replace(/\s+/g, " ").trim() : "";
+  return {
+    provided: roleProvided || nameProvided,
+    valid: Boolean(role || name),
+    role,
+    name,
+  };
+}
+
+function formatRoleNameLabel({ role, name }) {
+  const parts = [];
+  if (role) parts.push(`role=${JSON.stringify(role)}`);
+  if (name) parts.push(`name=${JSON.stringify(name)}`);
+  return `{ ${parts.join(", ")} }`;
+}
+
+async function resolveRoleName(tabId, { role, name } = {}, { verb = "点", tool = "browser_click" } = {}) {
+  const spec = normRoleNameSpec({ role, name });
+  if (!spec.valid) {
+    throw new Error(`role / name 不能为空字符串，什么都没${verb}。请提供非空的 name 或 role（或改用 ref / selector）。`);
+  }
+  const label = formatRoleNameLabel(spec);
+  let res;
+  try {
+    res = await locateInTabFrames(tabId, { byRoleName: true, role: spec.role, name: spec.name });
+  } catch (e) {
+    throw new Error(`按 ${label} 找元素时注入失败：${String(e?.message || e)}。页面可能正在导航，稍后重试。`);
+  }
+  const all = (res || []).map((r) => ({ frameId: r.frameId, ...(r.result || {}) }));
+  const visibleFrames = all.filter((f) => f.isTop || !f.hiddenFrame);
+  let totalMatched = 0;
+  const cands = [];
+  for (const f of visibleFrames) {
+    const cnt = Number(f.totalMatched) || 0;
+    if (!cnt) continue;
+    totalMatched += cnt;
+    const offExact = f.isTop || !!(f.offset && f.offset.exact);
+    const ox = offExact && f.offset ? Number(f.offset.x) || 0 : 0;
+    const oy = offExact && f.offset ? Number(f.offset.y) || 0 : 0;
+    for (const m of f.matches || []) {
+      if (cands.length >= 6) break;
+      cands.push({
+        ref: `ref_${m.idx}${f.frameId ? `@f${f.frameId}` : ""}`,
+        frameId: f.frameId || 0,
+        role: m.role,
+        name: m.name,
+        x: Math.round(m.x + ox),
+        y: Math.round(m.y + oy),
+        coordsExact: offExact,
+        what: m.what,
+      });
+    }
+  }
+  if (totalMatched === 0) {
+    throw new Error(
+      `未找到精确匹配 ${label} 的可见交互元素（共 0 个匹配），什么都没${verb}。` +
+        `请改用 browser_find 搜索相近文案，或调 browser_read_page({ compact: true }) 查看实际 role 与可访问名。`
+    );
+  }
+  if (totalMatched > 1) {
+    const shown = cands
+      .slice(0, 5)
+      .map((c) => `${c.ref} ${c.role} ${JSON.stringify(c.name)} ${c.coordsExact ? `@${c.x},${c.y}` : "@unknown"}`)
+      .join("；");
+    throw new Error(
+      `${label} 匹配到了 ${totalMatched} 个可见交互元素（精确寻址要求唯一匹配，已失败关闭，什么都没${verb}）：` +
+        `${shown}${totalMatched > 5 ? "（仅列前 5 个）" : ""}。` +
+        `请直接传上面某个候选的 ref 调用 ${tool}({ ref: "${cands[0].ref}" })。`
+    );
+  }
+  const one = cands[0];
+  return {
+    ref: one.ref,
+    frameId: one.frameId,
+    role: one.role,
+    name: one.name,
+    what: one.what,
+    label,
+    matchCount: 1,
+    visibleCount: 1,
+  };
+}
+
+async function resolveTarget(
+  tabId,
+  args = {},
+  { verb = "点", tool = "browser_click", singleSelectorControl = false } = {}
+) {
+  const hasRef = args.ref !== undefined && args.ref !== null && String(args.ref).trim() !== "";
+  const hasSel = args.selector !== undefined && args.selector !== null && String(args.selector).trim() !== "";
+  const rn = normRoleNameSpec(args);
+  if (rn.provided && !rn.valid && !hasRef && !hasSel) {
+    throw new Error(`role / name 不能为空字符串，什么都没${verb}。请提供非空的 name 或 role（或改用 ref / selector）。`);
+  }
+  const given = [hasRef ? "ref" : null, hasSel ? "selector" : null, rn.provided ? "role/name" : null].filter(Boolean);
+  if (given.length > 1) {
+    throw new Error(
+      `ref、selector、role/name 只能给一个，收到了 ${given.join(" 和 ")}，什么都没${verb}。` +
+        `手上有 ref 就只给 ref；否则给唯一匹配目标控件的 CSS selector 或精确的 role/name。`
+    );
+  }
+  if (!given.length) {
+    throw new Error(
+      `需要 ref 或 selector 之一（也可给精确的 role/name）：ref 来自 browser_read_page（ref_N / ref_N@f7）或 browser_find（ref_b123）；` +
+        `或者给唯一匹配目标控件的 CSS selector。`
+    );
+  }
+  if (hasRef) {
+    const r = String(args.ref).trim();
+    const p = parseRef(r);
+    return { ref: r, frameId: p ? p.frameId : 0, via: "ref" };
+  }
+  if (hasSel) {
+    const found = await resolveSelector(tabId, args.selector, { verb, tool });
+    if (singleSelectorControl && (found.visibleCount > 1 || (found.visibleCount === 0 && found.matchCount > 1))) {
+      throw new Error(
+        `selector ${JSON.stringify(String(args.selector).trim())} 匹配到了多个控件（共 ${found.matchCount} 个，可见 ${found.visibleCount} 个），什么都没${verb}。` +
+          `首项是 ${found.ref} ${found.what || ""}；请把 selector 写精确到唯一控件，或先 browser_read_page / browser_find 拿准确 ref 再调用 ${tool}。`
+      );
+    }
+    return { ...found, via: "selector" };
+  }
+  const found = await resolveRoleName(tabId, args, { verb, tool });
+  return { ...found, via: "roleName" };
+}
+
+async function fastBatchResolveFrame0Fields(tabId, fields) {
+  if (!(await isSingleFrameTab(tabId))) return null;
+  const batchSpec = [];
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i];
+    const attr = `data-aic-ref-${Math.random().toString(36).slice(2, 10)}`;
+    const hasRef = f.ref !== undefined && f.ref !== null && String(f.ref).trim() !== "";
+    const hasSel = f.selector !== undefined && f.selector !== null && String(f.selector).trim() !== "";
+    if (hasRef) {
+      const rStr = String(f.ref).trim();
+      const nodeH = parseNodeRef(rStr);
+      if (nodeH) {
+        batchSpec.push({ kind: "nodeRef", ref: rStr, handle: nodeH });
+        continue;
+      }
+      const p = parseRef(rStr);
+      if (!p || p.frameId !== 0) return null;
+      batchSpec.push({ kind: "ref", idx: p.idx, attr });
+    } else if (hasSel) {
+      batchSpec.push({ kind: "selector", selector: String(f.selector).trim(), attr });
+    } else {
+      const rn = normRoleNameSpec(f);
+      batchSpec.push({ kind: "roleName", role: rn.role, name: rn.name, attr });
+    }
+  }
+
+  const needInPage = batchSpec.some((s) => s.kind !== "nodeRef");
+  let pageOut = null;
+  if (needInPage) {
+    pageOut = await inFrame(tabId, 0, pageAgent, ["locateBatch", { items: batchSpec }]).catch(() => null);
+    if (!pageOut?.ok || !Array.isArray(pageOut.items)) return null;
+  }
+
+  const stampedEntries = [];
+  for (let i = 0; i < batchSpec.length; i++) {
+    const it = pageOut?.items?.[i];
+    if (it?.ok && it.attr) stampedEntries.push({ idx: it.idx, attr: it.attr });
+  }
+  const batchUnstamp = stampedEntries.length
+    ? async () => {
+        try {
+          await inFrame(tabId, 0, stampRefInPage, ["stampref", { entries: stampedEntries, clear: true }]);
+        } catch {}
+      }
+    : null;
+
+  const primed = stampedEntries.length ? await cdpPrimeDom(tabId).catch(() => null) : null;
+  const rootNodeId = primed?.root?.nodeId || 1;
+
+  const resolved = await Promise.all(
+    batchSpec.map(async (spec, i) => {
+      if (spec.kind === "nodeRef") {
+        if (spec.handle.targetId) return { index: i, ok: false };
+        return { index: i, ok: true, ref: spec.ref, handle: spec.handle };
+      }
+      const it = pageOut.items[i];
+      if (!it?.ok) return { index: i, ok: false };
+      const q = await cdp(tabId, "DOM.querySelector", {
+        nodeId: rootNodeId,
+        selector: `[${it.attr}]`,
+      }).catch(() => null);
+      if (q?.nodeId) {
+        const d = await cdp(tabId, "DOM.describeNode", { nodeId: q.nodeId }).catch(() => null);
+        if (d?.node?.backendNodeId != null) {
+          return {
+            index: i,
+            ok: true,
+            ref: it.ref,
+            handle: { backendNodeId: d.node.backendNodeId, targetId: null },
+          };
+        }
+      }
+      return { index: i, ok: true, ref: it.ref, needDeepSearch: true, attr: it.attr };
+    })
+  );
+
+  for (const r of resolved) {
+    if (r.ok && r.needDeepSearch) {
+      const bn = await searchOneNode(tabId, null, `[${r.attr}]`, r.ref).catch(() => null);
+      if (bn != null) {
+        r.handle = { backendNodeId: bn, targetId: null };
+        delete r.needDeepSearch;
+      } else {
+        r.ok = false;
+      }
+    }
+  }
+
+  return { resolved, batchUnstamp };
+}
+
+async function batchSettleTargets(tabId, items) {
+  const probe = items.filter((it) => it && it.handle && !it.force);
+  if (!probe.length) return new Map();
+  const readAll = () =>
+    Promise.all(
+      probe.map(async (it) => {
+        await cdpSession(tabId, it.sessionId || null, "DOM.scrollIntoViewIfNeeded", {
+          backendNodeId: it.handle.backendNodeId,
+        }).catch(() => {});
+        return await cdpCenter(tabId, it.handle.backendNodeId, { sessionId: it.sessionId || null });
+      })
+    );
+  const first = await readAll();
+  await nap(SETTLE_GAP_MS);
+  const second = await Promise.all(
+    probe.map((it) => cdpCenter(tabId, it.handle.backendNodeId, { sessionId: it.sessionId || null }))
+  );
+  const settled = new Map();
+  for (let i = 0; i < probe.length; i++) {
+    const a = first[i];
+    const b = second[i];
+    if (a && b && Math.abs(b.x - a.x) <= 2 && Math.abs(b.y - a.y) <= 2) {
+      settled.set(probe[i].key, b);
+    }
+  }
+  return settled;
+}
+
+async function tryTightOverlayFocus(tabId, ref, { handle = null, sessionId = null } = {}) {
+  const p = parseRef(ref);
+  if (p) {
+    const res = await inFrame(tabId, p.frameId, pageAgent, ["focusoverlay", { idx: p.idx }]).catch(() => null);
+    if (res && res.ok) {
+      return { sessionId: null, x: res.x, y: res.y, what: `${String(ref).trim()} <${res.tag}> ${res.name}` };
+    }
+    return null;
+  }
+  const h = handle || parseNodeRef(ref);
+  if (!h) return null;
+  let sid = sessionId;
+  if (sid === null && h.targetId) {
+    const t = await nodeSendTarget(tabId, h, ref).catch(() => null);
+    if (!t) return null;
+    sid = t.sessionId;
+  }
+  const send = (m, prm) => cdpSession(tabId, sid, m, prm);
+  const o = await send("DOM.resolveNode", { backendNodeId: h.backendNodeId }).catch(() => null);
+  if (!o?.object?.objectId) return null;
+  await send("DOM.focus", { backendNodeId: h.backendNodeId }).catch(() => {});
+  const checkRes = await send("Runtime.callFunctionOn", {
+    objectId: o.object.objectId,
+    returnByValue: true,
+    functionDeclaration: `function(){
+      const el = this;
+      if (!el || el.isConnected === false || el.disabled === true) return { ok: false };
+      if (el.getAttribute && el.getAttribute("aria-disabled") === "true") return { ok: false };
+      const tag = String(el.tagName || "").toLowerCase();
+      const type = String(el.type || "").toLowerCase();
+      let isEditable = false;
+      if (tag === "textarea") isEditable = true;
+      else if (tag === "input") isEditable = !["button","submit","reset","checkbox","radio","file","hidden","image"].includes(type);
+      else isEditable = !!el.isContentEditable;
+      if (!isEditable) return { ok: false };
+      const r = el.getBoundingClientRect();
+      if (!r || r.width < 1 || r.height < 1) return { ok: false };
+      const cs = getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return { ok: false };
+      const vw = innerWidth || 0, vh = innerHeight || 0;
+      const cx = Math.round(r.left + r.width / 2), cy = Math.round(r.top + r.height / 2);
+      if (cx < 0 || cy < 0 || (vw > 0 && cx >= vw) || (vh > 0 && cy >= vh)) return { ok: false };
+      let hit = document.elementFromPoint(cx, cy);
+      for (let i = 0; i < 20 && hit && hit.shadowRoot; i++) {
+        const inner = hit.shadowRoot.elementFromPoint(cx, cy);
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      if (!hit || hit === el || el.contains(hit)) return { ok: false };
+      const hTag = String(hit.tagName || "").toUpperCase();
+      if (["A","BUTTON","INPUT","SELECT","TEXTAREA"].includes(hTag) || hit.isContentEditable) return { ok: false };
+      const hTabAttr = hit.getAttribute && hit.getAttribute("tabindex");
+      if ((typeof hit.tabIndex === "number" && hit.tabIndex >= 0) || (hTabAttr !== null && Number(hTabAttr) >= 0)) return { ok: false };
+      const hRole = String((hit.getAttribute && hit.getAttribute("role")) || "").trim().toLowerCase();
+      if (hRole && ["button","link","checkbox","radio","switch","combobox","listbox","menuitem","tab","dialog","alertdialog"].includes(hRole)) return { ok: false };
+      const hr = hit.getBoundingClientRect();
+      if (vw > 0 && vh > 0 && hr.width * hr.height >= vw * vh * 0.6) return { ok: false };
+      let anc = null;
+      for (let cur = el.parentElement, hop = 1; hop <= 3 && cur; cur = cur.parentElement, hop++) {
+        const cTag = String(cur.tagName || "").toUpperCase();
+        if (cTag === "BODY" || cTag === "HTML") break;
+        if (cur.contains(hit)) { anc = cur; break; }
+      }
+      if (!anc) return { ok: false };
+      const ar = anc.getBoundingClientRect();
+      if (vw > 0 && vh > 0 && ar.width * ar.height >= vw * vh * 0.6) return { ok: false };
+      for (let n = hit, g = 0; n && n !== anc && g < 8; n = n.parentElement, g++) {
+        if (getComputedStyle(n).position === "fixed") return { ok: false };
+        if (n.getAttribute && n.getAttribute("aria-modal") === "true") return { ok: false };
+      }
+      if (getComputedStyle(anc).position === "fixed") return { ok: false };
+      const ctrls = anc.querySelectorAll('input:not([type="hidden" i]),textarea,select,button,a[href],[contenteditable="true"]');
+      if (ctrls.length !== 1 || ctrls[0] !== el) return { ok: false };
+      try { if (typeof el.focus === "function") el.focus({ preventScroll: true }); } catch (e) {}
+      let active = document.activeElement;
+      for (let g = 0; g < 16 && active && active.shadowRoot && active.shadowRoot.activeElement; g++) {
+        active = active.shadowRoot.activeElement;
+      }
+      if (active !== el) return { ok: false };
+      const label = (el.getAttribute && (el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("title"))) || "";
+      return { ok: true, x: cx, y: cy, tag, name: String(label).trim().slice(0, 60) };
+    }`,
+  }).catch(() => null);
+  const v = checkRes?.result?.value;
+  if (!v?.ok) return null;
+  return { sessionId: sid, x: v.x, y: v.y, what: `${String(ref).trim()} <${v.tag}> ${v.name}` };
 }
 
 async function crossFrameHitCheck(tabId, frameId, idx, x, y, chain) {
@@ -1574,7 +1995,19 @@ function modMask(list = []) {
 async function focusForKeys(tabId, ref, { force = false, verb = "输入" } = {}) {
   const handle = parseNodeRef(ref);
   if (handle !== null) {
-    const r = await cdpResolveNode(tabId, handle, { force: !!force });
+    let r;
+    try {
+      r = await cdpResolveNode(tabId, handle, { force: !!force });
+    } catch (e) {
+      if (!force && /不可操作（occluded）/.test(String(e?.message || ""))) {
+        const focused = await tryTightOverlayFocus(tabId, ref, { handle });
+        if (focused) {
+          if (!focused.sessionId) cursorTo(tabId, focused.x, focused.y, "click", verb);
+          return { sessionId: focused.sessionId || null, what: focused.what };
+        }
+      }
+      throw e;
+    }
     if (!r.sessionId) cursorTo(tabId, r.x, r.y, "click", verb);
     let hit = false;
     if (force) await clickAt(tabId, r.x, r.y, { sessionId: r.sessionId });
@@ -1582,7 +2015,19 @@ async function focusForKeys(tabId, ref, { force = false, verb = "输入" } = {})
     await assertFocusLanded(tabId, r.sessionId || null, ref, r.tag, verb, hit);
     return { sessionId: r.sessionId || null, what: `${String(ref).trim()} <${r.tag}> ${r.name}` };
   }
-  const r = await resolveRef(tabId, ref, { force: !!force });
+  let r;
+  try {
+    r = await resolveRef(tabId, ref, { force: !!force });
+  } catch (e) {
+    if (!force && /不可操作（occluded）/.test(String(e?.message || ""))) {
+      const focused = await tryTightOverlayFocus(tabId, ref);
+      if (focused) {
+        cursorTo(tabId, focused.x, focused.y, "click", verb);
+        return { sessionId: null, what: focused.what };
+      }
+    }
+    throw e;
+  }
   const p = parseRef(ref);
   cursorTo(tabId, r.x, r.y, "click", verb);
   let hit = false;
@@ -1609,15 +2054,19 @@ async function assertFocusLanded(tabId, sessionId, ref, tag, verb, clickHit = fa
   );
 }
 
-async function aim(tabId, { ref, selector, x, y, force = false } = {}, verb = "操作") {
+async function aim(tabId, { ref, selector, role, name, x, y, force = false } = {}, verb = "操作") {
   const hasRef = ref !== undefined && ref !== null && String(ref).trim() !== "";
   const hasSel = selector !== undefined && selector !== null && String(selector).trim() !== "";
   const hasXY = (x !== undefined && x !== null) || (y !== undefined && y !== null);
-  const given = [hasRef ? "ref" : null, hasSel ? "selector" : null, hasXY ? "x/y" : null].filter(Boolean);
+  const rn = normRoleNameSpec({ role, name });
+  if (rn.provided && !rn.valid && !hasRef && !hasSel && !hasXY) {
+    throw new Error(`role / name 不能为空字符串，什么都没${verb}。请提供非空的 name 或 role（或改用 ref / selector / x,y）。`);
+  }
+  const given = [hasRef ? "ref" : null, hasSel ? "selector" : null, hasXY ? "x/y" : null, rn.provided ? "role/name" : null].filter(Boolean);
   if (given.length > 1) {
     throw new Error(
-      `ref、selector、x/y 三种寻址方式只能给一个，收到了 ${given.join(" 和 ")}，什么都没${verb}。` +
-        `手上有 ref 就只给 ref（最准）；页面元素太多、目标超出 browser_read_page 上限拿不到 ref 时只给 selector；` +
+      `ref、selector、x/y、role/name 寻址方式只能给一个，收到了 ${given.join(" 和 ")}，什么都没${verb}。` +
+        `手上有 ref 就只给 ref（最准）；页面元素太多、目标超出 browser_read_page 上限拿不到 ref 时只给 selector 或精确的 role/name；` +
         `只知道坐标才给 x/y。`
     );
   }
@@ -1650,7 +2099,7 @@ async function aim(tabId, { ref, selector, x, y, force = false } = {}, verb = "�
   }
 
   if (hasSel) {
-    const found = await resolveSelector(tabId, selector);
+    const found = await resolveSelector(tabId, selector, { verb });
     target = found.ref;
     label = `selector ${JSON.stringify(String(selector).trim())}（${found.ref}）`;
     info = {
@@ -1660,12 +2109,23 @@ async function aim(tabId, { ref, selector, x, y, force = false } = {}, verb = "�
       matchedFrames: found.frameMatches > 1 ? found.frameMatches : undefined,
       otherRefs: found.otherRefs,
     };
+  } else if (rn.provided) {
+    const toolName = verb === "悬停" ? "browser_hover" : "browser_click";
+    const found = await resolveRoleName(tabId, { role, name }, { verb, tool: toolName });
+    target = found.ref;
+    label = `${found.label}（${found.ref}）`;
+    info = {
+      ref: found.ref,
+      matchedRole: found.role,
+      matchedName: found.name,
+      matchCount: 1,
+    };
   }
   if (target) {
     const r = await resolveRef(tabId, target, { force: !!force, label });
     cx = r.x;
     cy = r.y;
-    what = hasSel ? `${label} <${r.tag}> ${r.name}` : `${target} <${r.tag}> ${r.name}`;
+    what = hasSel || rn.provided ? `${label} <${r.tag}> ${r.name}` : `${target} <${r.tag}> ${r.name}`;
     Object.assign(info, {
       frame: r.frame,
       scrolled: r.scrolled,
@@ -1676,8 +2136,8 @@ async function aim(tabId, { ref, selector, x, y, force = false } = {}, verb = "�
   } else {
     if (cx == null || cy == null) {
       throw new Error(
-        "需要 ref 或 x/y 或 selector 之一：ref 来自 browser_read_page；" +
-          "目标超出 read_page 元素数上限拿不到 ref 时给 selector（CSS 选择器）；" +
+        "需要 ref 或 x/y 或 selector（或精确的 role/name）之一：ref 来自 browser_read_page；" +
+          "目标超出 read_page 元素数上限拿不到 ref 时给 selector（CSS 选择器）或 role/name；" +
           "x/y 是视口坐标，必须**成对**给（只给一个点不了）。"
       );
     }
@@ -1735,17 +2195,17 @@ function shieldAteError(ate, verb = "点") {
 }
 
 async function clickVerified(tabId, frameId, idx, x, y, opts = {}) {
-  const armed = await inFrame(tabId, frameId, pageAgent, ["witness", { arm: true, idx }]).catch(() => null);
+  const armed = await inFrame(tabId, frameId, witnessRefInPage, ["witness", { arm: true, idx }]).catch(() => null);
   const sentAt = Date.now();
   try {
     await clickAt(tabId, x, y, opts);
   } catch (e) {
-    if (armed && armed.ok) await inFrame(tabId, frameId, pageAgent, ["witness", { idx }]).catch(() => {});
+    if (armed && armed.ok) await inFrame(tabId, frameId, witnessRefInPage, ["witness", { idx }]).catch(() => {});
     throw e;
   }
   if (!armed || !armed.ok) return { verified: "unknown", why: "页面没能装上校验监听器" };
 
-  const seen = await inFrame(tabId, frameId, pageAgent, ["witness", { idx }]).catch(() => null);
+  const seen = await inFrame(tabId, frameId, witnessRefInPage, ["witness", { idx }]).catch(() => null);
   if (!seen || !seen.ok) {
     return { verified: "unknown", why: "点击之后页面所在的帧已经导航或被换掉，校验不了" };
   }
@@ -1801,6 +2261,7 @@ export {
   KEYS,
   aim,
   autoClip,
+  batchSettleTargets,
   captureVisibleFallback,
   cdpCenter,
   cdpClearHit,
@@ -1817,6 +2278,7 @@ export {
   clickAt,
   clickVerified,
   clickVerifiedNode,
+  fastBatchResolveFrame0Fields,
   focusForKeys,
   frameGeometry,
   frameNonce,
@@ -1828,8 +2290,11 @@ export {
   parseRef,
   redactIfSecret,
   resolveRef,
+  resolveRoleName,
   resolveSelector,
+  resolveTarget,
   roleSelector,
   scrollTarget,
   toPageClip,
+  tryTightOverlayFocus,
 };

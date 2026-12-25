@@ -15942,5 +15942,763 @@ console.log("\n\x1b[1mS3: 原生静态 ESM 模块隔离与注入函数零闭包�
   );
 }
 
+console.log("\n\x1b[1mWS-5 10x 全量升级回归：M-01..M-13 & A-01..A-12 确定性契约与安全边界\x1b[0m");
+{
+  const { PassThrough } = await import("node:stream");
+  const { createChromeShim } = await import("../mcp/cdp/chrome-shim.mjs");
+  const { Browser } = await import("../mcp/cdp/client.mjs");
+
+  {
+    const shimDir = fs.mkdtempSync(path.join(os.tmpdir(), "aic-m01-"));
+    const cdpSent = [];
+    const worldCtx = vm.createContext({
+      document: {
+        getElementsByTagName: () => [{ tagName: "DIV" }, { tagName: "SPAN" }],
+      },
+      plainDivA: { nodeType: 1, tagName: "DIV", shadowRoot: null },
+      plainDivB: { nodeType: 1, tagName: "DIV", shadowRoot: null },
+      closedHost: { nodeType: 1, tagName: "DIV", shadowRoot: null },
+      fakeClosedRoot: { nodeType: 11, mode: "closed" },
+      WeakMap,
+      WeakSet,
+      Promise,
+    });
+    worldCtx.globalThis = worldCtx;
+    const pageRec = { targetId: "P_M01", type: "page", url: "https://heavy.test/", title: "Heavy", sessionId: "S_M01", tabId: 5151, windowId: 1 };
+    const targets = new Map([["P_M01", pageRec]]);
+    const fakeBrowser = {
+      client: {
+        wsUrl: "ws://127.0.0.1:9222/devtools/browser/M01-GUID",
+        onEvent: () => () => {},
+        closed: false,
+        send: async (method, params) => {
+          cdpSent.push(method);
+          if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F_M01" } } };
+          if (method === "Page.createIsolatedWorld") return { executionContextId: 77 };
+          if (method === "Runtime.evaluate") {
+            const val = await vm.runInContext(params.expression, worldCtx);
+            return { result: { value: val } };
+          }
+          if (method === "DOM.getDocument") {
+            return {
+              root: {
+                backendNodeId: 1,
+                frameId: "F_M01",
+                children: [{ backendNodeId: 10, shadowRoots: [{ shadowRootType: "closed", backendNodeId: 11 }] }],
+              },
+            };
+          }
+          if (method === "DOM.resolveNode") return { object: { objectId: "obj_" + params.backendNodeId } };
+          if (method === "Runtime.callFunctionOn") {
+            vm.runInContext("globalThis.__aic_cr.set(closedHost, fakeClosedRoot);", worldCtx);
+            return { result: {} };
+          }
+          return {};
+        },
+      },
+      targets,
+      pages: () => [pageRec],
+      tryByTabId: (id) => (Number(id) === 5151 ? pageRec : null),
+      byTabId: (id) => {
+        if (Number(id) !== 5151) throw new Error("no tab");
+        return pageRec;
+      },
+      session: async () => "S_M01",
+      send: async () => ({}),
+      on: () => () => {},
+    };
+
+    const shim = createChromeShim(fakeBrowser, { manifest: {}, stateDir: shimDir });
+    const walkFn = function () {
+      const dom = globalThis.chrome.dom;
+      return {
+        a: !!dom.openOrClosedShadowRoot(globalThis.plainDivA),
+        b: !!dom.openOrClosedShadowRoot(globalThis.plainDivB),
+        c: dom.openOrClosedShadowRoot(globalThis.closedHost) === globalThis.fakeClosedRoot,
+      };
+    };
+
+    cdpSent.length = 0;
+    const r1 = await shim.chrome.scripting.executeScript({ target: { tabId: 5151 }, func: walkFn, args: [] });
+    const getDoc1 = cdpSent.filter((m) => m === "DOM.getDocument").length;
+    check(
+      "M-01: 首次遇到未见过的原生 <div> 触发 1 次 fillClosedRoots 并排空 __aic_cr_miss",
+      getDoc1 === 1 && r1[0]?.result?.c === false,
+      `getDoc1=${getDoc1} r1=${JSON.stringify(r1)}`
+    );
+
+    await new Promise((r) => setTimeout(r, 180));
+    cdpSent.length = 0;
+    const r2 = await shim.chrome.scripting.executeScript({ target: { tabId: 5151 }, func: walkFn, args: [] });
+    const r3 = await shim.chrome.scripting.executeScript({ target: { tabId: 5151 }, func: walkFn, args: [] });
+    const getDocSteady = cdpSent.filter((m) => m === "DOM.getDocument").length;
+    check(
+      "M-01: __aic_cr_seen WeakSet + splice(0) 令稳态重复扫描触发 0 次 DOM.getDocument，且原生 <div id='host-closed'> 封闭影子根正常命中",
+      getDocSteady === 0 && r2[0]?.result?.c === true && r3[0]?.result?.c === true,
+      `getDocSteady=${getDocSteady} r2=${JSON.stringify(r2)} r3=${JSON.stringify(r3)}`
+    );
+    fs.rmSync(shimDir, { recursive: true, force: true });
+  }
+
+  {
+    const c2s = new PassThrough();
+    const s2c = new PassThrough();
+    let buf = "";
+    c2s.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      let idx;
+      while ((idx = buf.indexOf("\0")) >= 0) {
+        const raw = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        if (!raw) continue;
+        const msg = JSON.parse(raw);
+        if (msg.method === "Target.getTargets") {
+          s2c.write(
+            JSON.stringify({
+              id: msg.id,
+              result: {
+                targetInfos: [{ targetId: "SEED_TAB", type: "page", url: "https://seed.test/", title: "Seed" }],
+              },
+            }) + "\0"
+          );
+        } else {
+          s2c.write(JSON.stringify({ id: msg.id, result: {} }) + "\0");
+        }
+      }
+    });
+    const br = await Browser.connect({ pipe: { read: s2c, write: c2s } });
+    const createdTargets = [];
+    br.on("created", (rec) => createdTargets.push(rec.targetId));
+
+    s2c.write(
+      JSON.stringify({
+        method: "Target.targetCreated",
+        params: { targetInfo: { targetId: "POPUP_TAB_1", type: "page", url: "about:blank", title: "", openerId: "SEED_TAB" } },
+      }) + "\0"
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    check("A-09: 仅收到 Target.targetCreated 时暂未过早触发 created", createdTargets.length === 0, JSON.stringify(createdTargets));
+
+    s2c.write(
+      JSON.stringify({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "S_POPUP_1",
+          targetInfo: { targetId: "POPUP_TAB_1", type: "page", url: "https://seed.test/popup", title: "Popup", openerId: "SEED_TAB" },
+        },
+      }) + "\0"
+    );
+    s2c.write(
+      JSON.stringify({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "S_POPUP_1",
+          targetInfo: { targetId: "POPUP_TAB_1", type: "page", url: "https://seed.test/popup", title: "Popup" },
+        },
+      }) + "\0"
+    );
+    s2c.write(
+      JSON.stringify({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "S_SEED",
+          targetInfo: { targetId: "SEED_TAB", type: "page", url: "https://seed.test/", title: "Seed" },
+        },
+      }) + "\0"
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    check(
+      "A-09 (B-01): Target.targetCreated 先于 attachedToTarget 时精确触发 1 次 created，且初始 seed 页不误触发",
+      JSON.stringify(createdTargets) === '["POPUP_TAB_1"]',
+      JSON.stringify(createdTargets)
+    );
+    br.client.close("test done");
+  }
+
+  {
+    const stCjk = freshState();
+    const cjkLinks = Array.from({ length: 145 }, (_, i) =>
+      el("a", {
+        id: `lnk-${i}`,
+        href: i === 1 ? "https://other-domain.example.org/ext" : `https://example.com/console/orders/detail/${i}?hl=zh-CN`,
+        innerText: `企业订单审批操作入口编号_${i}`,
+        box: [10, 20 + i * 18, 220, 16],
+      })
+    );
+    const bigCjkBody = "企业客户订单流水核对与结算审批工作台详情记录段落，包含多维财务指标与物流追踪状态说明。".repeat(380);
+    stCjk.tabs[0].url = "https://example.com/console/orders";
+    stCjk.page = makePage(cjkLinks, { url: "https://example.com/console/orders", bodyText: bigCjkBody });
+    const TCjk = loadSw(stCjk);
+    await TCjk.tab_use({ takeover: true, tabId: 1 }, "s-cjk");
+
+    const firstClick = await TCjk.click({ selector: "#lnk-0", force: true, snapshot: "compact" }, "s-cjk");
+    const snapBytes = Buffer.byteLength(JSON.stringify(firstClick.snapshot), "utf8");
+    const totalBytes = Buffer.byteLength(JSON.stringify(firstClick), "utf8");
+    check(
+      "M-07: 15KB+ 中文多元素页事后 snapshot:'compact' 严格控流 <= 8,500 B（整包 < 9,500 B < 10,240 B 宿主落盘线）并标 textTruncated/nextTextOffset",
+      snapBytes <= 8500 &&
+        totalBytes < 9500 &&
+        firstClick.snapshot?.textTruncated === true &&
+        typeof firstClick.snapshot?.nextTextOffset === "number" &&
+        firstClick.snapshot.elementsCompact.length <= 120,
+      `snapBytes=${snapBytes}B totalBytes=${totalBytes}B els=${firstClick.snapshot?.elementsCompact?.length}`
+    );
+    check(
+      "A-05 & V-07: compact 元素行剥离同源 https://example.com 前缀保留路径、保留跨源完整 href 与 @x,y 坐标，且非 compact 保留完整 href",
+      firstClick.snapshot.elementsCompact[0].includes('href="/console/orders/detail/0?hl=zh-CN"') &&
+        firstClick.snapshot.elementsCompact[0].includes("@120,28") &&
+        firstClick.snapshot.elementsCompact[1].includes('href="https://other-domain.example.org/ext"'),
+      JSON.stringify(firstClick.snapshot.elementsCompact.slice(0, 2))
+    );
+
+    const fullRead = await TCjk.read_page({ maxElements: 3, maxText: 100, compact: false }, "s-cjk");
+    check(
+      "A-05: compact:false 仍保留完整绝对地址 href",
+      fullRead.elements[0]?.href === "https://example.com/console/orders/detail/0?hl=zh-CN",
+      JSON.stringify(fullRead.elements[0])
+    );
+
+    const standaloneCompact = await TCjk.read_page({ compact: true }, "s-cjk");
+    const noopAfterRead = await TCjk.click({ ref: "ref_1", force: true, snapshot: "compact" }, "s-cjk");
+    check(
+      "M-07: 大中文页 read_page({ compact:true }) 后无变化 click({ snapshot:'compact' }) 仍折叠为 unchanged:true",
+      standaloneCompact.text.length >= 4000 && noopAfterRead.snapshot?.unchanged === true,
+      JSON.stringify({ readTextLen: standaloneCompact.text.length, snap: noopAfterRead.snapshot })
+    );
+  }
+
+  {
+    const stDom = freshState();
+    const hiddenChildBtn = el("button", { id: "hid-sub-btn", innerText: "隐藏子树按钮", box: [20, 20, 100, 30] });
+    const hiddenSubtree = el("div", {
+      id: "hid-tree",
+      style: { display: "none" },
+      box: [0, 0, 0, 0],
+      children: [hiddenChildBtn],
+    });
+    hiddenSubtree.offsetParent = null;
+
+    const fixedModalBtn = el("button", { id: "fixed-ok", innerText: "保存设置", box: [400, 300, 100, 36] });
+    const fixedModal = el("div", {
+      id: "fixed-modal",
+      style: { display: "block", position: "fixed" },
+      box: [350, 250, 300, 200],
+      children: [fixedModalBtn],
+    });
+    fixedModal.offsetParent = null;
+
+    const customPoiSpan = el("span", {
+      id: "poi-span",
+      innerText: "杭州西湖风景名胜区",
+      style: { cursor: "pointer" },
+      box: [24, 92, 180, 22],
+    });
+    const customPoiRow = el("div", {
+      id: "poi-row",
+      innerText: "杭州西湖风景名胜区",
+      style: { cursor: "pointer" },
+      box: [20, 90, 220, 28],
+      children: [customPoiSpan],
+    });
+
+    const dupBtn1 = el("button", { id: "dup-1", innerText: "删除记录", box: [20, 140, 90, 30] });
+    const dupBtn2 = el("button", { id: "dup-2", innerText: "删除记录", box: [130, 140, 90, 30] });
+
+    const radioPro = el("input", { id: "plan-pro", type: "radio", name: "plan", value: "pro", checked: false, box: [20, 200, 20, 20] });
+    const labelPro = el("label", { id: "lbl-pro", attrs: { for: "plan-pro" }, innerText: "企业旗舰版", box: [18, 198, 130, 24] });
+    labelPro.control = radioPro;
+    radioPro.labels = [labelPro];
+
+    const cardRow1 = el("div", {
+      id: "card-1",
+      attrs: { class: "card-item", "data-sku": "SKU-101" },
+      box: [20, 260, 300, 60],
+      children: [
+        el("h3", { attrs: { class: "title" }, innerText: "云原生数据库", box: [24, 264, 150, 20] }),
+        el("a", { attrs: { class: "link" }, href: "https://example.com/db", innerText: "查看", box: [180, 264, 60, 20] }),
+        el("input", { type: "password", attrs: { class: "sec-pw" }, value: "PlainPassword!1", box: [24, 290, 80, 20] }),
+        el("input", { type: "hidden", attrs: { class: "sec-hid" }, value: "csrf_hidden_9988", box: [0, 0, 0, 0] }),
+        el("input", { type: "text", attrs: { class: "sec-cc", autocomplete: "cc-number" }, value: "4111222233334444", box: [110, 290, 80, 20] }),
+        el("input", { type: "text", attrs: { class: "pub-note" }, value: "公开备注", box: [200, 290, 80, 20] }),
+      ],
+    });
+
+    stDom.page = makePage([hiddenSubtree, fixedModal, customPoiRow, dupBtn1, dupBtn2, radioPro, labelPro, cardRow1], {
+      url: "https://example.com/workbench",
+    });
+    const TDom = loadSw(stDom);
+    await TDom.tab_use({ takeover: true, tabId: 1 }, "s-dom");
+
+    const rpDom = await TDom.read_page({ maxText: 0 }, "s-dom");
+    const names = rpDom.elements.map((e) => e.name);
+    check(
+      "M-08: TreeWalker 剪枝 display:none 子树（0 隐藏按钮混入）且完整保留 offsetParent===null 的 position:fixed 弹窗按钮",
+      !names.includes("隐藏子树按钮") && names.includes("保存设置"),
+      JSON.stringify(names)
+    );
+    const poiMatches = rpDom.elements.filter((e) => e.name === "杭州西湖风景名胜区");
+    check(
+      "M-08: cursor:pointer 继承边界捕获自定义下拉项为单个 button ref（子 span 不重复生成 ref）",
+      poiMatches.length === 1 && poiMatches[0].role === "button",
+      JSON.stringify(poiMatches)
+    );
+
+    let fixedClicked = 0;
+    fixedModalBtn.addEventListener("click", () => fixedClicked++);
+    const okRoleClick = await TDom.click({ role: "button", name: "  保存设置 \n " }, "s-dom");
+    check("M-03: { role, name } 空白归一精确唯一匹配直接点击成功", okRoleClick.verified === "hit" && fixedClicked === 1, JSON.stringify(okRoleClick));
+
+    const cdpBeforeZero = stDom.cdp.length;
+    const errZero = await throws(() => TDom.click({ role: "button", name: "根本不存在的按钮" }, "s-dom"), /未找到|没有匹配|0 个/);
+    const mouseOnZero = stDom.cdp.slice(cdpBeforeZero).filter((c) => c.method === "Input.dispatchMouseEvent").length;
+    check("M-03: { role, name } 0 匹配确定性报错且 0 鼠标下发", errZero.threw && mouseOnZero === 0, errZero.msg);
+
+    const cdpBeforeDup = stDom.cdp.length;
+    const errDup = await throws(() => TDom.click({ role: "button", name: "删除记录" }, "s-dom"), /2 个|多个|唯一/);
+    const mouseOnDup = stDom.cdp.slice(cdpBeforeDup).filter((c) => c.method === "Input.dispatchMouseEvent").length;
+    check(
+      "M-03: { role, name } >=2 可见匹配严格失败关闭、列出候选 @x,y 坐标且 0 鼠标下发",
+      errDup.threw && /@/.test(errDup.msg) && mouseOnDup === 0,
+      errDup.msg
+    );
+
+    const lblClick = await TDom.click({ selector: "#plan-pro" }, "s-dom");
+    check("A-03: 被关联 <label> 覆盖的 <input type='radio'> 点击命中同控件放行（不误报 occluded）", lblClick.verified === "hit", JSON.stringify(lblClick));
+
+    const extOut = await TDom.read_page(
+      {
+        extract: {
+          root: ".card-item",
+          fields: {
+            title: ".title@text",
+            href: ".link@href",
+            sku: "@attr:data-sku",
+            pw: ".sec-pw@value",
+            pwAttr: ".sec-pw@attr:VALUE",
+            hid: ".sec-hid@value",
+            cc: ".sec-cc@value",
+            note: ".pub-note@value",
+          },
+        },
+      },
+      "s-dom"
+    );
+    const row0 = extOut.extracted?.rows?.[0] || {};
+    const rawExtStr = JSON.stringify(extOut);
+    check(
+      "M-09 (Catch #2): read_page({ extract }) 提取 @text/@href/@value/@attr:name，页内强制脱敏 password/hidden/cc-number 为 '[REDACTED]' 且登记 _fromPage:['title','extracted']",
+      row0.title === "云原生数据库" &&
+        row0.href === "https://example.com/db" &&
+        row0.sku === "SKU-101" &&
+        row0.pw === "[REDACTED]" &&
+        row0.pwAttr === "[REDACTED]" &&
+        row0.hid === "[REDACTED]" &&
+        row0.cc === "[REDACTED]" &&
+        row0.note === "公开备注" &&
+        !rawExtStr.includes("PlainPassword!1") &&
+        !rawExtStr.includes("csrf_hidden_9988") &&
+        !rawExtStr.includes("4111222233334444") &&
+        Array.isArray(extOut._fromPage) &&
+        extOut._fromPage.includes("extracted") &&
+        !("elements" in extOut),
+      rawExtStr
+    );
+
+    {
+      const stExtSec = freshState();
+      const secretCe = el("div", {
+        attrs: { class: "sec-ce", contenteditable: "true", autocomplete: "one-time-code" },
+        innerText: "846291",
+        box: [40, 40, 120, 24],
+      });
+      const ceWrap = el("div", {
+        attrs: { class: "ce-wrap" },
+        innerText: "验证码前缀 846291 验证码后缀",
+        box: [20, 20, 260, 40],
+        children: [secretCe],
+      });
+      const hidWithToken = el("input", {
+        type: "hidden",
+        attrs: { class: "hid-tok", "data-token": "HiddenAttrSecretToken99" },
+        value: "v-hid",
+        box: [0, 0, 0, 0],
+      });
+      const pwWithAttr = el("input", {
+        type: "password",
+        attrs: { class: "pw-tok", "data-raw": "PwAttrLeak77" },
+        value: "PwVal77",
+        box: [20, 80, 120, 24],
+      });
+      const rowBox = el("div", {
+        attrs: { class: "sec-row" },
+        box: [10, 10, 300, 120],
+        children: [ceWrap, hidWithToken, pwWithAttr],
+      });
+      stExtSec.page = makePage([rowBox], { url: "https://example.com/sec-extract" });
+      const TExtSec = loadSw(stExtSec);
+      await TExtSec.tab_use({ takeover: true, tabId: 1 }, "s-ext-sec");
+      const secRes = await TExtSec.read_page(
+        {
+          extract: {
+            root: ".sec-row",
+            fields: {
+              hidAttr: ".hid-tok@attr:data-token",
+              pwAttr: ".pw-tok@attr:data-raw",
+              ceDirect: ".sec-ce@text",
+              parentText: ".ce-wrap@text",
+            },
+          },
+        },
+        "s-ext-sec"
+      );
+      const sr0 = secRes.extracted?.rows?.[0] || {};
+      const srRaw = JSON.stringify(secRes);
+      check(
+        "M-09b (Gate 3.2): read_page({ extract }) 对 hidden/secret 元素的任意 @attr:* 脱敏为 '[REDACTED]'，且父容器 @text 自动擦除后代敏感 [contenteditable] 明文",
+        sr0.hidAttr === "[REDACTED]" &&
+          sr0.pwAttr === "[REDACTED]" &&
+          sr0.ceDirect === "[REDACTED]" &&
+          sr0.parentText === "验证码前缀 [REDACTED] 验证码后缀" &&
+          !srRaw.includes("HiddenAttrSecretToken99") &&
+          !srRaw.includes("PwAttrLeak77") &&
+          !srRaw.includes("846291"),
+        srRaw
+      );
+    }
+  }
+
+  {
+    const stAct = freshState();
+    const uIn = el("input", { id: "u", type: "text", attrs: { "aria-label": "用户名" }, value: "", box: [20, 20, 160, 28] });
+    const pIn = el("input", { id: "p", type: "password", attrs: { "aria-label": "密码" }, value: "", box: [20, 60, 160, 28] });
+    const citySel = el("select", {
+      id: "city",
+      attrs: { "aria-label": "城市" },
+      value: "bj",
+      options: [
+        { value: "bj", label: "北京" },
+        { value: "hz", label: "杭州" },
+      ],
+      box: [20, 100, 160, 28],
+    });
+    const subBtn = el("button", { id: "sub", innerText: "立即提交", box: [20, 150, 100, 32] });
+    let submitClicks = 0;
+    subBtn.addEventListener("click", () => {
+      submitClicks++;
+      stAct.page.doc.body.innerText = "提交完成：" + uIn.value + "/" + citySel.value;
+    });
+    stAct.page = makePage([uIn, pIn, citySel, subBtn], { url: "https://example.com/form" });
+    const TAct = loadSw(stAct);
+    await TAct.tab_use({ takeover: true, tabId: 1 }, "s-act");
+
+    const multiSet = await TAct.set_value(
+      {
+        fields: [
+          { selector: "#u", value: "alice" },
+          { selector: "#p", value: "MyTopSecret99!" },
+          { selector: "#city", value: "杭州" },
+        ],
+        submit: { role: "button", name: "立即提交" },
+        snapshot: "compact",
+      },
+      "s-act"
+    );
+    const multiStr = JSON.stringify(multiSet);
+    check(
+      "M-02: browser_set({ fields, submit, snapshot:'compact' }) 单次完成多控件设值+密码脱敏+提交+紧凑快照",
+      multiSet.ok === true &&
+        multiSet.count === 3 &&
+        multiSet.results[0]?.value === "alice" &&
+        multiSet.results[1]?.valueRedacted === true &&
+        !multiStr.includes("MyTopSecret99!") &&
+        multiSet.results[2]?.value === "hz" &&
+        submitClicks === 1 &&
+        multiSet.submitted?.verified === "hit" &&
+        multiSet.snapshot?.text?.includes("提交完成：alice/hz"),
+      multiStr.slice(0, 360)
+    );
+
+    const errMidField = await throws(
+      () =>
+        TAct.set_value(
+          {
+            fields: [
+              { selector: "#u", value: "bob" },
+              { selector: "#nonexistent-input", value: "x" },
+            ],
+          },
+          "s-act"
+        ),
+      /fields\[1\]/
+    );
+    check(
+      "M-02: browser_set({ fields }) 中途字段报错即停并返回 failedFieldIndex 与 resultsSoFar",
+      errMidField.threw && /"failedFieldIndex":1/.test(errMidField.msg) && /"resultsSoFar":\[\{/.test(errMidField.msg),
+      errMidField.msg
+    );
+
+    const hovSnap = await TAct.hover({ selector: "#sub", snapshot: "compact" }, "s-act");
+    const scrSnap = await TAct.scroll({ direction: "down", amount: 120, snapshot: "compact" }, "s-act");
+    const wfSnap = await TAct.wait_for({ textContains: "提交完成", snapshot: "compact" }, "s-act");
+    check(
+      "M-06: hover / scroll / wait_for 均支持事后 snapshot:'compact' 并登记 _fromPage",
+      !!hovSnap.snapshot &&
+        hovSnap._fromPage?.includes("snapshot") &&
+        !!scrSnap.snapshot &&
+        scrSnap._fromPage?.includes("snapshot") &&
+        !!wfSnap.snapshot &&
+        wfSnap._fromPage?.includes("snapshot"),
+      JSON.stringify({ hov: !!hovSnap.snapshot, scr: !!scrSnap.snapshot, wf: !!wfSnap.snapshot })
+    );
+    const badHov = await throws(() => TAct.hover({ selector: "#sub", snapshot: "bogus" }, "s-act"), /snapshot 只能是/);
+    check("M-06: hover 非法 snapshot 参数提前失败关闭", badHov.threw, badHov.msg);
+
+    const badSel1 = await throws(() => TAct.wait_for({ selector: "74.7%" }, "s-act"), /无效的 CSS selector.*textContains/);
+    const badSel2 = await throws(() => TAct.wait_for({ selector: "button[" }, "s-act"), /无效的 CSS selector.*textContains/);
+    check(
+      'A-08: wait_for({ selector:"74.7%" }) 与损坏 CSS 选择器立即报确定性语法错误并指引 textContains（零 null.url 崩溃）',
+      badSel1.threw && badSel1.match && badSel2.threw && badSel2.match,
+      `${badSel1.msg} | ${badSel2.msg}`
+    );
+
+    const popupBtn = el("button", { id: "pop-btn", innerText: "开子页", box: [20, 200, 100, 30] });
+    stAct.page = makePage([popupBtn], { url: "https://example.com/list" });
+    popupBtn.addEventListener("click", () => {
+      stAct.chrome.debugger.onEvent._fire({ tabId: 1 }, "Page.windowOpen", { url: "https://example.com/detail/88" });
+      const childA = {
+        id: 88,
+        windowId: 10,
+        openerTabId: 1,
+        url: "https://example.com/detail/88",
+        title: "详情子页 88",
+        active: false,
+        status: "complete",
+      };
+      stAct.tabs.push(childA);
+      stAct.chrome.tabs.onCreated._fire({ ...childA });
+      const tabOther = { id: 99, windowId: 10, url: "https://other.example.com/", title: "他人会话页", active: false, status: "complete" };
+      stAct.tabs.push(tabOther);
+      stAct.sandbox.__perTabTables().tabOwner.set(99, "s-other");
+    });
+    const popClick = await TAct.click({ selector: "#pop-btn" }, "s-act");
+    check(
+      "M-05: click.openedTabs 精确返回本会话因果新开页并严格排除其他会话标签页，且登记 _fromPage",
+      Array.isArray(popClick.openedTabs) &&
+        popClick.openedTabs.length === 1 &&
+        popClick.openedTabs[0].tabId === 88 &&
+        popClick.openedTabs[0].url === "https://example.com/detail/88" &&
+        popClick._fromPage.includes("openedTabs"),
+      JSON.stringify(popClick)
+    );
+    const handoffUse = await TAct.tab_use({ tabId: 88, snapshot: "compact" }, "s-act");
+    check(
+      "Cross-WS (M-05 + M-06): click.openedTabs 返回的已归属子页可直接 tab_use({ tabId, snapshot:'compact' })（无需 takeover:true）",
+      handoffUse.tabId === 88 && !!handoffUse.snapshot && handoffUse._fromPage.includes("snapshot"),
+      JSON.stringify({ tabId: handoffUse.tabId, via: handoffUse.via, hasSnap: !!handoffUse.snapshot })
+    );
+
+    let fetchCalls = 0;
+    stAct.fetchMock = async (reqArg) => {
+      fetchCalls++;
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        url: reqArg.url,
+        redirected: false,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ hit: reqArg.url }),
+      };
+    };
+    const crossFetchErr = await throws(
+      () => TAct.fetch_http({ tabId: 1, urls: ["/api/a", "https://evil.other.com/b"] }, "s-act"),
+      /仅支持同源请求/
+    );
+    check("M-10: fetch_http({ urls }) 任一条目跨源时在发网前整批失败关闭（0 次页内请求）", crossFetchErr.threw && fetchCalls === 0, crossFetchErr.msg);
+
+    const okMultiFetch = await TAct.fetch_http({ tabId: 1, urls: ["/api/a", "/api/b", "/api/c"] }, "s-act");
+    check(
+      "M-10: fetch_http({ urls }) 同源并发成功并返回 results 与 _fromPage:['results']",
+      okMultiFetch.count === 3 &&
+        fetchCalls === 3 &&
+        okMultiFetch.results.length === 3 &&
+        okMultiFetch._fromPage.includes("results"),
+      JSON.stringify(okMultiFetch)
+    );
+
+    const netRing = stAct.sandbox.__networkRing;
+    netRing.set(1, [
+      { id: "req-1", method: "GET", url: "https://example.com/api/1", status: 200, type: "Fetch", ts: Date.now(), durMs: 12, reqHeaders: {}, resHeaders: {}, body: '{"a":1}' },
+      { id: "req-2", method: "POST", url: "https://example.com/api/2", status: 201, type: "Fetch", ts: Date.now(), durMs: 18, reqHeaders: {}, resHeaders: {}, body: '{"b":2}' },
+    ]);
+    const multiDetail = await TAct.request_detail({ tabId: 1, requestIds: ["req-1", "req-2"] }, "s-act");
+    check(
+      "M-10: request_detail({ requestIds }) 批量返回脱敏抓包详情与 _fromPage:['requests']",
+      multiDetail.count === 2 &&
+        multiDetail.requests.length === 2 &&
+        multiDetail.requests[0]?.responseBody?.includes('"a":1') &&
+        multiDetail._fromPage.includes("requests"),
+      JSON.stringify(multiDetail)
+    );
+
+    const badWaitUntil = await throws(() => TAct.new_tab({ url: "https://example.com/", waitUntil: "networkidle0" }, "s-act"), /waitUntil 只能是/);
+    check("M-11: 非法 waitUntil 参数在开页前确定性报错", badWaitUntil.threw, badWaitUntil.msg);
+    const dclTab = await TAct.new_tab({ url: "https://example.com/fast", waitUntil: "domcontentloaded" }, "s-act");
+    const commitNav = await TAct.navigate({ tabId: dclTab.tabId, url: "https://example.com/fast2", waitUntil: "commit" }, "s-act");
+    check(
+      "M-11: new_tab({ waitUntil:'domcontentloaded' }) 与 navigate({ waitUntil:'commit' }) 正常完成",
+      dclTab.tabId > 0 && commitNav.tabId === dclTab.tabId && (commitNav.load === "committed" || commitNav.load === "complete"),
+      JSON.stringify({ dclTab: dclTab.tabId, load: commitNav.load })
+    );
+
+    {
+      const stSlowSub = freshState();
+      const ctaBtn = el("button", { id: "export-btn", innerText: "导出报表", box: [20, 20, 100, 32] });
+      stSlowSub.page = makePage([ctaBtn], {
+        url: "https://example.com/slow-subresource",
+        title: "慢子资源报表台",
+        readyState: "interactive",
+      });
+      const TSlowSub = loadSw(stSlowSub);
+      const origCreate = stSlowSub.chrome.tabs.create;
+      stSlowSub.chrome.tabs.create = async (opts) => {
+        const t = await origCreate(opts);
+        t.status = "loading";
+        return t;
+      };
+      const origSend = stSlowSub.chrome.debugger.sendCommand;
+      stSlowSub.chrome.debugger.sendCommand = (target, method, params, cb) => {
+        if (method === "Page.navigate" && params?.url !== "about:blank") {
+          const t = stSlowSub.tabs.find((x) => x.id === target.tabId);
+          if (t) {
+            t.url = params.url;
+            t.title = "慢子资源报表台";
+            t.status = "loading";
+          }
+          cb({ frameId: "f0", loaderId: "l-slow" });
+          setTimeout(() => {
+            stSlowSub.chrome.debugger.onEvent._fire({ tabId: target.tabId }, "Page.domContentEventFired", { timestamp: 1 });
+          }, 5);
+          return;
+        }
+        if (method === "Runtime.evaluate" && String(params?.expression || "").includes("document.readyState")) {
+          if (params.expression === "document.readyState") {
+            return cb({ result: { value: stSlowSub.page.doc.readyState } });
+          }
+          if (String(params.expression).includes("querySelector")) {
+            const readyOk =
+              String(params.expression).includes('"interactive"')
+                ? stSlowSub.page.doc.readyState === "interactive" || stSlowSub.page.doc.readyState === "complete"
+                : stSlowSub.page.doc.readyState === "complete";
+            return cb({ result: { value: readyOk } });
+          }
+        }
+        return origSend(target, method, params, cb);
+      };
+      stSlowSub.execHang = (_id, opts) => !opts?.injectImmediately;
+
+      const tDcl0 = Date.now();
+      const dclSnapTab = await TSlowSub.new_tab(
+        { url: "https://example.com/slow-subresource", waitUntil: "domcontentloaded", snapshot: "compact" },
+        "s-slow-sub"
+      );
+      const dclElapsed = Date.now() - tDcl0;
+      check(
+        "M-11 + M-06: 慢子资源页 new_tab({ waitUntil:'domcontentloaded', snapshot:'compact' }) 不被 waitForLoad 或 document_idle 阻塞 (<250ms)，直接返回含交互控件的快照且无 injectDegraded",
+        dclElapsed < 250 &&
+          Array.isArray(dclSnapTab.snapshot?.elementsCompact) &&
+          dclSnapTab.snapshot.elementsCompact.some((l) => l.includes("导出报表")) &&
+          !("injectDegraded" in (dclSnapTab.snapshot || {})),
+        `elapsed=${dclElapsed}ms snap=${JSON.stringify(dclSnapTab.snapshot)}`
+      );
+
+      const tCommit0 = Date.now();
+      const commitSnapNav = await TSlowSub.navigate(
+        { tabId: dclSnapTab.tabId, url: "https://example.com/slow-subresource?v=2", waitUntil: "commit", snapshot: "compact" },
+        "s-slow-sub"
+      );
+      const commitElapsed = Date.now() - tCommit0;
+      check(
+        "M-11 + M-06: 慢子资源页 navigate({ waitUntil:'commit', snapshot:'compact' }) 同样跳过 waitForLoad (<250ms) 并返回快照",
+        commitElapsed < 250 &&
+          commitSnapNav.load === "committed" &&
+          Array.isArray(commitSnapNav.snapshot?.elementsCompact) &&
+          commitSnapNav.snapshot.elementsCompact.some((l) => l.includes("导出报表")),
+        `elapsed=${commitElapsed}ms load=${commitSnapNav.load}`
+      );
+
+      stSlowSub.execHang = null;
+      let loadFinished = false;
+      setTimeout(() => {
+        loadFinished = true;
+        stSlowSub.page.doc.readyState = "complete";
+        for (const t of stSlowSub.tabs) {
+          t.status = "complete";
+          stSlowSub.chrome.tabs.onUpdated._fire(t.id, { status: "complete" }, t);
+        }
+      }, 160);
+      const tLoad0 = Date.now();
+      const defaultLoadTab = await TSlowSub.new_tab(
+        { url: "https://example.com/default-load", snapshot: "compact" },
+        "s-slow-sub"
+      );
+      const loadElapsed = Date.now() - tLoad0;
+      check(
+        "M-11: 默认 waitUntil:'load' 行为 100% 不变，严格等待页面 complete 后才返回快照",
+        loadFinished && loadElapsed >= 140 && Array.isArray(defaultLoadTab.snapshot?.elementsCompact),
+        `loadFinished=${loadFinished} elapsed=${loadElapsed}ms`
+      );
+    }
+
+    const stClose = freshState();
+    const TClose = loadSw(stClose);
+    for (let i = 0; i < 18; i++) {
+      await TClose.new_tab({ url: `https://example.com/p/${i}`, label: "批量关页测试" }, "s-close18");
+    }
+    stClose.cursorCalls = [];
+    let removeBatchCalls = 0;
+    const origRemove = stClose.chrome.tabs.remove;
+    stClose.chrome.tabs.remove = async (ids) => {
+      removeBatchCalls++;
+      return origRemove(ids);
+    };
+    const tClose0 = Date.now();
+    const closeRes = await TClose.close_all({ scope: "session" }, "s-close18");
+    const closeElapsed = Date.now() - tClose0;
+    const clearCallsOnClosing = (stClose.cursorCalls || []).filter((c) => c.op === "clear").length;
+    check(
+      "A-04: 18 标签页 close_all 跳过关闭页上的 eraseOverlay (0 次 cursor clear)、1 次批量 tabs.remove 收干净 (<150ms)",
+      closeRes.closedCount === 18 && clearCallsOnClosing === 0 && removeBatchCalls === 1 && closeElapsed < 150,
+      JSON.stringify({ closedCount: closeRes.closedCount, clearCallsOnClosing, removeBatchCalls, closeElapsed })
+    );
+
+    const stPersist = freshState();
+    loadSw(stPersist);
+    let persistWrites = 0;
+    const origSet = stPersist.chrome.storage.session.set;
+    stPersist.chrome.storage.session.set = async (obj) => {
+      persistWrites++;
+      return origSet(obj);
+    };
+    const fakePort = { postMessage: () => {} };
+    stPersist.sandbox.__setPort(fakePort);
+    const onHost = stPersist.sandbox.__onHostMessage;
+    persistWrites = 0;
+    await onHost({ id: "b1", type: "call", tool: "tab_use", args: { tabId: 1, takeover: true }, session: "s-b", batchHint: { stepIndex: 0, isLast: false } });
+    const afterMidOk = persistWrites;
+    await onHost({ id: "b2", type: "call", tool: "set_task_state", args: { state: "invalid_state" }, session: "s-b", batchHint: { stepIndex: 1, isLast: false } });
+    const afterMidErr = persistWrites;
+    await onHost({ id: "b3", type: "call", tool: "set_task_state", args: { state: "attention" }, session: "s-b", batchHint: { stepIndex: 0, isLast: false } });
+    const afterMidMutate2 = persistWrites;
+    await onHost({ id: "b4", type: "call", tool: "status", args: {}, session: "s-b", batchHint: { stepIndex: 1, isLast: true } });
+    const afterLastOk = persistWrites;
+    check(
+      "M-04 (Catch #5): batchHint isLast:false 成功步跳过中间 persist()（即便状态已变更），报错步与 isLast:true 末步始终落盘 persist()",
+      afterMidOk === 0 && afterMidErr === 1 && afterMidMutate2 === 1 && afterLastOk === 2,
+      JSON.stringify({ afterMidOk, afterMidErr, afterMidMutate2, afterLastOk })
+    );
+  }
+}
+
 console.log(`\n${failed === 0 ? "\x1b[32m" : "\x1b[31m"}${passed} 通过, ${failed} 失败\x1b[0m\n`);
 process.exit(failed === 0 ? 0 : 1);

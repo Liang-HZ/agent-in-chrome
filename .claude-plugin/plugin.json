@@ -1,6 +1,6 @@
 {
   "name": "stagefinch",
-  "version": "0.62.2",
+  "version": "0.63.0",
   "description": "Stagefinch：纯本地 AI 浏览器自动化与 Chrome MCP 插件，让 AI Agent 直接操作已登录的真实 Chrome 标签页，复用现有登录态。",
   "author": {
     "name": "Liang",

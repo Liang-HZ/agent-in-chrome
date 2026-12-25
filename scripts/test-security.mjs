@@ -1635,5 +1635,413 @@ console.log("\n\x1b[1mP0-3 / P1-2 / P1-3: fetch 落盘凭据闸、占位符拦�
   box.clean();
 }
 
+console.log("\n\x1b[1mSecurity Catches #1–#4 & A-11: browser_set 留痕脱敏、extract 观察档凭据闸、batch/urls 拦截与 wait_for 快照免误伤\x1b[0m");
+{
+  const { redactArgs, collectSecrets, createTrace } = await import("../mcp/trace.mjs");
+  const PW1 = "SuperSecretPw!2026";
+  const PW2 = "CardSecret#88990011";
+  const PIN_SHORT = "739182";
+
+  const redSingle = redactArgs("browser_set", { selector: "#pw", value: PW1 });
+  check("Catch #1 (M-02): redactArgs 打码 browser_set 顶层 string value", !JSON.stringify(redSingle).includes(PW1) && /已打码/.test(redSingle.value), JSON.stringify(redSingle));
+
+  const redMulti = redactArgs("browser_set", {
+    fields: [
+      { selector: "#pw", value: PW1 },
+      { role: "textbox", name: "卡号", value: PW2 },
+      { selector: "#agree", value: true },
+    ],
+  });
+  check(
+    "Catch #1 (M-02): redactArgs 打码 browser_set.fields[*].value 字符串且保留布尔值",
+    !JSON.stringify(redMulti).includes(PW1) &&
+      !JSON.stringify(redMulti).includes(PW2) &&
+      /已打码/.test(redMulti.fields[0].value) &&
+      /已打码/.test(redMulti.fields[1].value) &&
+      redMulti.fields[2].value === true,
+    JSON.stringify(redMulti)
+  );
+
+  const secrets = collectSecrets("browser_set", { value: PW1, fields: [{ selector: "#a", value: PW2 }, { selector: "#b", value: "short" }] });
+  check("Catch #1 (M-02): collectSecrets 收集 >=8 字符的 value 与 fields[*].value", secrets.includes(PW1) && secrets.includes(PW2) && !secrets.includes("short"), JSON.stringify(secrets));
+
+  const trDir = fs.mkdtempSync(path.join(os.tmpdir(), "aic-tr-m02-"));
+  const tr = createTrace({ sessionId: "m02-sec", dir: trDir, enabled: true, version: "0.62.2" });
+  const s1 = tr.begin("browser_set", { selector: "#pin", value: PIN_SHORT });
+  tr.end(s1, { ok: true, data: { ok: true, value: PIN_SHORT, readBack: PIN_SHORT }, page: { tabId: 1, url: "https://a.test", title: "A" } });
+  const s2 = tr.begin("browser_set", { fields: [{ selector: "#pw", value: PW1 }, { selector: "#cc", value: PW2 }] });
+  tr.end(s2, {
+    ok: true,
+    data: { ok: true, results: [{ index: 0, value: PW1, readBack: PW1 }] },
+    page: { tabId: 1, url: "https://a.test", title: "A" },
+  });
+  const s3 = tr.begin("browser_set", { fields: [{ selector: "#pw", value: PW1 }] });
+  tr.end(s3, { ok: false, error: new Error(`设值回读不匹配：期望 ${PW1}`) });
+
+  const diskRaw = fs.readFileSync(tr.file, "utf8");
+  const memRaw = JSON.stringify(tr.list({ limit: 10 }));
+  check(
+    "Catch #1 (M-02): SECRET_RESULT_FIELDS 与错误回显脱敏后，内存与磁盘 trace JSONL 零字节明文泄露（含 6 位短码与 >=8 位密码）",
+    !diskRaw.includes(PW1) &&
+      !diskRaw.includes(PW2) &&
+      !diskRaw.includes(PIN_SHORT) &&
+      !memRaw.includes(PW1) &&
+      !memRaw.includes(PW2) &&
+      !memRaw.includes(PIN_SHORT),
+    diskRaw.slice(0, 300)
+  );
+  fs.rmSync(trDir, { recursive: true, force: true });
+
+  const sweepSrc = fs.readFileSync(path.join(ROOT, "scripts", "e2e-sweep.mjs"), "utf8");
+  check('A-11: scripts/e2e-sweep.mjs 子进程显式注入 AGENT_IN_CHROME_TRACE: "off"', /AGENT_IN_CHROME_TRACE:\s*["']off["']/.test(sweepSrc));
+  {
+    const box0 = sandbox("trace-off-zero");
+    const trZeroDir = path.join(box0.dir, "traces-zero");
+    const S0 = mcpServer(box0, { AGENT_IN_CHROME_TRACE: "0", AGENT_IN_CHROME_TRACE_DIR: trZeroDir });
+    await S0.rpc("initialize", { protocolVersion: "2024-11-05" });
+    await S0.rpc("tools/call", { name: "browser_status", arguments: {} });
+    const traceRes0 = await S0.rpc("tools/call", { name: "browser_trace", arguments: {} });
+    const traceTxt0 = traceRes0?.result?.content?.[0]?.text || "";
+    const files0 = fs.existsSync(trZeroDir) ? fs.readdirSync(trZeroDir) : [];
+    check("A-11: AGENT_IN_CHROME_TRACE=0 时 enabled:false 且 0 个 trace 文件落盘", /"enabled":\s*false/.test(traceTxt0) && files0.length === 0, JSON.stringify({ traceTxt0, files0 }));
+    S0.kill();
+    await sleep(150);
+    box0.clean();
+  }
+
+  const FAKE_JWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI5OTg4NzciLCJuYW1lIjoiQWxpY2UifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+  {
+    const boxObs = sandbox("m09-obs");
+    const TOKEN = getToken(boxObs.dir);
+    const EP = bridgeEndpoint(boxObs.sock);
+    const cfgPath = path.join(boxObs.dir, "config.json");
+    fs.writeFileSync(cfgPath, JSON.stringify({ tools: { profile: "observe" } }));
+    const SObs = mcpServer(boxObs, { AGENT_IN_CHROME_CONFIG: cfgPath });
+    await SObs.rpc("initialize", { protocolVersion: "2024-11-05" });
+    await waitFor(async () => {
+      const d = dial(EP);
+      const ok = await Promise.race([d.ready.then(() => true), sleep(300).then(() => false)]);
+      d.c.destroy();
+      return ok;
+    }, 8000);
+    const hObs = await fakeHost(EP, TOKEN, (m, send) => {
+      if (m.tool === "read_page") {
+        send({
+          type: "result",
+          id: m.id,
+          ok: true,
+          page: { tabId: 3, url: "https://pay.example.com/checkout", title: "结算台" },
+          data: {
+            tabId: 3,
+            url: "https://pay.example.com/checkout",
+            title: "结算台",
+            extracted: {
+              rows: [
+                {
+                  product: "无线降噪耳机",
+                  pw: "[REDACTED]",
+                  hiddenCsrf: "[REDACTED]",
+                  cc: "[REDACTED]",
+                  leakedJwt: `token=${FAKE_JWT}`,
+                },
+              ],
+              count: 1,
+              totalMatched: 1,
+            },
+            _fromPage: ["title", "extracted"],
+          },
+        });
+      } else {
+        send({ type: "result", id: m.id, ok: true, data: { connected: true } });
+      }
+    });
+
+    const rExt = await SObs.rpc("tools/call", {
+      name: "browser_read_page",
+      arguments: {
+        extract: {
+          root: "form#checkout",
+          fields: {
+            product: ".prod@text",
+            pw: "input[type=password]@value",
+            hiddenCsrf: "input[type=hidden]@value",
+            cc: "[autocomplete=cc-number]@value",
+            leakedJwt: ".debug-token@text",
+          },
+        },
+      },
+    });
+    const extText = rExt?.result?.content?.[0]?.text || "";
+    const extJson = JSON.parse(extText || "{}");
+    check("Catch #2 (M-09): observe 档正常放行声明式 browser_read_page({ extract })", rExt?.result?.isError === false, oneline(extText, 220));
+    check(
+      "Catch #2 (M-09): extracted 保留页内 [REDACTED] 与正常文本，且经 server.mjs redactSecrets 脱敏 JWT 并标 secretsWithheld",
+      extJson.extracted?.rows?.[0]?.product === "无线降噪耳机" &&
+        extJson.extracted?.rows?.[0]?.pw === "[REDACTED]" &&
+        extJson.extracted?.rows?.[0]?.hiddenCsrf === "[REDACTED]" &&
+        extJson.extracted?.rows?.[0]?.cc === "[REDACTED]" &&
+        !extText.includes(FAKE_JWT) &&
+        extJson.secretsWithheld === true &&
+        Array.isArray(extJson._fromPage) &&
+        extJson._fromPage.includes("extracted"),
+      oneline(extText, 300)
+    );
+
+    hObs.close();
+    SObs.kill();
+    await sleep(150);
+    boxObs.clean();
+  }
+
+  {
+    const boxFull = sandbox("m10-m06");
+    const TOKEN = getToken(boxFull.dir);
+    const EP = bridgeEndpoint(boxFull.sock);
+    const SFull = mcpServer(boxFull);
+    await SFull.rpc("initialize", { protocolVersion: "2024-11-05" });
+    await waitFor(async () => {
+      const d = dial(EP);
+      const ok = await Promise.race([d.ready.then(() => true), sleep(300).then(() => false)]);
+      d.c.destroy();
+      return ok;
+    }, 8000);
+
+    const dispatched = [];
+    const hFull = await fakeHost(EP, TOKEN, (m, send) => {
+      dispatched.push({ tool: m.tool, args: m.args });
+      if (m.tool === "fetch_http") {
+        const urls = Array.isArray(m.args?.urls) ? m.args.urls : [];
+        if (urls.some((u) => String(u).includes("evil.other.test"))) {
+          send({ type: "result", id: m.id, ok: false, error: "browser_fetch 仅支持同源请求" });
+          return;
+        }
+        send({
+          type: "result",
+          id: m.id,
+          ok: true,
+          data: {
+            tabId: 5,
+            origin: "https://a.test",
+            count: 2,
+            results: [
+              { ok: true, status: 200, url: "https://a.test/api/1", body: '{"items":[1,2]}' },
+              { ok: true, status: 200, url: "https://a.test/api/2", body: JSON.stringify({ auth: FAKE_JWT }) },
+            ],
+            _fromPage: ["results"],
+          },
+        });
+      } else if (m.tool === "request_detail") {
+        send({
+          type: "result",
+          id: m.id,
+          ok: true,
+          data: {
+            tabId: 5,
+            count: 2,
+            requests: [
+              { requestId: "r1", status: 200, responseBody: '{"ok":true}' },
+              { requestId: "r2", status: 200, responseBody: `sessionid=8f3a9c1d4b7e2f60a5c8d9e1; jwt=${FAKE_JWT}` },
+            ],
+            _fromPage: ["requests"],
+          },
+        });
+      } else if (m.tool === "wait_for") {
+        const injectSecret = m.args?.textContains === "with-jwt";
+        send({
+          type: "result",
+          id: m.id,
+          ok: true,
+          page: { tabId: 5, url: "https://a.test/form", title: "表单页" },
+          data: {
+            matched: true,
+            url: "https://a.test/form",
+            waitedMs: 15,
+            evals: 0,
+            snapshot: {
+              tabId: 5,
+              url: "https://a.test/form",
+              title: "表单页",
+              elements: [
+                { ref: "ref_1", role: "textbox", name: "city", box: [10, 20, 160, 30], value: "Hangzhou_West_Lake_District_2026" },
+                { ref: "ref_2", role: "textbox", name: "session_note", box: [10, 60, 160, 30], value: "NormalUserNoteValue12345" },
+              ],
+              text: injectSecret ? `状态就绪 token=${FAKE_JWT}` : "状态就绪，无任何敏感凭据",
+              _fromPage: ["title", "text", "elements"],
+            },
+            _fromPage: ["url", "snapshot"],
+          },
+        });
+      } else {
+        send({ type: "result", id: m.id, ok: true, data: { ok: true } });
+      }
+    });
+
+    dispatched.length = 0;
+    const phUrls = await SFull.rpc("tools/call", {
+      name: "browser_batch",
+      arguments: {
+        steps: [
+          { tool: "browser_eval", args: { expression: "'/api/secret'" } },
+          { tool: "browser_fetch", args: { urls: ["/api/public", "{{steps[0].value}}"] } },
+        ],
+      },
+    });
+    const phUrlsTxt = phUrls?.result?.content?.[0]?.text || "";
+    check(
+      "Catch #3 (M-10): batch 计划阶段拒绝 browser_fetch.urls 内的 {{steps[0]...}} 占位符（0 步下发）",
+      phUrls?.result?.isError === true && /不能使用占位符/.test(phUrlsTxt) && dispatched.length === 0,
+      oneline(phUrlsTxt, 240)
+    );
+
+    const crossUrls = await SFull.rpc("tools/call", {
+      name: "browser_fetch",
+      arguments: { urls: ["/api/1", "https://evil.other.test/steal"] },
+    });
+    check(
+      "Catch #3 (M-10): browser_fetch({ urls }) 含跨源条目时报错拦截",
+      crossUrls?.result?.isError === true && /同源/.test(crossUrls?.result?.content?.[0]?.text || ""),
+      oneline(crossUrls?.result?.content?.[0]?.text || "", 200)
+    );
+
+    const outPluralFetch = path.join(boxFull.dir, "plural-fetch.json");
+    const rPluralFetch = await SFull.rpc("tools/call", {
+      name: "browser_fetch",
+      arguments: { urls: ["/api/1", "/api/2"], outFile: outPluralFetch },
+    });
+    check(
+      "Catch #3 (M-10): browser_fetch({ urls, outFile }) 扫描复数 results 拦下 JWT（0 字节写盘）",
+      rPluralFetch?.result?.isError === true &&
+        /拒绝写入/.test(rPluralFetch?.result?.content?.[0]?.text || "") &&
+        !fs.existsSync(outPluralFetch),
+      oneline(rPluralFetch?.result?.content?.[0]?.text || "", 240)
+    );
+
+    const outPluralReq = path.join(boxFull.dir, "plural-requests.json");
+    const rPluralReq = await SFull.rpc("tools/call", {
+      name: "browser_request_detail",
+      arguments: { requestIds: ["r1", "r2"], outFile: outPluralReq },
+    });
+    check(
+      "Catch #3 (M-10): browser_request_detail({ requestIds, outFile }) 扫描复数 requests 拦下 cookie/JWT（0 字节写盘）",
+      rPluralReq?.result?.isError === true &&
+        /拒绝写入/.test(rPluralReq?.result?.content?.[0]?.text || "") &&
+        !fs.existsSync(outPluralReq),
+      oneline(rPluralReq?.result?.content?.[0]?.text || "", 240)
+    );
+
+    const rWaitClean = await SFull.rpc("tools/call", {
+      name: "browser_wait_for",
+      arguments: { textContains: "clean", snapshot: "full" },
+    });
+    const waitCleanJson = JSON.parse(rWaitClean?.result?.content?.[0]?.text || "{}");
+    check(
+      "Catch #4 (M-06): wait_for({ snapshot:'full' }) 中普通 <input {name,value}> 原值完整保留（不被 redactCookieObjects 误伤）",
+      rWaitClean?.result?.isError === false &&
+        waitCleanJson.snapshot?.elements?.[0]?.value === "Hangzhou_West_Lake_District_2026" &&
+        waitCleanJson.snapshot?.elements?.[1]?.value === "NormalUserNoteValue12345" &&
+        !waitCleanJson.secretsWithheld,
+      JSON.stringify(waitCleanJson.snapshot?.elements)
+    );
+
+    const rWaitJwt = await SFull.rpc("tools/call", {
+      name: "browser_wait_for",
+      arguments: { textContains: "with-jwt", snapshot: "full" },
+    });
+    const waitJwtTxt = rWaitJwt?.result?.content?.[0]?.text || "";
+    const waitJwtJson = JSON.parse(waitJwtTxt || "{}");
+    check(
+      "Catch #4 (M-06): wait_for({ snapshot:'full' }) 保留普通 <input> 的同时仍对真实 JWT 凭据执行脱敏",
+      waitJwtJson.secretsWithheld === true &&
+        !waitJwtTxt.includes(FAKE_JWT) &&
+        waitJwtJson.snapshot?.elements?.[0]?.value === "Hangzhou_West_Lake_District_2026",
+      oneline(waitJwtTxt, 260)
+    );
+
+    hFull.close();
+    SFull.kill();
+    await sleep(150);
+    boxFull.clean();
+  }
+
+  {
+    const boxPin = sandbox("m02-pin-clipped");
+    const TOKEN = getToken(boxPin.dir);
+    const EP = bridgeEndpoint(boxPin.sock);
+    const pinTraceDir = path.join(boxPin.dir, "traces-pin");
+    const SPin = mcpServer(boxPin, { AGENT_IN_CHROME_TRACE: "1", AGENT_IN_CHROME_TRACE_DIR: pinTraceDir });
+    await SPin.rpc("initialize", { protocolVersion: "2024-11-05" });
+    await waitFor(async () => {
+      const d = dial(EP);
+      const ok = await Promise.race([d.ready.then(() => true), sleep(300).then(() => false)]);
+      d.c.destroy();
+      return ok;
+    }, 8000);
+
+    const PIN6 = "739182";
+    const L = "企业统一身份认证中心双因素动态安全令牌与终端指纹实时核验审计状态长文本说明段落_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const hPin = await fakeHost(EP, TOKEN, (m, send) => {
+      if (m.tool === "set_value") {
+        send({
+          type: "result",
+          id: m.id,
+          ok: true,
+          page: { tabId: 5, url: "https://auth.example.com/2fa", title: "双因素验证中心" },
+          data: {
+            ok: true,
+            tabId: 5,
+            count: 1,
+            results: [{ index: 0, ref: "ref_1", kind: "text", ok: true, value: PIN6, readBack: PIN6, label: L }],
+            submitted: { verified: "hit", x: 140, y: 260, target: L, note: L },
+            dialogAutoDismissed: [{ tabId: 5, type: "alert", message: L, userInput: L }],
+            snapshot: {
+              tabId: 5,
+              url: "https://auth.example.com/" + L,
+              title: L,
+              text: L,
+              textHint: L,
+              truncatedHint: L,
+              settleHint: L,
+              _fromPage: ["title", "text"],
+            },
+            _fromPage: ["submitted", "snapshot"],
+          },
+        });
+      } else {
+        send({ type: "result", id: m.id, ok: true, data: { ok: true } });
+      }
+    });
+
+    await SPin.rpc("tools/call", {
+      name: "browser_set",
+      arguments: {
+        fields: [{ selector: "#pin", value: PIN6 }],
+        submit: "#verify-submit-button",
+        snapshot: "compact",
+      },
+    });
+    const trListRes = await SPin.rpc("tools/call", { name: "browser_trace", arguments: {} });
+    const trStepRes = await SPin.rpc("tools/call", { name: "browser_trace", arguments: { step: 1 } });
+    const trListTxt = trListRes?.result?.content?.[0]?.text || "";
+    const trStepTxt = trStepRes?.result?.content?.[0]?.text || "";
+    const trStepJson = JSON.parse(trStepTxt || "{}");
+    const traceFiles = fs.existsSync(pinTraceDir) ? fs.readdirSync(pinTraceDir).filter((f) => f.endsWith(".jsonl")) : [];
+    const diskRaw = traceFiles.map((f) => fs.readFileSync(path.join(pinTraceDir, f), "utf8")).join("\n");
+    check(
+      "Catch #1b (Gate 3.1): browser_set 复合返回 >900B 触发 summarize clipped 时，6 位 PIN 在内存摘要与落盘 JSONL 中零明文泄露",
+      typeof trStepJson.step?.result?.clipped === "string" &&
+        traceFiles.length === 1 &&
+        !trListTxt.includes(PIN6) &&
+        !trStepTxt.includes(PIN6) &&
+        !diskRaw.includes(PIN6),
+      JSON.stringify({ clippedType: typeof trStepJson.step?.result?.clipped, traceFiles, leakedDisk: diskRaw.includes(PIN6) })
+    );
+
+    hPin.close();
+    SPin.kill();
+    await sleep(150);
+    boxPin.clean();
+  }
+}
+
 console.log(failed ? `\n\x1b[31m${passed} 通过, ${failed} 失败\x1b[0m` : `\n\x1b[32m${passed} 通过, 0 失败\x1b[0m`);
 process.exit(failed ? 1 : 0);

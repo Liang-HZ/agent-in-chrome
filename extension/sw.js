@@ -20,7 +20,7 @@ import { actTools } from "./sw/tools-act.js";
 import { debugTools } from "./sw/tools-debug.js";
 import { handleDebuggerEvent } from "./sw/network-and-redact.js";
 
-const VERSION = "0.62.2";
+const VERSION = "0.63.0";
 S.version = VERSION;
 
 const TOOLS = {
@@ -263,7 +263,9 @@ async function onHostMessage(msg) {
     if (lostFocus.length && data && typeof data === "object" && !Array.isArray(data)) {
       data = { ...data, focusLostToRecovery: lostFocus.length === 1 ? lostFocus[0] : lostFocus };
     }
-    await persist();
+    if (msg.batchHint?.isLast !== false) {
+      await persist();
+    }
     // 被取消的调用不回结果：MCP 那头早已把这条从 pending 里摘掉、也不会给客户端回包，
     // 再送一帧过去只会让对面多一次「认不出的 id」的日志
     if (!cancelledCalls.delete(callId)) {

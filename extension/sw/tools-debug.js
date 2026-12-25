@@ -2,9 +2,264 @@
 
 import { assertNavigable, requireTarget, withTarget } from "./tabs-and-groups.js";
 import { S, WAIT_POLL_MS, attached, consoleRing, deadline, dialogPolicy, emulated, focusEmulated, humanHold, markTabDirty, netEnableWhy, netEnabled, netMark, networkRing, ringBreaks, throwIfCancelled, wsRing } from "./state.js";
+import { parseSnapshotMode } from "./dialogs-and-settle.js";
 import { EVAL_BUDGET_MS, EVAL_WAKE_MS, activityNote, attach, cdp, enableNetwork, ensureInteractive, inPage, isBrowserLevelRefusal, pageActivityProbe, wakeTab } from "./cdp-core.js";
+import { attachActionSnapshot } from "./tools-read.js";
 import { BODY_MAX, HARD_DETAIL_BODY, HARD_FETCH_MAX, SECRET_HEADER, awaitRawHeaders, bodyRedactNote, captureBody, ensurePostData, findReq, findWs, isExtensionUrl, matchType, matchWaitUrl, redactBody, redactHeaders, redactText, redactUrlQuery } from "./network-and-redact.js";
 import { applyGeolocation, applyViewport, emuRec, grantPermissionsFor, netConditions, normalizePermRequest, permissionFailure, resetEmulation, setPermissionFor, tabOrigin } from "./emulation.js";
+
+const FETCH_BATCH_CONCURRENCY = 4;
+const DETAIL_BATCH_CONCURRENCY = 6;
+const INPAGE_FETCH_FN = `async function(req) {
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const t = ctrl ? setTimeout(() => ctrl.abort(), req.timeoutMs) : null;
+  try {
+    const init = {
+      method: req.method,
+      headers: req.headers,
+      credentials: "same-origin",
+      redirect: req.redirect,
+      ...(ctrl ? { signal: ctrl.signal } : {}),
+      ...(req.body !== undefined && req.method !== "GET" && req.method !== "HEAD" ? { body: req.body } : {}),
+    };
+    const r = await fetch(req.url, init);
+    if (r.url) {
+      const finalOrigin = new URL(r.url, location.href).origin;
+      if (finalOrigin !== location.origin) {
+        return { crossOriginRedirect: true, finalOrigin, finalUrl: r.url, status: r.status };
+      }
+    }
+    const txt = await r.text();
+    const rh = {};
+    try {
+      r.headers.forEach((val, key) => { rh[key] = val; });
+    } catch {}
+    const bodyTruncated = txt.length > req.maxChars;
+    return {
+      ok: r.ok,
+      status: r.status,
+      statusText: r.statusText,
+      url: r.url || req.url,
+      contentType: r.headers.get("content-type") || "",
+      sizeChars: txt.length,
+      bodyTruncated,
+      text: bodyTruncated ? txt.slice(0, req.maxChars) : txt,
+      responseHeaders: rh,
+    };
+  } finally {
+    if (t !== null) clearTimeout(t);
+  }
+}`;
+
+async function runInPageFetchOne(tabId, objectId, reqArg, budget, redirMode) {
+  const TIMEOUT_MARK = "__aic_fetch_timeout__";
+  let timer = null;
+  let res;
+  try {
+    res = await Promise.race([
+      cdp(tabId, "Runtime.callFunctionOn", {
+        objectId,
+        functionDeclaration: INPAGE_FETCH_FN,
+        arguments: [{ value: reqArg }],
+        returnByValue: true,
+        awaitPromise: true,
+        userGesture: true,
+      }),
+      new Promise((_, rej) => {
+        timer = setTimeout(() => rej(new Error(TIMEOUT_MARK)), budget + 2000);
+      }),
+    ]);
+  } catch (e) {
+    const msg = String(e?.message || e);
+    if (msg === TIMEOUT_MARK) {
+      throw new Error(`browser_fetch 请求超时（>${budget}ms）：${redactUrlQuery(reqArg.url)}`);
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (res?.exceptionDetails) {
+    const d = res.exceptionDetails;
+    const errText = d.exception?.description || d.text || "fetch 请求失败";
+    if (redirMode === "error" && /redirect|abort|Failed to fetch|NetworkError/i.test(errText)) {
+      throw new Error(`browser_fetch 请求被中止（可能触发了重定向且 redirect:"error"）：${errText}`);
+    }
+    throw new Error(`browser_fetch 请求失败：${errText}`);
+  }
+  const v = res?.result?.value;
+  if (!v || typeof v !== "object") {
+    throw new Error("browser_fetch 未拿到有效响应（页面可能刚刚导航）");
+  }
+  return v;
+}
+
+function formatFetchResultItem(v, resolvedUrl, tabParsed, { wantMax, reveal, forOutFile, durMs, includeSingleNotes }) {
+  let vOrigin = tabParsed.origin;
+  if (v.url) {
+    try {
+      vOrigin = new URL(v.url, tabParsed.href).origin;
+    } catch {}
+  }
+  if (v.crossOriginRedirect || vOrigin !== tabParsed.origin) {
+    throw new Error(
+      `browser_fetch 请求发生了跨源重定向（${tabParsed.origin} → ${v.finalOrigin || vOrigin}）：` +
+        "已丢弃响应体并中止，以防跨源数据外泄。跨站请先用 browser_new_tab 打开目标站点。"
+    );
+  }
+  const responseHeaders = redactHeaders(v.responseHeaders, reveal);
+  let rawText = String(v.text ?? "");
+  let bodyHits = [];
+  if (!forOutFile) {
+    const red = redactBody(rawText, reveal);
+    rawText = red.text;
+    bodyHits = red.hits;
+  }
+  let parsedJson;
+  if (!v.bodyTruncated && (/json/i.test(v.contentType || "") || /^\s*[\[{]/.test(rawText))) {
+    try {
+      parsedJson = JSON.parse(rawText);
+    } catch {}
+  }
+  const payloadField = parsedJson !== undefined ? { data: parsedJson } : { body: rawText };
+  const bodyNote = !forOutFile ? bodyRedactNote(bodyHits) : null;
+  const truncHint = v.bodyTruncated
+    ? forOutFile
+      ? `响应体原长 ${v.sizeChars ?? rawText.length} 字符，已按上限 ${wantMax} 字符截断（outFile 上限 10MB）。`
+      : `响应体原长 ${v.sizeChars ?? rawText.length} 字符，已按 maxBody=${wantMax} 截断（未做 JSON 解析）。需完整结果请调大 maxBody（上限 500000）或传 outFile 落盘（上限 10MB）；仅需提取少数字段可用 browser_eval 页内 fetch 后投影。`
+    : null;
+  return {
+    ok: !!v.ok,
+    status: v.status,
+    statusText: v.statusText || "",
+    url: v.url || resolvedUrl.href,
+    contentType: v.contentType || "",
+    durMs,
+    sizeChars: v.sizeChars ?? rawText.length,
+    bodyTruncated: !!v.bodyTruncated,
+    responseHeaders,
+    ...payloadField,
+    ...(truncHint ? { hint: truncHint } : {}),
+    ...(bodyNote ? { bodyRedactNote: bodyNote } : {}),
+    ...(includeSingleNotes
+      ? {
+          ...(!reveal && !forOutFile ? { headersNote: "凭据类响应头已打码；确需原文传 revealSecrets:true" } : {}),
+          _fromPage: ["url", "responseHeaders", parsedJson !== undefined ? "data" : "body"],
+        }
+      : {}),
+  };
+}
+
+async function buildSingleRequestDetail(tabId, rid, { includeBody, wantMaxBody, headers, revealSecrets, forOutFile, includeFromPage }) {
+  const r = findReq(tabId, String(rid));
+  if (!r) {
+    throw new Error(`没有 requestId=${rid} 的记录。它可能已被环形缓冲挤掉，或发生在接管之前。`);
+  }
+  if (includeBody && r.body === undefined && !r.failed) {
+    for (let i = 0; i < 3; i++) {
+      await captureBody(tabId, r, true);
+      if (r.body !== undefined) break;
+      if (i < 2) await new Promise((s) => setTimeout(s, 150));
+    }
+  }
+
+  const out = {
+    requestId: r.id,
+    method: r.method,
+    url: r.url,
+    type: r.type,
+    initiator: r.initiator,
+    status: r.status,
+    statusText: r.statusText,
+    mimeType: r.mimeType,
+    remoteAddr: r.remoteAddr,
+    fromCache: r.fromCache,
+    sizeBytes: r.sizeBytes,
+    durMs: r.durMs,
+    failed: r.failed,
+  };
+  if (headers) {
+    const rawWait = await awaitRawHeaders(r);
+    out.requestHeaders = redactHeaders(r.rawReqHeaders || r.reqHeaders, revealSecrets);
+    out.responseHeaders = redactHeaders(r.rawRespHeaders || r.respHeaders, revealSecrets);
+    out.headersSource = rawWait.raw
+      ? "网络层原始头（未经浏览器过滤）"
+      : r.rawReqHeaders || r.rawRespHeaders
+        ? `只拿到一半：请求头${r.rawReqHeaders ? "是网络层原始的" : "是浏览器过滤后的"}，` +
+          `响应头${r.rawRespHeaders ? "是网络层原始的" : "是浏览器过滤后的"}`
+        : "浏览器过滤后的头（网络层那一份没拿到）";
+    if (!rawWait.raw) {
+      const missing = [!r.rawReqHeaders && "请求头", !r.rawRespHeaders && "响应头"].filter(Boolean).join("和");
+      out.headersSourceNote =
+        (rawWait.gaveUp
+          ? `等了 ${rawWait.waitedMs}ms 仍没等到${missing}那一侧的 ExtraInfo 事件。`
+          : `${rawWait.why}，所以${missing}没有网络层那一份可给。`) +
+        "浏览器过滤后的响应头里没有 Set-Cookie，跨源响应也只剩 Access-Control-Expose-Headers " +
+        "放出来的那几个——要据此判断「cookie 为什么没种上」「限流头返回了没有」，先当心这一点。";
+    }
+    if (r.blockedCookies?.length) {
+      out.blockedCookies = r.blockedCookies;
+      out.blockedCookiesNote = "这些 Set-Cookie 被浏览器拒了，附带原因（SameSite / Secure / 域不匹配等）";
+    }
+    if (!revealSecrets) out.headersNote = "凭据类请求头已打码；确需原文传 revealSecrets:true";
+  }
+  if (r.initiatorStack?.length) out.initiatorStack = r.initiatorStack;
+  await ensurePostData(tabId, r);
+  const bodyHits = [];
+  if (r.postData) {
+    const red = redactBody(r.postData, revealSecrets);
+    out.requestBody = red.text.slice(0, wantMaxBody);
+    bodyHits.push(...red.hits);
+    out.requestBodyTruncated = red.text.length > wantMaxBody || !!r.postDataTruncated;
+  } else if (r.hasPostData) {
+    out.requestBody = `(有请求体，但取不回来：${r.postDataErr || "原因未知"}。多半是它已经被 CDP 缓冲淘汰了)`;
+  }
+  if (includeBody) {
+    let fullRespBody = r.body;
+    let fullRespTruncated = !!r.bodyTruncated;
+    let fullRespNote = null;
+    if (r.body !== undefined && r.bodyTruncated && wantMaxBody > BODY_MAX && !r.failed) {
+      try {
+        const got = await cdp(tabId, "Network.getResponseBody", { requestId: r.id });
+        if (got && typeof got.body === "string") {
+          fullRespBody = got.body;
+          fullRespTruncated = fullRespBody.length > wantMaxBody;
+        }
+      } catch {
+        fullRespNote = `超过 ${BODY_MAX} 字符的部分已从浏览器缓冲淘汰，可改用 browser_fetch 重发请求并配 outFile 落盘`;
+      }
+    }
+    if (fullRespBody !== undefined) {
+      if (forOutFile) {
+        out.responseBody = fullRespBody.slice(0, wantMaxBody);
+        out.responseBodyTruncated = fullRespTruncated || fullRespBody.length > wantMaxBody;
+      } else {
+        const red = redactBody(fullRespBody, revealSecrets);
+        out.responseBody = red.text.slice(0, wantMaxBody);
+        bodyHits.push(...red.hits);
+        out.responseBodyTruncated = fullRespTruncated || red.text.length > wantMaxBody;
+      }
+      out.responseBodyBase64 = r.bodyBase64 || undefined;
+      if (fullRespNote) out.responseBodyNote = fullRespNote;
+    } else if (r.bodyErr) {
+      out.responseBodyError = r.bodyErr;
+      if (r.bodyEvicted) out.responseBodyNote = "这条的响应体先前为了给新请求腾内存被丢掉过，刚才重取也没取回来（CDP 缓冲区多半已淘汰）";
+      else {
+        const breaks = (ringBreaks.get(tabId) || []).filter((ts) => !r.ts || ts >= r.ts - 1000);
+        if (breaks.length)
+          out.responseBodyNote =
+            `调试器在这条请求前后断开过 ${breaks.length} 次（同 browser_network 的 bufferBreaks）。` +
+            "响应体是在 loadingFinished 那一刻主动抓的，那时调试器不在就永远补不回来了——重试读不出来。" +
+            "要拿到它，重做一次触发这条请求的操作再读。";
+      }
+    }
+  }
+  const bodyNote = bodyRedactNote(bodyHits);
+  if (bodyNote) out.bodyRedactNote = bodyNote;
+  if (includeFromPage) {
+    out._fromPage = ["url", "responseBody", "responseHeaders", "requestBody"].filter((k) => k in out);
+  }
+  return out;
+}
 
 function couldBeUninvokedFunction(expr) {
   let s = String(expr || "").trim();
@@ -474,12 +729,14 @@ const debugTools = {
   async fetch_http(
     {
       url,
+      urls,
       method = "GET",
       query,
       headers,
       json,
       body,
       maxBody,
+      maxBytes,
       timeoutMs = 30000,
       redirect = "follow",
       revealSecrets = false,
@@ -488,7 +745,24 @@ const debugTools = {
     } = {},
     sid
   ) {
-    if (!url || typeof url !== "string" || !url.trim()) {
+    const isBatch = urls !== undefined;
+    if (isBatch) {
+      if (!Array.isArray(urls)) {
+        throw new Error("urls 必须是 1..10 个同源 URL 的字符串数组");
+      }
+      if (url !== undefined && url !== null && String(url).trim() !== "") {
+        throw new Error("url 和 urls 不能同时传，二选一");
+      }
+      if (urls.length < 1 || urls.length > 10) {
+        throw new Error(`urls 数量须在 1..10 之间（收到 ${urls.length} 个）`);
+      }
+      for (let i = 0; i < urls.length; i++) {
+        if (typeof urls[i] !== "string" || !urls[i].trim()) {
+          throw new Error(`urls[${i}] 必须是非空 URL 字符串`);
+        }
+        assertNavigable(urls[i]);
+      }
+    } else if (!url || typeof url !== "string" || !url.trim()) {
       throw new Error("需要 url（同源绝对地址或以 / 开头的相对路径）");
     }
     if (json !== undefined && body !== undefined) {
@@ -501,7 +775,7 @@ const debugTools = {
     const redirMode = redirect === "error" ? "error" : redirect === "follow" || redirect === undefined ? "follow" : null;
     if (!redirMode) throw new Error(`redirect 只支持 "follow" 或 "error"，收到 ${JSON.stringify(redirect)}`);
 
-    assertNavigable(url);
+    if (!isBatch) assertNavigable(url);
     const tabId = await withTarget(sid, wantTab);
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     const tabUrl = tab?.url || "";
@@ -516,27 +790,33 @@ const debugTools = {
       throw new Error(`browser_fetch 仅支持在 http/https 页面上下文执行，当前页面是 ${tabParsed.protocol}`);
     }
 
-    const cleanRaw = String(url).replace(/[\t\n\r\0]/g, "").trim();
-    let resolvedUrl;
-    try {
-      resolvedUrl = new URL(cleanRaw, tabParsed.href);
-    } catch {
-      throw new Error(`无效的请求 URL: ${url}`);
-    }
-    assertNavigable(resolvedUrl.href);
-    if (resolvedUrl.origin !== tabParsed.origin) {
-      throw new Error(
-        `browser_fetch 仅支持同源请求（当前页面 ${tabParsed.origin}，目标 ${resolvedUrl.origin}）。` +
-          "跨站请先用 browser_new_tab 打开目标站点再发起请求。"
-      );
-    }
-
-    if (query && typeof query === "object" && !Array.isArray(query)) {
-      for (const [k, v] of Object.entries(query)) {
-        if (v === null || v === undefined) continue;
-        resolvedUrl.searchParams.set(k, String(v));
+    const resolveTargetUrl = (rawU, label) => {
+      const cleanRaw = String(rawU).replace(/[\t\n\r\0]/g, "").trim();
+      let resolved;
+      try {
+        resolved = new URL(cleanRaw, tabParsed.href);
+      } catch {
+        throw new Error(`无效的请求 URL${label ? ` (${label})` : ""}: ${rawU}`);
       }
-    }
+      assertNavigable(resolved.href);
+      if (resolved.origin !== tabParsed.origin) {
+        throw new Error(
+          `browser_fetch 仅支持同源请求（当前页面 ${tabParsed.origin}，${label ? `${label} ` : ""}目标 ${resolved.origin}）。` +
+            "跨站请先用 browser_new_tab 打开目标站点再发起请求。"
+        );
+      }
+      if (query && typeof query === "object" && !Array.isArray(query)) {
+        for (const [k, v] of Object.entries(query)) {
+          if (v === null || v === undefined) continue;
+          resolved.searchParams.set(k, String(v));
+        }
+      }
+      return resolved;
+    };
+
+    const resolvedList = isBatch
+      ? urls.map((u, idx) => resolveTargetUrl(u, `urls[${idx}]`))
+      : [resolveTargetUrl(url, "")];
 
     const reqHeaders = {};
     if (headers && typeof headers === "object" && !Array.isArray(headers)) {
@@ -556,13 +836,23 @@ const debugTools = {
 
     const forOutFile = _forOutFile === true;
     const reveal = revealSecrets === true;
-    const capLimit = forOutFile ? HARD_FETCH_MAX : 500_000;
-    const rawMax = Number(maxBody);
-    const wantMax =
-      Number.isFinite(rawMax) && rawMax > 0 ? Math.min(capLimit, Math.floor(rawMax)) : forOutFile ? HARD_FETCH_MAX : 50_000;
+    const rawMax = Number(maxBody !== undefined ? maxBody : maxBytes);
+    let wantMax;
+    if (isBatch) {
+      if (forOutFile) {
+        const perOutCap = Math.floor(HARD_FETCH_MAX / resolvedList.length);
+        wantMax = Number.isFinite(rawMax) && rawMax > 0 ? Math.min(perOutCap, Math.floor(rawMax)) : perOutCap;
+      } else {
+        const perReq = Number.isFinite(rawMax) && rawMax > 0 ? Math.min(50_000, Math.floor(rawMax)) : 20_000;
+        wantMax = Math.min(perReq, Math.max(2000, Math.floor(80_000 / resolvedList.length)));
+      }
+    } else {
+      const capLimit = forOutFile ? HARD_FETCH_MAX : 500_000;
+      wantMax =
+        Number.isFinite(rawMax) && rawMax > 0 ? Math.min(capLimit, Math.floor(rawMax)) : forOutFile ? HARD_FETCH_MAX : 50_000;
+    }
     const budget = Math.max(1000, Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000);
 
-    const t0 = Date.now();
     const hostObj = await cdp(tabId, "Runtime.evaluate", {
       expression: "globalThis",
       returnByValue: false,
@@ -570,273 +860,171 @@ const debugTools = {
     const objectId = hostObj?.result?.objectId;
     if (!objectId) throw new Error("页面执行上下文不可用（可能正在导航）");
 
-    let timer = null;
     const beat = setInterval(() => {
       wakeTab(tabId).catch(() => {});
     }, EVAL_WAKE_MS);
-    const TIMEOUT_MARK = "__aic_fetch_timeout__";
-    let res;
     try {
-      res = await Promise.race([
-        cdp(tabId, "Runtime.callFunctionOn", {
+      if (!isBatch) {
+        const t0 = Date.now();
+        const v = await runInPageFetchOne(
+          tabId,
           objectId,
-          functionDeclaration: `async function(req) {
-            const ctrl = typeof AbortController === "function" ? new AbortController() : null;
-            const t = ctrl ? setTimeout(() => ctrl.abort(), req.timeoutMs) : null;
-            try {
-              const init = {
-                method: req.method,
-                headers: req.headers,
-                credentials: "same-origin",
-                redirect: req.redirect,
-                ...(ctrl ? { signal: ctrl.signal } : {}),
-                ...(req.body !== undefined && req.method !== "GET" && req.method !== "HEAD" ? { body: req.body } : {}),
-              };
-              const r = await fetch(req.url, init);
-              if (r.url) {
-                const finalOrigin = new URL(r.url, location.href).origin;
-                if (finalOrigin !== location.origin) {
-                  return { crossOriginRedirect: true, finalOrigin, finalUrl: r.url, status: r.status };
-                }
-              }
-              const txt = await r.text();
-              const rh = {};
-              try {
-                r.headers.forEach((val, key) => { rh[key] = val; });
-              } catch {}
-              const bodyTruncated = txt.length > req.maxChars;
-              return {
-                ok: r.ok,
-                status: r.status,
-                statusText: r.statusText,
-                url: r.url || req.url,
-                contentType: r.headers.get("content-type") || "",
-                sizeChars: txt.length,
-                bodyTruncated,
-                text: bodyTruncated ? txt.slice(0, req.maxChars) : txt,
-                responseHeaders: rh,
-              };
-            } finally {
-              if (t !== null) clearTimeout(t);
-            }
-          }`,
-          arguments: [
-            {
-              value: {
-                url: resolvedUrl.href,
-                method: m,
-                headers: reqHeaders,
-                body: reqBody,
-                redirect: redirMode,
-                maxChars: wantMax,
-                timeoutMs: budget,
-              },
-            },
-          ],
-          returnByValue: true,
-          awaitPromise: true,
-          userGesture: true,
-        }),
-        new Promise((_, rej) => {
-          timer = setTimeout(() => rej(new Error(TIMEOUT_MARK)), budget + 2000);
-        }),
-      ]);
-    } catch (e) {
-      const msg = String(e?.message || e);
-      if (msg === TIMEOUT_MARK) {
-        throw new Error(`browser_fetch 请求超时（>${budget}ms）：${redactUrlQuery(resolvedUrl.href)}`);
+          {
+            url: resolvedList[0].href,
+            method: m,
+            headers: reqHeaders,
+            body: reqBody,
+            redirect: redirMode,
+            maxChars: wantMax,
+            timeoutMs: budget,
+          },
+          budget,
+          redirMode
+        );
+        return formatFetchResultItem(v, resolvedList[0], tabParsed, {
+          wantMax,
+          reveal,
+          forOutFile,
+          durMs: Date.now() - t0,
+          includeSingleNotes: true,
+        });
       }
-      throw e;
+
+      const results = new Array(resolvedList.length);
+      let cursor = 0;
+      const workerCount = Math.min(FETCH_BATCH_CONCURRENCY, resolvedList.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        for (;;) {
+          const idx = cursor++;
+          if (idx >= resolvedList.length) return;
+          const targetUrl = resolvedList[idx];
+          const t0 = Date.now();
+          const v = await runInPageFetchOne(
+            tabId,
+            objectId,
+            {
+              url: targetUrl.href,
+              method: m,
+              headers: reqHeaders,
+              body: reqBody,
+              redirect: redirMode,
+              maxChars: wantMax,
+              timeoutMs: budget,
+            },
+            budget,
+            redirMode
+          );
+          results[idx] = formatFetchResultItem(v, targetUrl, tabParsed, {
+            wantMax,
+            reveal,
+            forOutFile,
+            durMs: Date.now() - t0,
+            includeSingleNotes: false,
+          });
+        }
+      });
+      await Promise.all(workers);
+      return {
+        tabId,
+        origin: tabParsed.origin,
+        count: results.length,
+        results,
+        ...(!reveal && !forOutFile ? { headersNote: "凭据类响应头已打码；确需原文传 revealSecrets:true" } : {}),
+        _fromPage: ["results"],
+      };
     } finally {
-      clearTimeout(timer);
       clearInterval(beat);
       cdp(tabId, "Runtime.releaseObject", { objectId }).catch(() => {});
     }
-
-    if (res?.exceptionDetails) {
-      const d = res.exceptionDetails;
-      const errText = d.exception?.description || d.text || "fetch 请求失败";
-      if (redirMode === "error" && /redirect|abort|Failed to fetch|NetworkError/i.test(errText)) {
-        throw new Error(`browser_fetch 请求被中止（可能触发了重定向且 redirect:"error"）：${errText}`);
-      }
-      throw new Error(`browser_fetch 请求失败：${errText}`);
-    }
-    const v = res?.result?.value;
-    if (!v || typeof v !== "object") {
-      throw new Error("browser_fetch 未拿到有效响应（页面可能刚刚导航）");
-    }
-    let vOrigin = tabParsed.origin;
-    if (v.url) {
-      try {
-        vOrigin = new URL(v.url, tabParsed.href).origin;
-      } catch {}
-    }
-    if (v.crossOriginRedirect || vOrigin !== tabParsed.origin) {
-      throw new Error(
-        `browser_fetch 请求发生了跨源重定向（${tabParsed.origin} → ${v.finalOrigin || vOrigin}）：` +
-          "已丢弃响应体并中止，以防跨源数据外泄。跨站请先用 browser_new_tab 打开目标站点。"
-      );
-    }
-
-    const responseHeaders = redactHeaders(v.responseHeaders, reveal);
-    let rawText = String(v.text ?? "");
-    let bodyHits = [];
-    if (!forOutFile) {
-      const red = redactBody(rawText, reveal);
-      rawText = red.text;
-      bodyHits = red.hits;
-    }
-    let parsedJson;
-    if (!v.bodyTruncated && (/json/i.test(v.contentType || "") || /^\s*[\[{]/.test(rawText))) {
-      try {
-        parsedJson = JSON.parse(rawText);
-      } catch {}
-    }
-    const payloadField = parsedJson !== undefined ? { data: parsedJson } : { body: rawText };
-    const bodyNote = !forOutFile ? bodyRedactNote(bodyHits) : null;
-    const truncHint = v.bodyTruncated
-      ? forOutFile
-        ? `响应体原长 ${v.sizeChars ?? rawText.length} 字符，已按上限 ${wantMax} 字符截断（outFile 上限 10MB）。`
-        : `响应体原长 ${v.sizeChars ?? rawText.length} 字符，已按 maxBody=${wantMax} 截断（未做 JSON 解析）。需完整结果请调大 maxBody（上限 500000）或传 outFile 落盘（上限 10MB）；仅需提取少数字段可用 browser_eval 页内 fetch 后投影。`
-      : null;
-    return {
-      ok: !!v.ok,
-      status: v.status,
-      statusText: v.statusText || "",
-      url: v.url || resolvedUrl.href,
-      contentType: v.contentType || "",
-      durMs: Date.now() - t0,
-      sizeChars: v.sizeChars ?? rawText.length,
-      bodyTruncated: !!v.bodyTruncated,
-      responseHeaders,
-      ...payloadField,
-      ...(truncHint ? { hint: truncHint } : {}),
-      ...(bodyNote ? { bodyRedactNote: bodyNote } : {}),
-      ...(!reveal && !forOutFile ? { headersNote: "凭据类响应头已打码；确需原文传 revealSecrets:true" } : {}),
-      _fromPage: ["url", "responseHeaders", parsedJson !== undefined ? "data" : "body"],
-    };
   },
 
   /* 点进某一条：请求头、请求体、响应头、响应体、耗时 —— DevTools 里点开那一栏 */
   async request_detail(
-    { requestId, includeBody = true, maxBody, headers = true, revealSecrets = false, _forOutFile = false, tabId: wantTab } = {},
+    {
+      requestId,
+      requestIds,
+      includeBody = true,
+      maxBody,
+      headers = true,
+      revealSecrets = false,
+      _forOutFile = false,
+      tabId: wantTab,
+    } = {},
     sid
   ) {
     revealSecrets = revealSecrets === true;
     const forOutFile = _forOutFile === true;
-    const cap = forOutFile ? HARD_DETAIL_BODY : 500_000;
     const rawMb = Number(maxBody);
+    const isBatch = requestIds !== undefined;
+    if (isBatch) {
+      if (!Array.isArray(requestIds)) {
+        throw new Error("requestIds 必须是 1..20 个 requestId 的字符串数组");
+      }
+      if (requestId !== undefined && requestId !== null && String(requestId).trim() !== "") {
+        throw new Error("requestId 和 requestIds 不能同时传，二选一");
+      }
+      if (requestIds.length < 1 || requestIds.length > 20) {
+        throw new Error(`requestIds 数量须在 1..20 之间（收到 ${requestIds.length} 个）`);
+      }
+      for (let i = 0; i < requestIds.length; i++) {
+        if (typeof requestIds[i] !== "string" || !requestIds[i].trim()) {
+          throw new Error(`requestIds[${i}] 必须是非空字符串`);
+        }
+      }
+      const tabId = await withTarget(sid, wantTab);
+      for (const rid of requestIds) {
+        if (!findReq(tabId, String(rid))) {
+          throw new Error(`没有 requestId=${rid} 的记录。它可能已被环形缓冲挤掉，或发生在接管之前。`);
+        }
+      }
+      let wantMaxBody;
+      if (forOutFile) {
+        const perOutCap = Math.floor(HARD_DETAIL_BODY / requestIds.length);
+        wantMaxBody = Number.isFinite(rawMb) && rawMb > 0 ? Math.min(perOutCap, Math.floor(rawMb)) : perOutCap;
+      } else {
+        const perReq = Number.isFinite(rawMb) && rawMb > 0 ? Math.min(50_000, Math.floor(rawMb)) : 4000;
+        wantMaxBody = Math.min(perReq, Math.max(1000, Math.floor(60_000 / requestIds.length)));
+      }
+      const requests = new Array(requestIds.length);
+      let cursor = 0;
+      const workerCount = Math.min(DETAIL_BATCH_CONCURRENCY, requestIds.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          for (;;) {
+            const idx = cursor++;
+            if (idx >= requestIds.length) return;
+            requests[idx] = await buildSingleRequestDetail(tabId, String(requestIds[idx]), {
+              includeBody,
+              wantMaxBody,
+              headers,
+              revealSecrets,
+              forOutFile,
+              includeFromPage: false,
+            });
+          }
+        })
+      );
+      return {
+        tabId,
+        count: requests.length,
+        requests,
+        _fromPage: ["requests"],
+      };
+    }
+
+    const cap = forOutFile ? HARD_DETAIL_BODY : 500_000;
     const wantMaxBody =
       Number.isFinite(rawMb) && rawMb > 0 ? Math.min(cap, Math.floor(rawMb)) : forOutFile ? HARD_DETAIL_BODY : 20000;
     const tabId = await withTarget(sid, wantTab);
     if (!requestId) throw new Error("需要 requestId（来自 browser_network）");
-    const r = findReq(tabId, String(requestId));
-    if (!r) {
-      throw new Error(`没有 requestId=${requestId} 的记录。它可能已被环形缓冲挤掉，或发生在接管之前。`);
-    }
-    if (includeBody && r.body === undefined && !r.failed) {
-      for (let i = 0; i < 3; i++) {
-        await captureBody(tabId, r, true);
-        if (r.body !== undefined) break;
-        if (i < 2) await new Promise((s) => setTimeout(s, 150));
-      }
-    }
-
-    const out = {
-      requestId: r.id,
-      method: r.method,
-      url: r.url,
-      type: r.type,
-      initiator: r.initiator,
-      status: r.status,
-      statusText: r.statusText,
-      mimeType: r.mimeType,
-      remoteAddr: r.remoteAddr,
-      fromCache: r.fromCache,
-      sizeBytes: r.sizeBytes,
-      durMs: r.durMs,
-      failed: r.failed,
-    };
-    if (headers) {
-      const rawWait = await awaitRawHeaders(r);
-      out.requestHeaders = redactHeaders(r.rawReqHeaders || r.reqHeaders, revealSecrets);
-      out.responseHeaders = redactHeaders(r.rawRespHeaders || r.respHeaders, revealSecrets);
-      out.headersSource = rawWait.raw
-        ? "网络层原始头（未经浏览器过滤）"
-        : r.rawReqHeaders || r.rawRespHeaders
-          ? `只拿到一半：请求头${r.rawReqHeaders ? "是网络层原始的" : "是浏览器过滤后的"}，` +
-            `响应头${r.rawRespHeaders ? "是网络层原始的" : "是浏览器过滤后的"}`
-          : "浏览器过滤后的头（网络层那一份没拿到）";
-      if (!rawWait.raw) {
-        const missing = [!r.rawReqHeaders && "请求头", !r.rawRespHeaders && "响应头"].filter(Boolean).join("和");
-        out.headersSourceNote =
-          (rawWait.gaveUp
-            ? `等了 ${rawWait.waitedMs}ms 仍没等到${missing}那一侧的 ExtraInfo 事件。`
-            : `${rawWait.why}，所以${missing}没有网络层那一份可给。`) +
-          "浏览器过滤后的响应头里没有 Set-Cookie，跨源响应也只剩 Access-Control-Expose-Headers " +
-          "放出来的那几个——要据此判断「cookie 为什么没种上」「限流头返回了没有」，先当心这一点。";
-      }
-      if (r.blockedCookies?.length) {
-        out.blockedCookies = r.blockedCookies;
-        out.blockedCookiesNote = "这些 Set-Cookie 被浏览器拒了，附带原因（SameSite / Secure / 域不匹配等）";
-      }
-      if (!revealSecrets) out.headersNote = "凭据类请求头已打码；确需原文传 revealSecrets:true";
-    }
-    if (r.initiatorStack?.length) out.initiatorStack = r.initiatorStack;
-    await ensurePostData(tabId, r);
-    const bodyHits = [];
-    if (r.postData) {
-      const red = redactBody(r.postData, revealSecrets);
-      out.requestBody = red.text.slice(0, wantMaxBody);
-      bodyHits.push(...red.hits);
-      out.requestBodyTruncated = red.text.length > wantMaxBody || !!r.postDataTruncated;
-    } else if (r.hasPostData) {
-      out.requestBody = `(有请求体，但取不回来：${r.postDataErr || "原因未知"}。多半是它已经被 CDP 缓冲淘汰了)`;
-    }
-    if (includeBody) {
-      let fullRespBody = r.body;
-      let fullRespTruncated = !!r.bodyTruncated;
-      let fullRespNote = null;
-      if (r.body !== undefined && r.bodyTruncated && wantMaxBody > BODY_MAX && !r.failed) {
-        try {
-          const got = await cdp(tabId, "Network.getResponseBody", { requestId: r.id });
-          if (got && typeof got.body === "string") {
-            fullRespBody = got.body;
-            fullRespTruncated = fullRespBody.length > wantMaxBody;
-          }
-        } catch {
-          fullRespNote = `超过 ${BODY_MAX} 字符的部分已从浏览器缓冲淘汰，可改用 browser_fetch 重发请求并配 outFile 落盘`;
-        }
-      }
-      if (fullRespBody !== undefined) {
-        if (forOutFile) {
-          out.responseBody = fullRespBody.slice(0, wantMaxBody);
-          out.responseBodyTruncated = fullRespTruncated || fullRespBody.length > wantMaxBody;
-        } else {
-          const red = redactBody(fullRespBody, revealSecrets);
-          out.responseBody = red.text.slice(0, wantMaxBody);
-          bodyHits.push(...red.hits);
-          out.responseBodyTruncated = fullRespTruncated || red.text.length > wantMaxBody;
-        }
-        out.responseBodyBase64 = r.bodyBase64 || undefined;
-        if (fullRespNote) out.responseBodyNote = fullRespNote;
-      } else if (r.bodyErr) {
-        out.responseBodyError = r.bodyErr;
-        if (r.bodyEvicted) out.responseBodyNote = "这条的响应体先前为了给新请求腾内存被丢掉过，刚才重取也没取回来（CDP 缓冲区多半已淘汰）";
-        else {
-          const breaks = (ringBreaks.get(tabId) || []).filter((ts) => !r.ts || ts >= r.ts - 1000);
-          if (breaks.length)
-            out.responseBodyNote =
-              `调试器在这条请求前后断开过 ${breaks.length} 次（同 browser_network 的 bufferBreaks）。` +
-              "响应体是在 loadingFinished 那一刻主动抓的，那时调试器不在就永远补不回来了——重试读不出来。" +
-              "要拿到它，重做一次触发这条请求的操作再读。";
-        }
-      }
-    }
-    const bodyNote = bodyRedactNote(bodyHits);
-    if (bodyNote) out.bodyRedactNote = bodyNote;
-    out._fromPage = ["url", "responseBody", "responseHeaders", "requestBody"].filter((k) => k in out);
-    return out;
+    return buildSingleRequestDetail(tabId, String(requestId), {
+      includeBody,
+      wantMaxBody,
+      headers,
+      revealSecrets,
+      forOutFile,
+      includeFromPage: true,
+    });
   },
 
   // 等一个匹配的请求跑完。**先回看，再等待**：默认先在最近 lookbackMs 内已经完成的请求里找，
@@ -1011,10 +1199,20 @@ const debugTools = {
   // 求值抛异常算「还没满足」继续轮询；但如果一路抛到超时，报错里必须带上最后那个异常——
   // 否则「条件没满足」和「表达式写错了」看起来一模一样。**轮询在页面里进行，不在这边。**
   async wait_for(
-    { selector, urlContains, textContains, js, timeoutMs = 15000, pollMs, tabId: wantTab } = {},
+    { selector, urlContains, textContains, js, timeoutMs = 15000, pollMs, snapshot, tabId: wantTab } = {},
     sid,
     ctx
   ) {
+    const snapMode = parseSnapshotMode(snapshot);
+    const badSelectorError = () =>
+      new Error(`无效的 CSS selector ${JSON.stringify(selector)}（若要等待页面出现某段文字，请改传 textContains）`);
+    if (
+      selector !== undefined &&
+      selector !== null &&
+      (typeof selector !== "string" || (selector !== "" && (!selector.trim() || /^\d/.test(selector.trim()))))
+    ) {
+      throw badSelectorError();
+    }
     if (!selector && !urlContains && !textContains && !js) {
       throw new Error(
         "wait_for 至少要给一个条件：selector / urlContains / textContains / js。" +
@@ -1029,7 +1227,12 @@ const debugTools = {
     const probe = (sel, txt) => {
       const r = {};
       if (sel) {
-        const el = document.querySelector(sel);
+        let el = null;
+        try {
+          el = document.querySelector(sel);
+        } catch (e) {
+          return { badSelector: String((e && e.message) || e).slice(0, 200), url: location.href };
+        }
         r.selector = !!el;
         if (el) r.matchedText = String(el.innerText || el.textContent || el.value || "").trim().slice(0, 200);
       }
@@ -1055,6 +1258,7 @@ const debugTools = {
     let lastError = null;
     let everSucceeded = false;
     let inlineOk = true;
+    let selSyntaxChecked = !selector;
 
     const pageLoop = (budgetMs) => `(async () => {
       // __AIC_WAIT__ 是给 mock 认的记号：单元测试要把这段循环在假 DOM 上真跑一遍，
@@ -1084,8 +1288,15 @@ const debugTools = {
       let evals = 0, sawValue = false, everSucceeded = false, lastValue, lastError = null;
       for (;;) {
         let ok = true;
-        const selEl = SEL ? document.querySelector(SEL) : null;
-        if (SEL && !selEl) ok = false;
+        let selEl = null;
+        if (SEL) {
+          try {
+            selEl = document.querySelector(SEL);
+          } catch (e) {
+            return { badSelector: String((e && e.message) || e).slice(0, 200), url: location.href };
+          }
+          if (!selEl) ok = false;
+        }
         if (TXT && !((document.body && document.body.innerText) || "").includes(TXT)) ok = false;
         if (URLC && !matchUrl(location.href, URLC)) ok = false;
         ${
@@ -1133,9 +1344,12 @@ const debugTools = {
           if (res?.exceptionDetails) {
             const d = res.exceptionDetails;
             const text = String(d.exception?.description || d.text || "");
-            if (/SyntaxError/.test(text)) {
+            if (/SyntaxError/.test(text) && js) {
               inlineOk = false;
               continue;
+            }
+            if (selector && /querySelector|not a valid selector/i.test(text)) {
+              throw badSelectorError();
             }
             lastError = text.slice(0, 300);
             await new Promise((r2) => setTimeout(r2, poll));
@@ -1143,11 +1357,14 @@ const debugTools = {
           }
           const v = res?.result?.value;
           if (!v) {
+            const tabNow = await chrome.tabs.get(tabId).catch(() => null);
+            lastUrl = tabNow?.url || lastUrl || "";
             await new Promise((r2) => setTimeout(r2, poll));
             continue;
           }
+          if (v.badSelector) throw badSelectorError();
           evals += Number(v.evals) || 0;
-          lastUrl = v.url;
+          lastUrl = v.url || lastUrl || "";
           if (v.sawValue) {
             sawValue = true;
             lastValue = v.jsValue;
@@ -1158,23 +1375,47 @@ const debugTools = {
             const fromPage = [];
             if (js) fromPage.push("jsValue");
             if (selector && v.matchedText !== undefined) fromPage.push("matchedText");
-            return {
+            const out = {
               matched: true,
-              url: v.url,
+              url: v.url || "",
               waitedMs: Date.now() - started,
               ...(js ? { jsValue: v.jsValue, evals } : {}),
               ...(selector && v.matchedText !== undefined ? { matchedText: v.matchedText } : {}),
               ...(fromPage.length ? { _fromPage: fromPage } : {}),
             };
+            return snapMode ? await attachActionSnapshot(tabId, sid, snapMode, out) : out;
+          }
+          if (!selSyntaxChecked) {
+            selSyntaxChecked = true;
+            const probeBad = await inPage(
+              tabId,
+              (s) => {
+                try {
+                  document.querySelector(s);
+                  return null;
+                } catch (e) {
+                  return String((e && e.message) || e).slice(0, 200);
+                }
+              },
+              [selector]
+            ).catch(() => null);
+            if (probeBad) throw badSelectorError();
           }
           continue;
         }
 
-        const r = await inPage(tabId, probe, [selector || null, textContains || null]);
-        lastUrl = r.url;
+        const r = await inPage(tabId, probe, [selector || null, textContains || null]).catch(() => null);
+        if (!r || typeof r !== "object") {
+          const tabNow = await chrome.tabs.get(tabId).catch(() => null);
+          lastUrl = tabNow?.url || lastUrl || "";
+          await new Promise((r2) => setTimeout(r2, poll));
+          continue;
+        }
+        if (r.badSelector) throw badSelectorError();
+        lastUrl = r.url || "";
         const okSel = selector ? r.selector : true;
         const okTxt = textContains ? r.text : true;
-        const okUrl = urlContains ? matchWaitUrl(r.url, urlContains).matched : true;
+        const okUrl = urlContains ? matchWaitUrl(lastUrl, urlContains).matched : true;
         let okJs = true;
         if (js) {
           evals++;
@@ -1202,14 +1443,15 @@ const debugTools = {
           const fromPage = [];
           if (js) fromPage.push("jsValue");
           if (selector && r.matchedText !== undefined) fromPage.push("matchedText");
-          return {
+          const out = {
             matched: true,
-            url: r.url,
+            url: lastUrl,
             waitedMs: Date.now() - started,
             ...(js ? { jsValue: lastValue, evals } : {}),
             ...(selector && r.matchedText !== undefined ? { matchedText: r.matchedText } : {}),
             ...(fromPage.length ? { _fromPage: fromPage } : {}),
           };
+          return snapMode ? await attachActionSnapshot(tabId, sid, snapMode, out) : out;
         }
         await new Promise((r2) => setTimeout(r2, poll));
       }

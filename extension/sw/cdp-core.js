@@ -640,7 +640,8 @@ async function attach(tabId) {
 
 // 断开调试器，把页面还给用户：黄条、操作光标、接管光晕、焦点模拟、browser_emulate 的覆盖
 // 一起还原（可视化的擦除跟状态走，收口在这里和 onDetach）。
-async function detach(tabId) {
+async function detach(tabId, opts = {}) {
+  const closing = opts?.closing === true;
   const pendingAttach = inFlightAttach.get(tabId);
   if (pendingAttach) await capped(pendingAttach, S.attachWatchdogMs);
   if (!attached.has(tabId)) return;
@@ -653,6 +654,11 @@ async function detach(tabId) {
   cursorScripts.delete(tabId);
   forgetOopifSessions(tabId);
   cursorInstalling.delete(tabId);
+  if (closing) {
+    const g = inputGate.get(tabId);
+    if (g?.closeTimer) clearTimeout(g.closeTimer);
+    inputGate.delete(tabId);
+  }
   {
     const br = ringBreaks.get(tabId) || [];
     br.push(Date.now());
@@ -660,8 +666,18 @@ async function detach(tabId) {
   }
 
   const job = (async () => {
-    await capped(cursorClear(tabId), 1500);
-    if (emulated.has(tabId) && SW_HOOKS.resetEmulation) await capped(SW_HOOKS.resetEmulation(tabId), 1500);
+    if (!closing) {
+      await capped(cursorClear(tabId), 1500);
+      if (emulated.has(tabId) && SW_HOOKS.resetEmulation) await capped(SW_HOOKS.resetEmulation(tabId), 1500);
+    } else if (emulated.has(tabId)) {
+      const emu = emulated.get(tabId);
+      if (emu?.permissions?.length && SW_HOOKS.resetEmulation) {
+        emulated.set(tabId, { permissions: emu.permissions });
+        await capped(SW_HOOKS.resetEmulation(tabId), 1500);
+      } else {
+        emulated.delete(tabId);
+      }
+    }
     hitReports.delete(tabId);
     lastNav.delete(tabId);
     lastSameDocNav.delete(tabId);
@@ -769,6 +785,16 @@ function noteClickSpawn(sid, tabId, { button = "left", mask = 0 } = {}) {
   spawnIntents.push({ sid, openerTabId: tabId, url: "", at: Date.now(), kind: "click" });
   if (spawnIntents.length > 16) spawnIntents.shift();
   return true;
+}
+
+function hasPendingSpawnIntent(sid, openerTabId, sinceAt = 0) {
+  pruneSpawnIntents();
+  for (const it of spawnIntents) {
+    if (it.sid === sid && (openerTabId == null || it.openerTabId === openerTabId) && it.at >= sinceAt) {
+      return it.kind === "click" ? "click" : "windowOpen";
+    }
+  }
+  return null;
 }
 
 const activeByWindow = new Map();
@@ -904,6 +930,16 @@ async function injectStaged(opts) {
   };
   const heartbeat = tabId == null ? null : setInterval(() => void pulseWake(), EVAL_WAKE_MS);
   try {
+    if (stampedOpts.injectImmediately) {
+      const res = await deadline(
+        chrome.scripting.executeScript(stampedOpts),
+        S.immediateInjectMs,
+        `页面注入 ${S.immediateInjectMs}ms 没有回执（立即注入超时）：` +
+          `这张标签页的注入路卡死了，重试大概率还是它。用 browser_new_tab 开一张新的、地址照旧，在新页上重来；` +
+          `这张页也没全废——browser_eval 走 CDP，仍然读得到东西。`
+      );
+      return { res, degraded: false };
+    }
     const started = Date.now();
     const idle = chrome.scripting.executeScript(stampedOpts);
     const PENDING = {};
@@ -978,8 +1014,13 @@ async function injectStaged(opts) {
  * 挂在加载上，降级为 injectImmediately 重注一趟。降级结果带 injectDegraded 标记，
  * read_page 靠它告诉调用方「这份快照可能有帧没渲染完」。
  */
-async function inAllFrames(tabId, func, args = []) {
-  const { res, degraded } = await injectStaged({ target: { tabId, allFrames: true }, func, args });
+async function inAllFrames(tabId, func, args = [], opts = undefined) {
+  const { res, degraded } = await injectStaged({
+    target: { tabId, allFrames: true },
+    func,
+    args,
+    ...(opts?.injectImmediately ? { injectImmediately: true } : {}),
+  });
   const out = (res || []).filter((r) => r && r.result);
   if (degraded) out.injectDegraded = true;
   return out;
@@ -1398,6 +1439,7 @@ export {
   handleStorageChanged,
   handleTabActivated,
   handleWindowFocusChanged,
+  hasPendingSpawnIntent,
   holdOopifSessions,
   inAllFrames,
   inAllFramesImmediate,

@@ -335,12 +335,15 @@ export function readHostSessionTitle(hostSessionId, { fs = fsMod, home = osMod.h
 const SUBAGENT_MEMO_MAX = 200;
 const SUBAGENT_FRESH_MS = 15 * 60_000;
 const SUBAGENT_DIR_MISS_MS = 30_000;
+const SUBAGENT_MISS_MS = 500;
 const subagentMemo = new Map();
+const subagentMissMemo = new Map();
 const subagentDirMemo = new Map();
 let lastSubagentFile = null;
 
 export function resetSubagentMemo() {
   subagentMemo.clear();
+  subagentMissMemo.clear();
   subagentDirMemo.clear();
   lastSubagentFile = null;
 }
@@ -399,20 +402,26 @@ function tailIncludes(file, needle, fs) {
   }
 }
 
-export function readClaudeSubagent(meta, local, { fs = fsMod, home = osMod.homedir() } = {}) {
+export function readClaudeSubagent(meta, local, { fs = fsMod, home = osMod.homedir(), now = Date.now() } = {}) {
   const id = meta && typeof meta === "object" ? String(meta["claudecode/toolUseId"] || "") : "";
   if (!/^toolu_[A-Za-z0-9_-]{1,64}$/.test(id) || !local) return null;
   const hit = subagentMemo.get(id);
   if (hit) return hit;
+  const missAt = subagentMissMemo.get(id);
+  if (missAt !== undefined && now - missAt < SUBAGENT_MISS_MS) return null;
+  const noteMiss = () => {
+    if (subagentMissMemo.size >= SUBAGENT_MEMO_MAX) subagentMissMemo.clear();
+    subagentMissMemo.set(id, now);
+    return null;
+  };
   const dir = subagentDir(local, { fs, home });
-  if (!dir) return null;
+  if (!dir) return noteMiss();
   let names = [];
   try {
     names = fs.readdirSync(dir).filter((f) => /^agent-.+\.jsonl$/.test(f));
   } catch {
-    return null;
+    return noteMiss();
   }
-  const now = Date.now();
   const fresh = [];
   for (const f of names) {
     const p = path.join(dir, f);
@@ -438,12 +447,13 @@ export function readClaudeSubagent(meta, local, { fs = fsMod, home = osMod.homed
       const type = clip(d?.agentType, 40);
       if (label || type) info = { label: label || null, type: type || null };
     } catch {}
-    if (!info) return null;
+    if (!info) return noteMiss();
+    subagentMissMemo.delete(id);
     if (subagentMemo.size >= SUBAGENT_MEMO_MAX) subagentMemo.clear();
     subagentMemo.set(id, info);
     return info;
   }
-  return null;
+  return noteMiss();
 }
 
 export function workbuddyConfigDir({ env = process.env, home = osMod.homedir() } = {}) {
@@ -1446,7 +1456,9 @@ export function opencodeSessionOf(tool, at, { env = process.env, home = osMod.ho
         "s.title as title, s.directory as dir from part p " +
         "left join session s on s.id = p.session_id " +
         `where p.time_created between ${t - OPENCODE_CALL_WINDOW_MS} and ${t + OPENCODE_CALL_WINDOW_MS}`;
-      const out = exec("/usr/bin/sqlite3", ["-readonly", "-cmd", ".mode json", db, sql], {
+      const sqliteBin =
+        process.platform === "win32" ? "sqlite3" : fs.existsSync("/usr/bin/sqlite3") ? "/usr/bin/sqlite3" : "sqlite3";
+      const out = exec(sqliteBin, ["-readonly", "-cmd", ".mode json", db, sql], {
         encoding: "utf8",
         timeout: 2000,
       });

@@ -468,6 +468,7 @@ export function createChromeShim(browser, opts = {}) {
   const WORLD_BOOTSTRAP = `(() => {
     const g = globalThis;
     g.__aic_cr = g.__aic_cr || new WeakMap();
+    g.__aic_cr_seen = g.__aic_cr_seen || new WeakSet();
     g.__aic_cr_miss = g.__aic_cr_miss || [];
     g.chrome = g.chrome || {};
     g.chrome.dom = g.chrome.dom || {
@@ -476,7 +477,10 @@ export function createChromeShim(browser, opts = {}) {
         if (el.shadowRoot) return el.shadowRoot;            // open：原生就给
         const hit = g.__aic_cr.get(el);
         if (hit) return hit;                                 // closed：上一轮补进来的
-        if (g.__aic_cr_miss.length < 64 && !g.__aic_cr_miss.includes(el)) g.__aic_cr_miss.push(el);
+        if (!g.__aic_cr_seen.has(el)) {
+          g.__aic_cr_seen.add(el);
+          if (g.__aic_cr_miss.length < 64) g.__aic_cr_miss.push(el);
+        }
         return null;
       },
     };
@@ -521,14 +525,39 @@ export function createChromeShim(browser, opts = {}) {
   }
 
   const pierceDocCache = new Map();
+  const checkedDocsByFrame = new WeakMap();
   function pierceDoc(sessionId) {
     const now = Date.now();
-    for (const [k, v] of pierceDocCache) if (now - v.t > 1000) pierceDocCache.delete(k);
+    for (const [k, v] of pierceDocCache) if (!v.inflight && now - v.t > 1000) pierceDocCache.delete(k);
     const hit = pierceDocCache.get(sessionId);
-    if (hit && now - hit.t < 150) return hit.p;
-    const p = client.send("DOM.getDocument", { depth: -1, pierce: true }, sessionId).catch(() => null);
-    pierceDocCache.set(sessionId, { t: now, p });
-    return p;
+    if (hit && (hit.inflight || now - hit.t < 150)) return hit.p;
+    const entry = { t: now, p: null, inflight: true };
+    entry.p = client
+      .send("DOM.getDocument", { depth: -1, pierce: true }, sessionId)
+      .then((doc) => {
+        entry.t = Date.now();
+        entry.inflight = false;
+        return doc;
+      })
+      .catch(() => {
+        entry.t = Date.now();
+        entry.inflight = false;
+        return null;
+      });
+    pierceDocCache.set(sessionId, entry);
+    return entry.p;
+  }
+
+  function markDocCheckedForFrame(doc, cdpFrameId, contextId) {
+    let seen = checkedDocsByFrame.get(doc);
+    if (!seen) {
+      seen = new Set();
+      checkedDocsByFrame.set(doc, seen);
+    }
+    const key = contextId !== undefined ? `${cdpFrameId}\0${contextId}` : String(cdpFrameId);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
   }
 
   function collectClosedPairs(root, cdpFrameId) {
@@ -585,6 +614,7 @@ export function createChromeShim(browser, opts = {}) {
   async function seedClosedRoots(sessionId, cdpFrameId, contextId) {
     const doc = await pierceDoc(sessionId);
     if (!doc?.root) return 0;
+    if (!markDocCheckedForFrame(doc, cdpFrameId, contextId)) return 0;
     const pairs = collectClosedPairs(doc.root, cdpFrameId);
     if (!pairs.length) return 0;
     return await seedPairs(pairs, sessionId, contextId);
@@ -599,6 +629,7 @@ export function createChromeShim(browser, opts = {}) {
   async function fillClosedRoots(sessionId, cdpFrameId, contextId) {
     const doc = await pierceDoc(sessionId);
     if (!doc?.root) return 0;
+    if (!markDocCheckedForFrame(doc, cdpFrameId, contextId)) return 0;
     const pairs = collectClosedPairs(doc.root, cdpFrameId);
     if (!pairs.length) return 0;
     return await seedPairs(pairs, sessionId, contextId);
@@ -629,7 +660,7 @@ export function createChromeShim(browser, opts = {}) {
     const contextId = await worldFor(sessionId, cdpFrameId);
     const expr =
       `Promise.resolve((${func.toString()}).apply(null, ${JSON.stringify(args ?? [])}))` +
-      `.then((v) => ({ __aic_v: v, __aic_m: (globalThis.__aic_cr_miss || []).length }))`;
+      `.then((v) => ({ __aic_v: v, __aic_m: (globalThis.__aic_cr_miss || []).splice(0).length }))`;
     const run = async () => {
       const r = await client.send(
         "Runtime.evaluate",

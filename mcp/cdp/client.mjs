@@ -326,9 +326,16 @@ export class Browser {
     });
     await this.client.send("Target.setDiscoverTargets", { discover: true });
     const { targetInfos } = await this.client.send("Target.getTargets");
-    for (const info of targetInfos) this.#upsert(info);
+    this.#seed(targetInfos);
     const firstPage = [...this.targets.values()].find((t) => t.type === "page");
     this.activeTargetId = firstPage?.targetId || null;
+  }
+
+  #seed(targetInfos) {
+    for (const info of targetInfos || []) {
+      const rec = this.#upsert(info);
+      if (rec) rec.__emittedCreated = true;
+    }
   }
 
   #upsert(info, sessionId, { onlyUpdate = false } = {}) {
@@ -346,12 +353,14 @@ export class Browser {
         tabId: info.type === "page" ? tabIdForTarget(info.targetId) : null,
         openerId: info.openerId || null,
         windowId: 1,
+        __emittedCreated: false,
       };
       this.targets.set(info.targetId, rec);
       if (rec.tabId) this.#byTab.set(rec.tabId, info.targetId);
     } else {
       rec.url = info.url ?? rec.url;
       rec.title = info.title ?? rec.title;
+      if (info.openerId && !rec.openerId) rec.openerId = info.openerId;
       if (sessionId) rec.sessionId = sessionId;
     }
     rec.__fresh = fresh;
@@ -362,7 +371,10 @@ export class Browser {
     if (method === "Target.attachedToTarget") {
       this.client.send("Runtime.runIfWaitingForDebugger", {}, params.sessionId).catch(() => {});
       const rec = this.#upsert(params.targetInfo, params.sessionId);
-      if (rec && rec.__fresh) for (const fn of this.#handlers.created) fn(rec);
+      if (rec && !rec.__emittedCreated) {
+        rec.__emittedCreated = true;
+        for (const fn of this.#handlers.created) fn(rec);
+      }
       return;
     }
     if (method === "Target.detachedFromTarget") {

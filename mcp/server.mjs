@@ -23,7 +23,7 @@ import { WAIT_TIMEOUT_CAP_MS, createBatchTool } from "./batch.mjs";
 import { initToolRegistry } from "./tools-schema.mjs";
 
 const NAME = "stagefinch";
-const VERSION = "0.62.2";
+const VERSION = "0.63.0";
 /** 本进程起来的时刻。CDP 模式下工具层就在本进程里，它也是「工具层代码的加载时刻」 */
 const PROCESS_STARTED_AT = Date.now();
 
@@ -124,6 +124,7 @@ const {
   bridgeCounters,
   bridgeReady,
   noteRpcMeta,
+  agentForFrame,
   probeIdentityLater,
   sidFor,
   callBrowser,
@@ -139,7 +140,7 @@ const {
 // ----------------------------------------------------------- 操作留痕 trace
 // 环境变量 AGENT_IN_CHROME_TRACE=off 可整体关掉（连落盘一起）。
 
-const TRACE_ON = String(process.env.AGENT_IN_CHROME_TRACE || "").toLowerCase() !== "off";
+const TRACE_ON = !/^(off|0|false|no)$/i.test(String(process.env.AGENT_IN_CHROME_TRACE || "").trim());
 const trace = createTrace({ sessionId: getSessionId, enabled: TRACE_ON, version: VERSION });
 
 // trace 只是记账，任何情况下都不许它把真正的工具调用搞砸
@@ -278,15 +279,31 @@ async function runTool(spec, rawArgsIn, ctx) {
   let bridgePage = null;
   try {
     const args = spec.prepare ? spec.prepare(rawArgs) : rawArgs;
-    let data = spec.local
-      ? await spec.local(args, sid, ctx)
-      : await callBrowser(spec.tool, args, sid, spec.timeoutFor ? spec.timeoutFor(args) : undefined, {
-          onDispatch: ctx.onBridgeCall || null,
+    let dispatchedBid = null;
+    let data;
+    if (spec.local) {
+      data = await spec.local(args, sid, ctx);
+    } else {
+      try {
+        data = await callBrowser(spec.tool, args, sid, spec.timeoutFor ? spec.timeoutFor(args) : undefined, {
+          onDispatch: (bid, abortOne) => {
+            dispatchedBid = bid;
+            ctx.onBridgeCall?.(bid, abortOne);
+          },
           onPage: (pg) => {
             hasBridgePage = true;
             bridgePage = pg || null;
           },
+          agent: ctx.agentInfo,
+          batchHint:
+            ctx.batch && typeof ctx.batch.stepIndex === "number"
+              ? { stepIndex: ctx.batch.stepIndex, isLast: ctx.batch.isLast }
+              : null,
         });
+      } finally {
+        if (dispatchedBid !== null) ctx.onBridgeDone?.(dispatchedBid);
+      }
+    }
     if (spec.post && data && typeof data === "object" && !Array.isArray(data)) {
       data = spec.post(data, ctx, rawArgs);
     }
@@ -308,10 +325,18 @@ async function runTool(spec, rawArgsIn, ctx) {
     }
     if (spec.secretGuard) {
       data = guardSecretResult(spec.name, data, rawArgs);
-    } else if (data && typeof data === "object" && !Array.isArray(data) && data.snapshot && typeof data.snapshot === "object") {
-      if (hasSecrets(data.snapshot)) {
-        const red = redactSecrets(data.snapshot);
-        if (red.hit) data = { ...data, snapshot: red.value, secretsWithheld: true };
+    } else if (data && typeof data === "object" && !Array.isArray(data)) {
+      const declaresReveal = !!spec.inputSchema?.properties?.revealSecrets;
+      if (!(rawArgs?.revealSecrets === true && declaresReveal)) {
+        if (spec.name === "browser_read_page" && (data?.text || data?.snapshot || data?.extracted)) {
+          if (hasSecrets(data)) {
+            const red = redactSecrets(data);
+            if (red.hit) data = { ...red.value, secretsWithheld: true };
+          }
+        } else if (data.snapshot && typeof data.snapshot === "object" && hasSecrets(data.snapshot)) {
+          const red = redactSecrets(data.snapshot);
+          if (red.hit) data = { ...data, snapshot: red.value, secretsWithheld: true };
+        }
       }
     }
     if (step) {
@@ -558,6 +583,9 @@ function beginCall(key, toolName, meta) {
       }
       bridge.set(bid, abortOne);
     },
+    onBridgeDone(bid) {
+      if (bid != null) bridge.delete(bid);
+    },
     done() {
       if (timer) clearInterval(timer);
       bridge.clear();
@@ -672,9 +700,18 @@ async function handle(msg) {
       }
       const { sid, sidFrom, sidCaller } = sidFor(params?._meta);
       noteRpcMeta(params?._meta, params?.name);
+      const agentInfo = agentForFrame();
       const key = id === undefined || id === null ? null : String(id);
       const track = beginCall(key, params?.name, params?._meta);
-      const ctx = { sid, sidFrom, sidCaller, rpcMeta: params?._meta, onBridgeCall: track.onBridgeCall };
+      const ctx = {
+        sid,
+        sidFrom,
+        sidCaller,
+        rpcMeta: params?._meta,
+        agentInfo,
+        onBridgeCall: track.onBridgeCall,
+        onBridgeDone: track.onBridgeDone,
+      };
       if (CDP_MODE && params?.name === "browser_reload_extension") {
         track.done();
         replyEra(

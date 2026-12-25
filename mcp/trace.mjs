@@ -88,6 +88,16 @@ export function redactArgs(toolName, args) {
   if (toolName === "browser_type" && args && typeof args.text === "string") {
     out.text = mask(args.text);
   }
+  if (toolName === "browser_set" && args && typeof args === "object") {
+    if (typeof args.value === "string") out.value = mask(args.value);
+    if (Array.isArray(args.fields) && Array.isArray(out.fields)) {
+      out.fields = out.fields.map((f, i) =>
+        f && typeof f === "object" && typeof args.fields[i]?.value === "string"
+          ? { ...f, value: mask(args.fields[i].value) }
+          : f
+      );
+    }
+  }
   if (toolName === "browser_cookies_import" && Array.isArray(args?.cookies) && Array.isArray(out.cookies)) {
     out.cookies = out.cookies.map((c, i) =>
       c && typeof c === "object" && typeof args.cookies[i]?.value === "string" ? { ...c, value: mask(args.cookies[i].value) } : c
@@ -125,6 +135,14 @@ export function collectSecrets(toolName, args) {
   walk(args, 0);
   const out = [...found].filter((s) => s.length >= 8);
   if (toolName === "browser_type" && typeof args?.text === "string" && args.text) out.push(args.text);
+  if (toolName === "browser_set") {
+    if (typeof args?.value === "string" && args.value.length >= 8) out.push(args.value);
+    if (Array.isArray(args?.fields)) {
+      for (const f of args.fields) {
+        if (typeof f?.value === "string" && f.value.length >= 8) out.push(f.value);
+      }
+    }
+  }
   if (toolName === "browser_cookies_import" && Array.isArray(args?.cookies)) {
     for (const c of args.cookies) if (typeof c?.value === "string" && c.value.length >= 8) out.push(c.value);
   }
@@ -135,7 +153,27 @@ export function collectSecrets(toolName, args) {
  * 已知会把用户输入原样回显的返回字段。这条是精确规则，不看长度，
  * 所以短密码、6 位验证码也盖得住。以后哪个工具也开始回显输入，加到这里。
  */
-const SECRET_RESULT_FIELDS = { browser_type: ["typed"] };
+const SECRET_RESULT_FIELDS = { browser_type: ["typed"], browser_set: ["value", "readBack"] };
+
+function maskSecretResultData(toolName, data) {
+  const fields = SECRET_RESULT_FIELDS[toolName];
+  if (!fields || !data || typeof data !== "object" || Array.isArray(data)) return data;
+  const copy = { ...data };
+  for (const f of fields) {
+    if (typeof copy[f] === "string") copy[f] = mask(copy[f]);
+  }
+  if (toolName === "browser_set" && Array.isArray(copy.results)) {
+    copy.results = copy.results.map((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+      const row = { ...item };
+      for (const f of fields) {
+        if (typeof row[f] === "string") row[f] = mask(row[f]);
+      }
+      return row;
+    });
+  }
+  return copy;
+}
 
 function scrubSecrets(node, secrets, depth = 0) {
   if (!secrets.length || node == null || depth > 6) return node;
@@ -330,10 +368,7 @@ export function createTrace({ sessionId, dir = defaultTraceDir(), enabled = true
         rec.result = null;
         rec.resultNote = "该调用带了 revealSecrets:true，返回值含凭据原文，未记入 trace";
       } else {
-        let sum = summarize(data);
-        for (const f of SECRET_RESULT_FIELDS[step.tool] || []) {
-          if (sum && typeof sum === "object" && typeof sum[f] === "string") sum[f] = mask(sum[f]);
-        }
+        const sum = summarize(maskSecretResultData(step.tool, data));
         rec.result = scrubSecrets(sum, step.secrets || []);
         rec.resultNote = "这是结果摘要，不是完整返回值";
       }

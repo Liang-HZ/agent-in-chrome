@@ -1,11 +1,214 @@
 // 会话、标签页管理、标签组、Cookie 迁移与导航工具处理器
 
-import { DEFAULT_STATE, GROUP_TITLE, S, STATES, attached, capped, groupLedgerWrite, humanHold, isOurGroup, ledgerRead, ourTabs, persist, sess, sessions, tabOwner, tabsOf, throwIfHeld, waitForLoad } from "./state.js";
+import { DEFAULT_STATE, GROUP_TITLE, S, STATES, attached, capped, countInflightActionNet, groupLedgerWrite, humanHold, isOurGroup, ledgerRead, nap, ourTabs, persist, sess, sessions, tabOwner, tabsOf, throwIfHeld, waitForLoad } from "./state.js";
 import { agentGroupCount, anchorUrl, assertNavigable, cdpNavigate, createAgentTab, dropTab, groupInto, groupTitle, heldTabs, holdTab, inMyGroup, lastDocStatus, listTabs, releaseBookkeeping, releaseTab, requireTarget, setState, syncGroupTitle, ungroupIfEmptying, withTarget } from "./tabs-and-groups.js";
-import { parseSnapshotMode } from "./dialogs-and-settle.js";
-import { RELOAD_WAIT_MS, attach, cdp, detach, takeFocusLoss } from "./cdp-core.js";
+import { armActionSettle, parseSnapshotMode, settleAfterAction, stopActionSettle } from "./dialogs-and-settle.js";
+import { RELOAD_WAIT_MS, attach, cdp, detach, inAllFramesImmediate, takeFocusLoss, wakeTab } from "./cdp-core.js";
+import { pageAgent } from "./injected-page.js";
 import { attachActionSnapshot } from "./tools-read.js";
 import { clearCookiesForImport, cookieDomainKey, cookieLoanGate, cookieSentToHost } from "./cookie-gate.js";
+
+const VALID_WAIT_UNTIL = new Set(["load", "domcontentloaded", "commit"]);
+
+function parseWaitUntil(waitUntil) {
+  if (waitUntil === undefined || waitUntil === null || waitUntil === "") return "load";
+  if (typeof waitUntil === "string" && VALID_WAIT_UNTIL.has(waitUntil)) return waitUntil;
+  throw new Error(`waitUntil 只能是 "load" | "domcontentloaded" | "commit"，收到 ${JSON.stringify(waitUntil)}`);
+}
+
+function parseNavSettleMs(settleMs) {
+  if (settleMs === undefined || settleMs === null) return undefined;
+  const n = Number(settleMs);
+  if (typeof settleMs === "boolean" || !Number.isFinite(n) || n < 0 || n > 10000) {
+    throw new Error(`settleMs 需在 0..10000 之间，收到 ${JSON.stringify(settleMs)}`);
+  }
+  return Math.trunc(n);
+}
+
+function armNavReadyWaiter(tabId, waitMode, timeoutMs = 30000) {
+  const budget = Math.max(100, Number(timeoutMs) > 0 ? Number(timeoutMs) : 30000);
+  if (waitMode === "load") {
+    return {
+      wait: () => waitForLoad(tabId, budget),
+      cancel: () => {},
+    };
+  }
+  let done = false;
+  let early = null;
+  let resolveWait = null;
+  let timer = null;
+  let pollTimer = null;
+  let sawFrameNav = false;
+
+  const cleanup = () => {
+    chrome.debugger?.onEvent?.removeListener?.(onDbg);
+    chrome.tabs.onUpdated.removeListener(onUpdated);
+    chrome.tabs.onRemoved.removeListener(onRemoved);
+    if (timer !== null) clearTimeout(timer);
+    if (pollTimer !== null) clearInterval(pollTimer);
+    timer = null;
+    pollTimer = null;
+  };
+
+  const finish = (state) => {
+    if (done) return;
+    done = true;
+    cleanup();
+    if (resolveWait) resolveWait(state);
+    else early = state;
+  };
+
+  const onDbg = (source, method, params) => {
+    if (source?.tabId !== tabId || source?.sessionId) return;
+    if (method === "Page.frameNavigated" && !params?.frame?.parentId) {
+      sawFrameNav = true;
+      if (waitMode === "commit") finish("committed");
+      return;
+    }
+    if (method === "Page.navigatedWithinDocument") {
+      sawFrameNav = true;
+      finish(waitMode === "commit" ? "committed" : "domcontentloaded");
+      return;
+    }
+    if (method === "Page.domContentEventFired") {
+      finish(waitMode === "commit" ? "committed" : "domcontentloaded");
+      return;
+    }
+    if (method === "Page.loadEventFired") {
+      finish("complete");
+    }
+  };
+
+  const onUpdated = (id, info) => {
+    if (id !== tabId) return;
+    if (info?.status === "complete") finish("complete");
+    else if (waitMode === "commit" && (typeof info?.url === "string" || info?.status === "loading")) {
+      finish("committed");
+    }
+  };
+
+  const onRemoved = (id) => {
+    if (id === tabId) finish("gone");
+  };
+
+  chrome.debugger?.onEvent?.addListener?.(onDbg);
+  chrome.tabs.onUpdated.addListener(onUpdated);
+  chrome.tabs.onRemoved.addListener(onRemoved);
+
+  return {
+    cancel: () => {
+      if (!done) {
+        done = true;
+        cleanup();
+      }
+    },
+    wait: ({ committedViaCdp = false } = {}) => {
+      if (done) return Promise.resolve(early);
+      if (waitMode === "commit" && committedViaCdp) {
+        finish("committed");
+        return Promise.resolve("committed");
+      }
+      return new Promise((resolve) => {
+        resolveWait = resolve;
+        timer = setTimeout(() => finish("timeout"), budget);
+        const probeReady = () => {
+          if (done) return;
+          if (!committedViaCdp && !sawFrameNav) return;
+          cdp(tabId, "Runtime.evaluate", { expression: "document.readyState", returnByValue: true })
+            .then((r) => {
+              const rs = r?.result?.value;
+              if (rs === "complete") finish("complete");
+              else if (waitMode === "domcontentloaded" && rs === "interactive") finish("domcontentloaded");
+            })
+            .catch(() => {});
+        };
+        chrome.tabs.get(tabId).then(
+          (t) => {
+            if (done) return;
+            if (!t) {
+              finish("gone");
+              return;
+            }
+            if (t.status === "complete") {
+              finish("complete");
+              return;
+            }
+            if (waitMode === "domcontentloaded") {
+              probeReady();
+              if (!done) pollTimer = setInterval(probeReady, 50);
+            }
+          },
+          () => finish("gone")
+        );
+      });
+    },
+  };
+}
+
+async function runPostNavSettle(tabId, wantSettle, snapMode, waitMode = "load") {
+  if (wantSettle !== undefined) {
+    if (wantSettle <= 0) return;
+    await wakeTab(tabId);
+    const baseline = await armActionSettle(tabId);
+    try {
+      await settleAfterAction(tabId, wantSettle, baseline, {
+        explicitSettle: true,
+        skipLoadWait: waitMode !== "load",
+      });
+    } catch {
+      await stopActionSettle(tabId);
+    }
+    return;
+  }
+  if (!snapMode) return;
+  await wakeTab(tabId);
+  const t0 = Date.now();
+  let armed = false;
+  try {
+    const first = await capped(inAllFramesImmediate(tabId, pageAgent, ["settle", {}]), 150);
+    armed = Array.isArray(first) && first.length > 0;
+    if (!armed) return;
+    const readyExpr =
+      waitMode === "load"
+        ? 'document.readyState === "complete"'
+        : '(document.readyState === "complete" || document.readyState === "interactive")';
+    const probeInteractive = () =>
+      cdp(tabId, "Runtime.evaluate", {
+        expression:
+          `${readyExpr} && !!document.querySelector('a[href],button,input,select,textarea,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[contenteditable="true"]')`,
+        returnByValue: true,
+      })
+        .then((r) => r?.result?.value === true)
+        .catch(() => false);
+    for (;;) {
+      const rem = 150 - (Date.now() - t0);
+      if (rem <= 0) break;
+      await nap(Math.min(45, rem));
+      const left = 150 - (Date.now() - t0);
+      if (left <= 0) break;
+      const [pollRes, hasControls] = await Promise.all([
+        capped(inAllFramesImmediate(tabId, pageAgent, ["settle", {}]), Math.max(25, left)),
+        probeInteractive(),
+      ]);
+      if (!Array.isArray(pollRes) || !pollRes.length) break;
+      let totalMut = 0;
+      let minQuiet = Infinity;
+      for (const r of pollRes) {
+        const v = r?.result || {};
+        totalMut += Number(v.mutations) || 0;
+        if (!v.ok) minQuiet = 0;
+        else minQuiet = Math.min(minQuiet, Math.max(0, Number(v.quietMs) || 0));
+      }
+      const inflight = countInflightActionNet(tabId, t0 - 5).count;
+      if (inflight === 0 && hasControls && (totalMut === 0 || minQuiet >= 45)) break;
+      if (inflight === 0 && totalMut > 0 && minQuiet >= 45) break;
+      if (Date.now() - t0 >= 150) break;
+    }
+  } catch {
+  } finally {
+    if (armed) await capped(stopActionSettle(tabId), 150);
+  }
+}
 
 const tabTools = {
   // 报本会话现在持有哪些标签页、连接状态，以及别的会话手上占着哪些页。
@@ -104,7 +307,7 @@ const tabTools = {
                   ? "归另一个会话持有，不要操作"
                   : isInMyGroup
                     ? "已在你的标签组中，需先 browser_tab_use({tabId}) 接管"
-                    : "用户自己的标签页：默认请用 browser_new_tab({url}) 开副本；仅在用户明确要求操作这张页时调 browser_tab_use({tabId, takeover: true})",
+                    : "未归本会话；需要时传 tab_use({ tabId, takeover: true })",
               }),
         };
       })
@@ -118,8 +321,10 @@ const tabTools = {
   },
 
   /* 新开一个标签页，收进本会话专属的标签组，然后接管它 */
-  async new_tab({ url, group = true, label, snapshot } = {}, sid) {
+  async new_tab({ url, group = true, label, waitUntil, settleMs, snapshot } = {}, sid) {
     const snapMode = parseSnapshotMode(snapshot);
+    const waitMode = parseWaitUntil(waitUntil);
+    const wantSettle = parseNavSettleMs(settleMs);
     const target0 = assertNavigable(url ? String(url) : "about:blank");
     // 先开空白页并挂上调试器，再导航到目标 URL。
     const tab = await createAgentTab();
@@ -137,10 +342,12 @@ const tabTools = {
     }
 
     if (target0 !== "about:blank") {
+      const waiter = armNavReadyWaiter(tab.id, waitMode, 30000);
       try {
         await cdpNavigate(tab.id, target0);
-        await waitForLoad(tab.id, 30000);
+        await waiter.wait({ committedViaCdp: true });
       } catch (e) {
+        waiter.cancel();
         // **标签页留着，但必须把它的 tabId 交出去。**
         const label2 = sess(sid).label;
         throw new Error(
@@ -152,6 +359,9 @@ const tabTools = {
             `整批收尾用 browser_close_all({scope:"task"${label2 ? `, label:"${label2}"` : ""}}）。`
         );
       }
+      await runPostNavSettle(tab.id, wantSettle, snapMode, waitMode);
+    } else if (wantSettle !== undefined && wantSettle > 0) {
+      await runPostNavSettle(tab.id, wantSettle, false, waitMode);
     }
     const fresh = await chrome.tabs.get(tab.id);
     const rec = holdTab(sid, fresh.id, fresh.url, fresh.title);
@@ -167,12 +377,14 @@ const tabTools = {
       ...(group ? { groupId: s.groupId } : {}),
       label: s.label,
       sessionTabCount: held.length,
-      useTabId:
-        `后续所有操作都带上 tabId: ${rec.tabId}——并行任务里这是唯一能保证你操作的是自己那个页面的方式。` +
-        `多个并行 agent 共用同一个会话，本会话只要持有不止一个标签页，不带 tabId 的调用就会直接报错，` +
-        `不会替你挑一个。`,
+      useTabId: "并行多页时后续操作须显式带 tabId: " + rec.tabId + "（持有 >1 页时漏传报错）",
     };
-    return snapMode ? attachActionSnapshot(rec.tabId, sid, snapMode, baseOut, { allowFold: false }) : baseOut;
+    return snapMode
+      ? attachActionSnapshot(rec.tabId, sid, snapMode, baseOut, {
+          allowFold: false,
+          skipLoadWait: waitMode !== "load",
+        })
+      : baseOut;
   },
 
   /* 给本会话的标签组改名（任务名），组不存在则等下次开标签页时生效 */
@@ -211,7 +423,8 @@ const tabTools = {
    *   2. 用户在对话里明确说"就用我开着的那个"，模型传 takeover: true
    * 其余情况一律引导去 new_tab 开自己的页。
    */
-  async tab_use({ tabId, match, expectUrl, expectTitle, takeover = false } = {}, sid) {
+  async tab_use({ tabId, match, expectUrl, expectTitle, takeover = false, snapshot } = {}, sid) {
+    const snapMode = parseSnapshotMode(snapshot);
     takeover = takeover === true;
     let tab;
     if (tabId != null) {
@@ -237,6 +450,18 @@ const tabTools = {
       throw new Error("需要 tabId 或 match 之一");
     }
 
+    const owner = tabOwner.get(tab.id);
+    if (owner && owner !== sid) {
+      throw new Error(
+        `标签页 ${tab.id} 正被另一个 agent 会话使用中，别去抢。用 new_tab 开自己的页面。`
+      );
+    }
+    const alreadyMine = owner === sid;
+    if (alreadyMine && (!tab.url || /^about:blank$/i.test(tab.url) || tab.status === "loading")) {
+      await waitForLoad(tab.id, 10000).catch(() => {});
+      tab = (await chrome.tabs.get(tab.id).catch(() => null)) || tab;
+    }
+
     // Chrome 重启后 tabId 会被复用，用 url/title 快照兜底防认错
     if (expectUrl && !(tab.url || "").includes(expectUrl)) {
       throw new Error(`标签页 ${tab.id} 的 URL 是 ${tab.url}，与预期 ${expectUrl} 不符`);
@@ -249,14 +474,8 @@ const tabTools = {
     } catch (e) {
       throw new Error(`这个标签页的地址无法被调试器接管：${String(e?.message || e)}`);
     }
-    if (/^about:/i.test(tab.url || "")) {
+    if (!alreadyMine && /^about:/i.test(tab.url || "")) {
       throw new Error(`这个标签页的地址无法被调试器接管：${tab.url}（只接管 http/https 页面）`);
-    }
-    const owner = tabOwner.get(tab.id);
-    if (owner && owner !== sid) {
-      throw new Error(
-        `标签页 ${tab.id} 正被另一个 agent 会话使用中，别去抢。用 new_tab 开自己的页面。`
-      );
     }
 
     if (humanHold.has(tab.id)) {
@@ -266,7 +485,7 @@ const tabTools = {
     }
 
     const invited = await inMyGroup(sid, tab.id);
-    if (!invited && !takeover) {
+    if (!alreadyMine && !invited && !takeover) {
       throw new Error(
         `不要静默征用用户的标签页。${tab.id}「${(tab.title || "").slice(0, 30)}」是用户自己的页面，` +
           `直接接管他看不出来，而且你一导航就毁了他的现场。\n` +
@@ -289,18 +508,19 @@ const tabTools = {
       console.warn("接管后分组失败:", e);
     }
     const held = heldTabs(sid);
-    return {
+    const out = {
       tabId: rec.tabId,
       url: rec.url,
       title: rec.title,
       _fromPage: ["title"],
       grouped,
-      via: invited ? "用户拖入标签组" : "显式 takeover",
+      via: invited && !alreadyMine ? "用户拖入标签组" : alreadyMine && !takeover ? "本会话已持有" : invited ? "用户拖入标签组" : "显式 takeover",
       sessionTabCount: held.length,
       note:
         "已接管并收进本会话标签组；release 时会还回原处。" +
         (held.length > 1 ? `本会话现在持有 ${held.length} 个标签页，后续操作必须带 tabId: ${rec.tabId}。` : ""),
     };
+    return snapMode ? await attachActionSnapshot(rec.tabId, sid, snapMode, out) : out;
   },
 
   /* 把标签页收进本会话的标签组 */
@@ -436,24 +656,36 @@ const tabTools = {
       }
     }
 
-    await Promise.all([...toClose, ...toRelease].map((t) => detach(t.id)));
-    for (const t of toRelease) {
+    const closingIds = toClose.map((t) => t.id);
+    const releaseIds = toRelease.map((t) => t.id);
+    const closingSet = new Set(closingIds);
+    const mine = [...closingIds, ...releaseIds];
+    await Promise.allSettled(mine.map((id) => detach(id, { closing: closingSet.has(id) })));
+    if (releaseIds.length === 1) {
       try {
-        await chrome.tabs.ungroup(t.id);
+        await chrome.tabs.ungroup(releaseIds[0]);
       } catch {}
-      // 账目走和 tab_release 同一段（归属、接管标记、持有列表、认领账本、自开标记）。
-      releaseBookkeeping(tabOwner.get(t.id), t.id);
+    } else if (releaseIds.length > 1) {
+      try {
+        await chrome.tabs.ungroup(releaseIds);
+      } catch {
+        await Promise.allSettled(releaseIds.map((id) => Promise.resolve().then(() => chrome.tabs.ungroup(id))));
+      }
     }
-    if (toClose.length) {
+    for (const id of releaseIds) {
+      // 账目走和 tab_release 同一段（归属、接管标记、持有列表、认领账本、自开标记）。
+      releaseBookkeeping(tabOwner.get(id), id);
+    }
+    if (closingIds.length) {
       // 防复活：这一批会把哪个组关空，先解散哪个组（此时借来的/搭车的页已 ungroup 完，
       // 组里剩下的正是要关的这批）——否则组进「最近关闭」，一次 Cmd+Shift+T 就复活
-      await ungroupIfEmptying(toClose.map((t) => t.id));
+      await ungroupIfEmptying(closingIds);
       try {
-        await chrome.tabs.remove(toClose.map((t) => t.id));
+        await chrome.tabs.remove(closingIds);
       } catch {}
-      for (const t of toClose) {
-        tabOwner.delete(t.id);
-        ourTabs.delete(t.id);
+      for (const id of closingIds) {
+        tabOwner.delete(id);
+        ourTabs.delete(id);
       }
     }
     // 只清了一个任务时，清单上别的任务那几条**必须留着**：它们的页还开着，
@@ -643,11 +875,25 @@ const tabTools = {
   // 导航。本会话一个标签页都没有、而这次又是「去某个 URL」时，直接替它开一页。
   // 三条边界刻意不动：只有**零个**标签页才自动开（持有多个却没点名 tabId 照旧报错）；
   // action=back|forward|reload 不自动开；明确传了 tabId 的不自动开。
-  async navigate({ url, action, timeoutMs = 30000, bypassCache = false, snapshot, tabId: wantTab } = {}, sid) {
+  async navigate(
+    { url, action, timeoutMs = 30000, bypassCache = false, waitUntil, settleMs, snapshot, tabId: wantTab } = {},
+    sid
+  ) {
     const snapMode = parseSnapshotMode(snapshot);
+    const waitMode = parseWaitUntil(waitUntil);
+    const wantSettle = parseNavSettleMs(settleMs);
     const noTab = wantTab === undefined || wantTab === null || String(wantTab).trim() === "";
     if (url && !action && noTab && heldTabs(sid).length === 0) {
-      const opened = await tabTools.new_tab({ url, group: true, ...(snapMode ? { snapshot: snapMode } : {}) }, sid);
+      const opened = await tabTools.new_tab(
+        {
+          url,
+          group: true,
+          ...(waitUntil !== undefined ? { waitUntil } : {}),
+          ...(settleMs !== undefined ? { settleMs } : {}),
+          ...(snapMode ? { snapshot: snapMode } : {}),
+        },
+        sid
+      );
       return {
         ...opened,
         autoOpened: true,
@@ -657,6 +903,9 @@ const tabTools = {
       };
     }
     if (!url && !action) throw new Error("需要 url 或 action(back|forward|reload)");
+    if (action && action !== "reload" && action !== "back" && action !== "forward") {
+      throw new Error(`未知 action: ${action}（只能是 back|forward|reload）`);
+    }
     const target = url && !action ? assertNavigable(String(url)) : null;
 
     let tabId;
@@ -679,17 +928,28 @@ const tabTools = {
       clearedForeignFrame = true;
     }
 
+    let state;
     if (!clearedForeignFrame) {
-      if (action) {
-        if (action === "reload") await chrome.tabs.reload(tabId, { bypassCache: !!bypassCache });
-        else if (action === "back") await chrome.tabs.goBack(tabId);
-        else if (action === "forward") await chrome.tabs.goForward(tabId);
-        else throw new Error(`未知 action: ${action}（只能是 back|forward|reload）`);
-      } else {
-        await cdpNavigate(tabId, target);
+      const waiter = armNavReadyWaiter(tabId, waitMode, timeoutMs);
+      let committedViaCdp = false;
+      try {
+        if (action) {
+          if (action === "reload") await chrome.tabs.reload(tabId, { bypassCache: !!bypassCache });
+          else if (action === "back") await chrome.tabs.goBack(tabId);
+          else if (action === "forward") await chrome.tabs.goForward(tabId);
+        } else {
+          await cdpNavigate(tabId, target);
+          committedViaCdp = true;
+        }
+        state = await waiter.wait({ committedViaCdp });
+      } catch (e) {
+        waiter.cancel();
+        throw e;
       }
+    } else {
+      state = await armNavReadyWaiter(tabId, waitMode, timeoutMs).wait({ committedViaCdp: true });
     }
-    const state = await waitForLoad(tabId, timeoutMs);
+    await runPostNavSettle(tabId, wantSettle, snapMode, waitMode);
     const tab = await chrome.tabs.get(tabId);
     if (tabOwner.get(tabId) === sid) holdTab(sid, tabId, tab.url, tab.title);
     // title 是网页自己写的（document.title），和 load 这类我方字段同层——标出来
@@ -712,7 +972,12 @@ const tabTools = {
           }
         : {}),
     };
-    return snapMode ? attachActionSnapshot(tabId, sid, snapMode, baseOut, { allowFold: false }) : baseOut;
+    return snapMode
+      ? attachActionSnapshot(tabId, sid, snapMode, baseOut, {
+          allowFold: false,
+          skipLoadWait: waitMode !== "load",
+        })
+      : baseOut;
   },
 
 };

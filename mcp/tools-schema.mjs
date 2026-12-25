@@ -31,17 +31,21 @@ const obj = (properties, required = []) =>
  * 一个会话同时持有不止一个标签页时不带 tabId 会直接报错——扩展不会替你挑。
  */
 const TAB_ID = S.num("Tab id");
-const SETTLE_MS_DESC = "DOM settle ms (0-5000, default 0)";
-const CONTAINER_DESC = "CSS subtree selector (errors if unmatched)";
+const SETTLE_MS_DESC = "Settle ms";
+const CONTAINER_DESC = "CSS subtree";
 const ACTIVE_DIALOG_DESC =
-  "\nactiveDialog = modal frontmost: handle first (ref in click/type, container here; OOPIF gives ref_b12@t<frameId>, use ref_N@fN).";
-const ACTIVE_DIALOG_SHORT = "\nactiveDialog = modal in front; handle first (see browser_read_page).";
-const MAX_ELEMENTS_DESC = "Cap, default 200 (elementsTotal=total)";
-const OUT_FILE_DESC = "Write to file (~ ok); returns summary";
-const APPEND_DESC = "Append outFile";
-const REVEAL_DESC = "Literal true only: include credentials";
-const TIMEOUT_MS_DESC = "Timeout ms (<=45000 rec, max 600000)";
+  "\nactiveDialog=front modal: handle first (ref, container; OOPIF ref_b12@t<id>, ref_N@fN).";
+const ACTIVE_DIALOG_SHORT = "\nactiveDialog=modal; handle first (see browser_read_page).";
+const MAX_ELEMENTS_DESC = "Cap (200)";
+const OUT_FILE_DESC = "Out path (~ ok)";
+const APPEND_DESC = "Append";
+const REVEAL_DESC = "true: raw secrets";
+const TIMEOUT_MS_DESC = "Timeout ms";
 const SNAPSHOT_DESC = "full|refs|compact";
+const SNAP_PROP = S.str(SNAPSHOT_DESC);
+const ROLE_PROP = S.str("Role");
+const NAME_PROP = S.str("Exact name");
+const WAIT_UNTIL_PROP = { type: "string", enum: ["load", "domcontentloaded", "commit"], description: "Default load" };
 
 /*
  * 跑一个工具：prepare → 本地执行或过桥 → post → outFile 落盘，全程记 trace。
@@ -104,6 +108,28 @@ function normalizeToolArgs(name, rawArgs) {
       }
     }
   }
+  if (name === "browser_eval" && out.expression === undefined) {
+    if (typeof out.function === "string") {
+      out.expression = out.function;
+      delete out.function;
+    } else if (typeof out.fn === "string") {
+      out.expression = out.fn;
+      delete out.fn;
+    }
+  }
+  if (name === "browser_read_page" || name === "browser_refresh_refs") {
+    if (out.snapshot !== undefined && out.compact === undefined) {
+      if (out.snapshot === "compact") {
+        out.compact = true;
+        delete out.snapshot;
+      } else if (out.snapshot === "refs") {
+        if (name === "browser_read_page") out.maxText ??= 0;
+        delete out.snapshot;
+      } else if (out.snapshot === "full" || out.snapshot === true || out.snapshot === "true") {
+        delete out.snapshot;
+      }
+    }
+  }
   if (out.snapshot === true || out.snapshot === "true") out.snapshot = "full";
   else if (out.snapshot === false || out.snapshot === "false") delete out.snapshot;
   return coerceSafeScalars(BY_NAME.get(name), out);
@@ -113,13 +139,13 @@ const TOOLS = [
   {
     name: "browser_trace",
     description:
-      "Review this session's action trace (step, tool, ok, page) to see where an interrupted run stopped. Not for replay: refs are stale.",
+      "Review session action trace (step, tool, ok, page) where an interrupted run stopped. Not for replay.",
     inputSchema: obj({
-      step: S.num("One step detail; with session, that step of that file"),
+      step: S.num("Step detail (with session, of that file)"),
       onlyFailed: S.bool(),
       limit: S.num("Default 20"),
-      list: S.bool("List trace files on disk"),
-      session: S.str("Another session's trace"),
+      list: S.bool("List trace files"),
+      session: S.str("Session trace"),
     }),
     // 本地工具：不过桥、不碰浏览器
     local: traceTool,
@@ -127,7 +153,7 @@ const TOOLS = [
   {
     name: "browser_status",
     description:
-      "Bridge status, held tabs (tabId/url/title), server/extension versions, and sessionOrigin — first stop for connectivity or forgotten tabIds.",
+      "Bridge status, held tabs (tabId/url/title), versions, and sessionOrigin — check connectivity or forgotten tabIds.",
     inputSchema: obj({}),
     tool: "status",
     post: (data, ctx) => ({
@@ -162,20 +188,21 @@ const TOOLS = [
   {
     name: "browser_tabs_list",
     description:
-      "List open tabs (ownedByMe/usableDirectly). Never operate user tabs directly — copy URL to browser_new_tab; inMyGroup=true allows browser_tab_use; ownedByOther=true is hands off.",
-    inputSchema: obj({ match: S.str("Filter title/URL substring") }),
+      "List tabs (ownedByMe/usableDirectly). Never operate user tabs — copy URL to browser_new_tab; inMyGroup=true allows tab_use; ownedByOther=true is hands off.",
+    inputSchema: obj({ match: S.str("Title/URL filter") }),
     tool: "tabs_list",
   },
   {
     name: "browser_tab_use",
     description:
-      "Take over an existing tab. NOT the default — use browser_new_tab instead. Allowed only if inMyGroup=true or user explicitly requested their tab (pass takeover:true).",
+      "Claim an existing tab (not default — prefer browser_new_tab). Allowed if inMyGroup=true or user asked for their tab (takeover:true).",
     inputSchema: obj({
       tabId: S.num("From browser_tabs_list"),
       match: S.str("Unique title/URL substring"),
-      takeover: S.bool("Literal true only on explicit user request"),
+      takeover: S.bool("true only on user request"),
       expectUrl: S.str("Assert URL contains"),
       expectTitle: S.str("Assert title contains"),
+      snapshot: SNAP_PROP,
     }),
     tool: "tab_use",
   },
@@ -186,54 +213,56 @@ const TOOLS = [
     inputSchema: obj({
       url: S.str("Omit for blank"),
       group: S.bool("Default true"),
-      label: S.str("Task name (<=40 chars); pass on first tab"),
-      snapshot: S.str(SNAPSHOT_DESC),
+      label: S.str("Task name (<=40 chars)"),
+      waitUntil: WAIT_UNTIL_PROP,
+      settleMs: S.num(SETTLE_MS_DESC),
+      snapshot: SNAP_PROP,
     }),
     tool: "new_tab",
   },
   {
     name: "browser_set_label",
-    description: "Name this session's tab group after the current task at task start.",
+    description: "Name this session's tab group after the current task.",
     inputSchema: obj({ label: S.str("<=40 chars") }, ["label"]),
     tool: "set_label",
   },
   {
     name: "browser_tab_group",
-    description: "File a taken-over tab into this session's tab group.",
+    description: "Move a claimed tab into this session's tab group.",
     inputSchema: obj({ label: S.str("Group name"), tabId: TAB_ID }),
     tool: "tab_group",
   },
   {
     name: "browser_close_tab",
-    description: "Close one tab (only mis-opened tabs or on explicit request; keep result pages for the user).",
-    inputSchema: obj({ tabId: S.num("Omit only if holding 1") }),
+    description: "Close one tab (mis-opened or requested; keep result tabs for user).",
+    inputSchema: obj({ tabId: S.num("Omit if holding 1") }),
     tool: "close_tab",
   },
   {
     name: "browser_close_all",
     description:
-      "Clean up tabs opened by this task (default scope:'task'; dragged-in tabs are ungrouped). On blocked:'mixed-tasks', retry with label; scope 'session'/'all' needs explicit user request.",
+      "Close tabs opened by this task (default scope:'task'; ungroups borrowed tabs). On blocked:'mixed-tasks', pass label; 'session'/'all' needs user request.",
     inputSchema: obj({
-      scope: S.str("task (default) | session | all"),
-      label: S.str("Task label to close"),
+      scope: S.str("task|session|all"),
+      label: S.str("Task label"),
     }),
     tool: "close_all",
   },
   {
     name: "browser_tab_release",
-    description: "Release a tab and detach debugger (removes banner); pass tabId or all:true when holding several.",
+    description: "Release tab & detach debugger; pass tabId or all:true when holding >1.",
     inputSchema: obj({
       tabId: S.num("Omit if holding 1"),
-      all: S.bool("Release all held tabs"),
+      all: S.bool("Release all"),
     }),
     tool: "tab_release",
   },
   {
     name: "browser_cookies_export",
     description:
-      "Export cookies to 0600 file (for browser_cookies_import inFile; out of context; no localStorage/IndexedDB). Needs popup approval; pass `domains` (subdomain includes ancestor SSO).",
+      "Export cookies to 0600 file (for cookies_import inFile; out of context; no WebStorage). Needs popup approval; pass `domains`.",
     inputSchema: obj({
-      domains: S.arr("Target domains/subdomains", { type: "string" }),
+      domains: S.arr("Domains/subdomains", { type: "string" }),
       outFile: S.str(OUT_FILE_DESC),
       revealSecrets: S.bool(REVEAL_DESC),
       tabId: TAB_ID,
@@ -248,11 +277,11 @@ const TOOLS = [
   {
     name: "browser_cookies_import",
     description:
-      "Import cookies from browser_cookies_export and read back to verify (`missing` lists dropped ones). Prefer inFile.",
+      "Import cookies from cookies_export and verify (`missing` lists dropped ones). Prefer inFile.",
     inputSchema: obj({
-      inFile: S.str("JSON path from export's file field"),
+      inFile: S.str("Export JSON path"),
       cookies: S.arr("Cookie array (excludes inFile)", { type: "object" }),
-      clearFirst: S.bool("Clear target domains first (default false)"),
+      clearFirst: S.bool("Clear domains first"),
       tabId: TAB_ID,
     }),
     tool: "cookies_import",
@@ -298,20 +327,22 @@ const TOOLS = [
   },
   {
     name: "browser_set_task_state",
-    description: "Set tab-group badge: running (default) | attention | failed. Say what you need in chat with attention.",
+    description: "Set group badge: running (default) | attention | failed. Explain attention in chat.",
     inputSchema: obj({ state: S.str() }, ["state"]),
     tool: "set_task_state",
   },
   {
     name: "browser_navigate",
     description:
-      "Navigate (url or action=back|forward|reload); auto-opens a tab if holding none. Check docStatus for HTTP 404/500.",
+      "Navigate (url or action=back|forward|reload); opens a tab if holding none. Check docStatus for 404/500.",
     inputSchema: obj({
       url: S.str(),
       action: S.str("back|forward|reload"),
       bypassCache: S.bool("With reload"),
+      waitUntil: WAIT_UNTIL_PROP,
+      settleMs: S.num(SETTLE_MS_DESC),
       timeoutMs: S.num("Default 30000"),
-      snapshot: S.str(SNAPSHOT_DESC),
+      snapshot: SNAP_PROP,
       tabId: TAB_ID,
     }),
     tool: "navigate",
@@ -320,15 +351,20 @@ const TOOLS = [
   {
     name: "browser_read_page",
     description:
-      "Read element table (ref_N, coords) + text; pierces shadow DOM & iframes (ref_3@f7). On elementsTruncated, narrow with container; for later updates use browser_refresh_refs." +
+      "Read elements (ref_N, coords) + text or declarative extract; pierces shadow DOM & iframes (ref_3@f7). Narrow with container." +
       ACTIVE_DIALOG_DESC,
     inputSchema: obj({
-      maxElements: S.num(MAX_ELEMENTS_DESC + "; 0 = text only"),
-      maxText: S.num("Default 20000; 0 = none"),
-      textOffset: S.num("Top-frame offset; negative reads tail (e.g. -800)"),
+      maxElements: S.num(MAX_ELEMENTS_DESC + "; 0=text only"),
+      maxText: S.num("Default 20000; 0=none"),
+      textOffset: S.num("Offset; <0 reads tail"),
       container: S.str(CONTAINER_DESC),
       settleMs: S.num(SETTLE_MS_DESC),
       compact: S.bool("1-line elements"),
+      extract: obj({
+        root: S.str("Row CSS selector (omit=1 obj)"),
+        limit: S.num("1-200, default 50"),
+        fields: S.obj("{k:'sel@text|@href|@value|@attr:x'}"),
+      }),
       tabId: TAB_ID,
     }),
     tool: "read_page",
@@ -336,7 +372,7 @@ const TOOLS = [
   {
     name: "browser_refresh_refs",
     description:
-      "Element table only, no text (cheaper than read_page). Use after DOM updates to ref new elements." +
+      "Element table only, no text. Use after DOM updates to ref new elements." +
       ACTIVE_DIALOG_SHORT,
     inputSchema: obj({
       maxElements: S.num(MAX_ELEMENTS_DESC),
@@ -350,13 +386,13 @@ const TOOLS = [
   {
     name: "browser_find",
     description:
-      "Find elements by text/CSS/XPath (returns ref_b123). Cheaper than read_page, pierces shadow DOM & same-origin iframes (blind to OOPIFs).",
+      "Find elements by text/CSS/XPath (ref_b123). Cheaper than read_page; pierces shadow DOM & same-origin iframes (not OOPIFs).",
     inputSchema: obj({
-      query: S.str("Text, CSS selector, or XPath"),
-      role: S.str("button/link/textbox… ranks equivalents (check item role)"),
+      query: S.str("Text, CSS, or XPath"),
+      role: S.str("button/link/textbox…"),
       limit: S.num("Default 8"),
       maxCandidates: S.num("Default 60"),
-      minMatches: S.num("Error if fewer matches (default 0)"),
+      minMatches: S.num("Error if fewer (default 0)"),
       container: S.str(CONTAINER_DESC),
       settleMs: S.num(SETTLE_MS_DESC),
       tabId: TAB_ID,
@@ -366,18 +402,18 @@ const TOOLS = [
   {
     name: "browser_screenshot",
     description:
-      "Screenshot (viewport, ref/selector element, or fullPage:true). Writes to disk; inline:true also returns image.",
+      "Screenshot (viewport, ref/selector, or fullPage:true). Saves to disk; inline:true returns image.",
     inputSchema: obj({
       format: S.str("png|jpeg"),
-      quality: S.num("jpeg 0-100"),
-      ref: S.str("Element ref"),
-      selector: S.str("Element selector"),
+      quality: S.num("0-100"),
+      ref: S.str("Ref"),
+      selector: S.str("CSS"),
       fullPage: S.bool(),
-      region: S.obj("{x,y,width,height} px"),
+      region: S.obj("{x,y,width,height}"),
       scale: S.num("0.1-8"),
-      maxHeight: S.num("Default 16000"),
-      maxBytes: S.num("Default 1500000"),
-      stabilize: S.bool("Freeze animations (default true)"),
+      maxHeight: S.num("16000"),
+      maxBytes: S.num("1500000"),
+      stabilize: S.bool("Default true"),
       inline: S.bool("Default false"),
       outFile: S.str(OUT_FILE_DESC),
       tabId: TAB_ID,
@@ -392,11 +428,13 @@ const TOOLS = [
   {
     name: "browser_click",
     description:
-      "Click via CDP (one of ref, selector, or x/y). Pre-checks visibility/occlusion and verifies hit: errors mean no click happened. verified:'navigated'=navigated; 'moved'/'unknown'=could not be verified (not proof it missed)." +
+      "Click via CDP (ref, selector, role+name, or x/y). Pre-checks occlusion & verifies hit (error=no click). verified:'navigated'=navigated; 'moved'/'unknown'=could not be verified (not proof it missed)." +
       ACTIVE_DIALOG_SHORT,
     inputSchema: obj({
       ref: S.str("ref_N or ref_b123"),
       selector: S.str("CSS selector"),
+      role: ROLE_PROP,
+      name: NAME_PROP,
       x: S.num("x"),
       y: S.num("y"),
       button: S.str("left|right|middle"),
@@ -404,7 +442,7 @@ const TOOLS = [
       modifiers: { type: "array", items: { type: "string" }, description: "shift/ctrl/alt/meta" },
       force: S.bool(),
       settleMs: S.num(SETTLE_MS_DESC),
-      snapshot: S.str(SNAPSHOT_DESC),
+      snapshot: SNAP_PROP,
       tabId: TAB_ID,
     }),
     tool: "click",
@@ -412,14 +450,17 @@ const TOOLS = [
   {
     name: "browser_hover",
     description:
-      "Move mouse over target without clicking to trigger hover menus/tooltips; use browser_refresh_refs for revealed items.",
+      "Hover over target without clicking to open menus/tooltips (pass snapshot or refresh_refs for revealed items).",
     inputSchema: obj({
       ref: S.str("ref_N or ref_b123"),
       selector: S.str("CSS selector"),
-      x: S.num("Viewport x"),
-      y: S.num("Viewport y"),
-      settleMs: S.num("Default 300, max 5000"),
+      role: ROLE_PROP,
+      name: NAME_PROP,
+      x: S.num("x"),
+      y: S.num("y"),
+      settleMs: S.num(SETTLE_MS_DESC),
       force: S.bool(),
+      snapshot: SNAP_PROP,
       tabId: TAB_ID,
     }),
     tool: "hover",
@@ -427,14 +468,27 @@ const TOOLS = [
   {
     name: "browser_set",
     description:
-      "Set select/checkbox/radio/date/time/color/range/contenteditable/ARIA controls via ref or selector and verify (fires input+change; don't bypass with eval).",
+      "Set form/ARIA controls (single or batch `fields`, optional `submit`) and verify (fires input+change; don't bypass with eval).",
     inputSchema: obj({
       ref: S.str("ref_N or ref_b123"),
       selector: S.str("Unique CSS selector"),
-      value: { description: "Value (string/bool/number), YYYY-MM-DD, HH:MM, #rrggbb" },
-      values: S.arr("Multi-select full replacement", { type: "string" }),
+      role: ROLE_PROP,
+      name: NAME_PROP,
+      value: { description: "String/bool/num, YYYY-MM-DD, HH:MM, #rrggbb" },
+      values: S.arr("Multi-select replacement", { type: "string" }),
+      fields: S.arr(
+        "Batch [{ref|selector|role/name, value}]",
+        obj({
+          ref: S.str("ref"),
+          selector: S.str("CSS"),
+          role: S.str("Role"),
+          name: S.str("Name"),
+          value: {},
+        })
+      ),
+      submit: { description: "Submit ref/selector or {ref,selector,role,name}" },
       force: S.bool(),
-      snapshot: S.str(SNAPSHOT_DESC),
+      snapshot: SNAP_PROP,
       tabId: TAB_ID,
     }),
     tool: "set_value",
@@ -442,23 +496,25 @@ const TOOLS = [
   {
     name: "browser_type",
     description:
-      "Type text into text controls (clicks ref/selector first; errors if mis-aimed). For selects/checkboxes/dates use browser_set.",
+      "Type text into text controls (clicks target first; errors if mis-aimed). For selects/checkboxes/dates use browser_set.",
     inputSchema: obj({
       text: S.str(),
       ref: S.str("ref_N or ref_b…"),
       selector: S.str("Unique CSS selector"),
+      role: ROLE_PROP,
+      name: NAME_PROP,
       clear: S.bool("Clear first"),
       pressEnter: S.bool("Press Enter after"),
-      perKey: S.bool("Real key events per char (default false)"),
+      perKey: S.bool("Key events per char"),
       force: S.bool(),
-      snapshot: S.str(SNAPSHOT_DESC),
+      snapshot: SNAP_PROP,
       tabId: TAB_ID,
     }),
     tool: "type_text",
   },
   {
     name: "browser_press_key",
-    description: "Press one key (Enter/Tab/Escape/arrows/char) with optional modifiers; pass ref/selector to focus first.",
+    description: "Press one key (Enter/Tab/Escape/arrows/char) with optional modifiers; pass ref/selector to focus.",
     inputSchema: obj(
       {
         key: S.str("e.g. Enter, Escape, /, k"),
@@ -466,7 +522,7 @@ const TOOLS = [
         selector: S.str("Focus first"),
         modifiers: { type: "array", items: { type: "string" }, description: "shift/ctrl/alt/meta" },
         force: S.bool(),
-        snapshot: S.str(SNAPSHOT_DESC),
+        snapshot: SNAP_PROP,
         tabId: TAB_ID,
       },
       ["key"]
@@ -478,11 +534,12 @@ const TOOLS = [
     description: "Scroll page, or nearest scrollable container when ref/selector is given (returns movedBy/atEnd).",
     inputSchema: obj({
       direction: S.str(),
-      amount: S.num("px, default 400 (0 = scrollIntoView)"),
-      ref: S.str("Scroll container of ref"),
-      selector: S.str("Scroll container of selector"),
+      amount: S.num("px, default 400 (0=intoView)"),
+      ref: S.str("Container ref"),
+      selector: S.str("Container selector"),
       x: S.num("Default 300"),
       y: S.num("Default 300"),
+      snapshot: SNAP_PROP,
       tabId: TAB_ID,
     }),
     tool: "scroll",
@@ -490,23 +547,24 @@ const TOOLS = [
   {
     name: "browser_batch",
     description:
-      "Run multi-step actions in one call. Single criterion for splitting: only split when a later step needs to SEE earlier CONTENT to make a decision. Independent of tool kind or step count — the more steps, the more it pays (cap " +
+      "Batch steps in 1 call (cap " +
       BATCH_MAX_STEPS +
-      "). Passing an earlier VALUE uses \"{{steps[i].path}}\" (0-based, .key/[index] only). Stops on first error; resume from there.",
+      "). Single criterion to split: a step must SEE earlier content for a decision — independent of tool kind or step count (the more steps, the more it pays). Pass earlier VALUE via \"{{steps[i].path}}\". Stops on first error.",
     inputSchema: obj(
       {
         steps: S.arr(
-          `Max ${BATCH_MAX_STEPS} items {tool, args} (name/params/arguments accepted; other keys reject batch)`,
+          `Max ${BATCH_MAX_STEPS} {tool, args} (name/params/arguments ok; extra keys reject)`,
           {
             type: "object",
             properties: {
               tool: S.str("Tool name"),
-              args: S.obj('Args object; string may be "{{steps[i].path}}"'),
+              args: S.obj('Args; string may be "{{steps[i].path}}"'),
             },
             required: ["tool"],
           }
         ),
-        tabId: S.num("Default tabId for steps"),
+        compact: S.bool("Trim intermediate ok results"),
+        tabId: S.num("Default tabId"),
       },
       ["steps"]
     ),
@@ -516,12 +574,12 @@ const TOOLS = [
   {
     name: "browser_eval",
     description:
-      "Run JS expression or IIFE (() => ...)() in page (uninvoked fn throws). Single API -> browser_fetch; multi-call/projection -> eval; polling -> browser_wait_for. JSON values only; no rAF/IO in bg tab.",
+      "Run JS expression or IIFE (()=>...)() in page. Single/multi API -> fetch; structured DOM -> read_page extract; polling -> wait_for. JSON values only.",
     inputSchema: obj(
       {
         expression: S.str(),
         awaitPromise: S.bool("Default true"),
-        timeoutMs: S.num("Default 45000 (<=45000 rec, max 600000)"),
+        timeoutMs: S.num("Default 45000 (max 600000)"),
         offset: S.num("Slice start"),
         length: S.num("Slice length"),
         outFile: S.str(OUT_FILE_DESC),
@@ -539,34 +597,32 @@ const TOOLS = [
   {
     name: "browser_fetch",
     description:
-      "Same-origin fetch with session/HttpOnly cookies (prefer over eval fetch). Rejects cross-origin & cross-origin redirects (open via browser_new_tab). Returns JSON data/body or writes outFile.",
-    inputSchema: obj(
-      {
-        url: S.str("Same-origin URL or /path"),
-        method: S.str("GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS"),
-        query: S.obj("Query params"),
-        headers: S.obj("Headers"),
-        json: { description: "JSON body; excludes body" },
-        body: S.str("Raw body; excludes json"),
-        redirect: S.str("follow (blocks cross-origin)|error"),
-        maxBody: S.num("Default 50000, max 500000 (10MB w/ outFile)"),
-        timeoutMs: S.num(TIMEOUT_MS_DESC),
-        outFile: S.str(OUT_FILE_DESC),
-        append: S.bool(APPEND_DESC),
-        revealSecrets: S.bool(REVEAL_DESC),
-        tabId: TAB_ID,
-      },
-      ["url"]
-    ),
+      "Same-origin fetch (1 `url` or 1-10 `urls`) with session/HttpOnly cookies. Blocks cross-origin & cross-origin redirects. Returns data/body/results or outFile.",
+    inputSchema: obj({
+      url: S.str("Same-origin URL or /path"),
+      urls: S.arr("1-10 same-origin URLs (excludes url)", { type: "string" }),
+      method: S.str("HTTP method"),
+      query: S.obj("Query params"),
+      headers: S.obj("Headers"),
+      json: { description: "JSON body; excludes body" },
+      body: S.str("Raw body; excludes json"),
+      redirect: S.str("follow|error"),
+      maxBody: S.num("Default 50000 (10MB w/ outFile)"),
+      timeoutMs: S.num(TIMEOUT_MS_DESC),
+      outFile: S.str(OUT_FILE_DESC),
+      append: S.bool(APPEND_DESC),
+      revealSecrets: S.bool(REVEAL_DESC),
+      tabId: TAB_ID,
+    }),
     tool: "fetch_http",
     timeoutFor: waitTimeout,
-    fileField: ["data", "body"],
+    fileField: ["data", "body", "results"],
     secretGuard: true,
   },
   {
     name: "browser_cdp",
     description:
-      "Raw CDP command on taken-over tab (downloads, PDF, a11y tree, etc.; Browser.*/Target.* unavailable). Narrow params before outFile.",
+      "Raw CDP command on claimed tab (downloads, PDF, AX tree; Browser.*/Target.* unavailable). Narrow params before outFile.",
     inputSchema: obj(
       {
         method: S.str("Domain.command"),
@@ -597,16 +653,16 @@ const TOOLS = [
   },
   {
     name: "browser_network",
-    description: "Network list (method/URL/status/requestId). Start with type:'api'; bodies via browser_request_detail.",
+    description: "Network list (method/URL/status/requestId). Start with type:'api'; bodies via request_detail.",
     inputSchema: obj({
       limit: S.num("Default 50"),
       filter: S.str("URL substring"),
       type: S.str("api|document|script|image|all"),
       onlyFailed: S.bool("Failures/4xx/5xx"),
-      clear: S.bool("Mark seen (nothing deleted)"),
+      clear: S.bool("Mark seen"),
       includeSeen: S.bool("Include seen"),
-      includeExtensions: S.bool("Include chrome-extension://"),
-      bodyContains: S.str("Response body substring"),
+      includeExtensions: S.bool("Include extensions"),
+      bodyContains: S.str("Body substring"),
       tabId: TAB_ID,
     }),
     tool: "network_log",
@@ -629,35 +685,33 @@ const TOOLS = [
   {
     name: "browser_request_detail",
     description:
-      "Full request detail (headers/bodies/timing/rejected cookies). Check headersSource for Set-Cookie; outFile supports >200KB responses.",
-    inputSchema: obj(
-      {
-        requestId: S.str("From browser_network"),
-        includeBody: S.bool("Default true"),
-        maxBody: S.num("Default 20000, max 500000 (5MB w/ outFile)"),
-        headers: S.bool("Default true"),
-        outFile: S.str(OUT_FILE_DESC),
-        append: S.bool(APPEND_DESC),
-        revealSecrets: S.bool(REVEAL_DESC),
-        tabId: TAB_ID,
-      },
-      ["requestId"]
-    ),
+      "Request detail (1 `requestId` or 1-20 `requestIds`: headers/bodies/timing). Check headersSource for Set-Cookie; outFile handles >200KB.",
+    inputSchema: obj({
+      requestId: S.str("From browser_network"),
+      requestIds: S.arr("1-20 ids (excludes requestId)", { type: "string" }),
+      includeBody: S.bool("Default true"),
+      maxBody: S.num("Default 20000 (5MB w/ outFile)"),
+      headers: S.bool("Default true"),
+      outFile: S.str(OUT_FILE_DESC),
+      append: S.bool(APPEND_DESC),
+      revealSecrets: S.bool(REVEAL_DESC),
+      tabId: TAB_ID,
+    }),
     tool: "request_detail",
-    fileField: "responseBody",
+    fileField: ["responseBody", "requests"],
     secretGuard: true,
   },
   {
     name: "browser_network_wait",
     description:
-      "Wait for one matching API call; looks back 30s first (matchedBeforeCall) then waits for new ones.",
+      "Wait for matching API call; checks 30s lookback first (matchedBeforeCall) then waits.",
     inputSchema: obj({
       urlContains: S.str("URL substring"),
       method: S.str("GET/POST/…"),
       type: S.str("Default api; or all"),
       timeoutMs: S.num(TIMEOUT_MS_DESC),
-      pollMs: S.num("Poll ms, default 150"),
-      lookbackMs: S.num("Lookback ms, default 30000 (0 = after call only)"),
+      pollMs: S.num("Default 150"),
+      lookbackMs: S.num("Default 30000 (0=new only)"),
       tabId: TAB_ID,
     }),
     tool: "network_wait",
@@ -665,7 +719,7 @@ const TOOLS = [
   },
   {
     name: "browser_as_curl",
-    description: "Export a captured request as curl (check headersSource for raw Cookie; credentials redacted by default).",
+    description: "Export captured request as curl (credentials redacted by default).",
     inputSchema: obj(
       {
         requestId: S.str("From browser_network"),
@@ -678,7 +732,7 @@ const TOOLS = [
   },
   {
     name: "browser_handle_dialog",
-    description: "Pre-arm handling of the next alert/confirm/prompt/beforeunload before clicking its trigger.",
+    description: "Pre-arm next alert/confirm/prompt/beforeunload before clicking its trigger.",
     inputSchema: obj({
       accept: S.bool("true=OK, false=cancel"),
       promptText: S.str("Prompt input"),
@@ -689,14 +743,15 @@ const TOOLS = [
   {
     name: "browser_wait_for",
     description:
-      "Poll until selector, urlContains (origin+path unless query chars given), textContains, or js holds (ALL must hold). Returns jsValue & matchedText; don't code JS wait loops. Keep timeoutMs <=45000 (max 600000); timeout lists 4xx/5xx/console errors.",
+      "Poll until selector, urlContains, textContains, or js holds (ALL must hold). Returns jsValue/matchedText; timeout lists 4xx/5xx/console errors.",
     inputSchema: obj({
       selector: S.str(),
       urlContains: S.str(),
       textContains: S.str(),
-      js: S.str("JS expression (value returned as jsValue)"),
+      js: S.str("JS expression (-> jsValue)"),
       timeoutMs: S.num(TIMEOUT_MS_DESC),
       pollMs: S.num("Default 50"),
+      snapshot: SNAP_PROP,
       tabId: TAB_ID,
     }),
     tool: "wait_for",
@@ -706,18 +761,18 @@ const TOOLS = [
   {
     name: "browser_upload_file",
     description:
-      "Set local files on <input type=file> (never click file picker; hidden inputs work via selector); verifies input.files.",
+      "Set local files on <input type=file> (never click picker; hidden inputs work via selector); verifies files.",
     inputSchema: obj(
       {
         files: {
           type: "array",
           items: { type: "string" },
-          description: "Absolute local paths (~ ok)",
+          description: "Local paths (~ ok)",
         },
-        selector: S.str("File input selector"),
+        selector: S.str("CSS"),
         ref: S.str("ref_N / ref_3@f7 / ref_b123"),
-        frame: S.str("Frame id if ambiguous (e.g. f7)"),
-        confirmSensitive: S.bool("Literal true only on user consent for sensitive paths"),
+        frame: S.str("Frame id (e.g. f7)"),
+        confirmSensitive: S.bool("true only on user consent"),
         tabId: TAB_ID,
       },
       ["files"]
@@ -727,14 +782,14 @@ const TOOLS = [
   },
   {
     name: "browser_emulate",
-    description: "Emulate viewport, colorScheme, network, geolocation, or permissions on one tab (reset:true clears).",
+    description: "Emulate viewport, colorScheme, network, geolocation, or permissions on tab (reset:true clears).",
     inputSchema: obj({
       viewport: S.obj("{width,height,deviceScaleFactor?,mobile?}"),
       colorScheme: S.str("dark|light"),
-      network: S.obj("offline|slow-3g|slow-4g|fast-4g|online or {latencyMs,downloadKbps,uploadKbps}"),
+      network: S.obj("preset or {latencyMs,downloadKbps,uploadKbps}"),
       geolocation: S.obj("{latitude,longitude,accuracy?}"),
       permissions: S.obj("{grant:[],revoke:[],origin?}"),
-      reset: S.bool("Clear overrides"),
+      reset: S.bool("Clear"),
       tabId: TAB_ID,
     }),
     tool: "emulate",

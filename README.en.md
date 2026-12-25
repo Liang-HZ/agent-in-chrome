@@ -182,11 +182,11 @@ Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome 
 |---|---|
 | `browser_status` | Bridge status, which tabs this session holds, `sessionOrigin` |
 | `browser_tabs_list` | List every tab the user has open |
-| `browser_new_tab` | Open a new tab and take it over, filed into the tab group (the default choice) |
-| `browser_tab_use` | Take over a tab the user already had open |
+| `browser_new_tab` | Open a new tab and take it over, filed into the tab group (default choice); supports `waitUntil: "load" \| "domcontentloaded" \| "commit"`, `settleMs`, and inline `snapshot` |
+| `browser_tab_use` | Take over a tab the user already had open; supports inline `snapshot` to claim and read in one step |
 | `browser_set_label` | Name this session's tab group after the current task |
 | `browser_tab_group` | File held tabs into the tab group |
-| `browser_close_tab` / `browser_close_all` | Close one tab / clean up the tabs this task opened (`scope:"session"` clears the whole session ledger, `scope:"all"` is a cross-session sweep) |
+| `browser_close_tab` / `browser_close_all` | Close one tab / O(1) parallel cleanup of tabs this task opened (`scope:"session"` clears the whole session ledger, `scope:"all"` is a cross-session sweep) |
 | `browser_tab_release` | Let go: detach the debugger and hand the tab back to the user (without closing it) |
 | `browser_set_task_state` | Set the task state shown on the tab group (running / attention / failed) — the agent's only non-interrupting channel to the user |
 | `browser_cookies_export` / `_import` | Move login state to another instance; by default no plaintext is returned — it writes a `0600` file and returns only the path, and the importing side reads it via `inFile`, so plaintext enters neither context. Exporting real values is gated **per domain**: ungranted domains are refused on the spot, and you allow them in the extension popup under Preferences → credential loans, after which the agent simply retries (a standing grant expires after 30 days) |
@@ -195,9 +195,9 @@ Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome 
 
 | Tool | What it does |
 |---|---|
-| `browser_navigate` | Navigate / back / forward / reload, waiting for load |
-| `browser_read_page` | Interactive element table (with `ref_N`) + body text, through Shadow DOM and iframes; `activeDialog` reports any modal overlay in the way |
-| `browser_refresh_refs` | Refresh just the element table and ref mapping, without body text (much cheaper) |
+| `browser_navigate` | Navigate / back / forward / reload; supports `waitUntil`, `settleMs`, and inline `snapshot` |
+| `browser_read_page` | Interactive element table (with `ref_N`, including `cursor: pointer` bare-element capture) + body text, through Shadow DOM and iframes; supports zero-JS declarative `extract` (`<= 8,000 B`, auto-redacted), `snapshot` alias, and `activeDialog` modal detection |
+| `browser_refresh_refs` | Refresh just the element table and ref mapping, without body text (supports `snapshot` alias) |
 | `browser_find` | Find elements via Chrome's whole-page search (text / CSS / XPath, through iframes and shadow DOM, no element-count ceiling) |
 | `browser_screenshot` | Viewport / full page / single element; writes to disk and returns metadata by default |
 
@@ -205,28 +205,28 @@ Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome 
 
 | Tool | What it does |
 |---|---|
-| `browser_click` / `browser_hover` | Click / hover; verifies the target is hittable before, and that it was hit after |
-| `browser_set` | Set a form control's value (select / checkbox / radio / date / range) and read it back to confirm. It only takes the `ref_b…` handles from `browser_find`; `read_page`'s `ref_N` goes to `browser_click` / `browser_type` |
-| `browser_type` / `browser_press_key` | Type text / press keys |
-| `browser_scroll` | Scroll |
+| `browser_click` / `browser_hover` | Click / hover via `ref`, `selector`, exact `{ role, name }`, or `x/y` with pre/post hit checks; `click` returns causal `openedTabs`, and both support inline `snapshot: "compact"` (`<= 8,500 B`) |
+| `browser_set` | Set form/ARIA controls (select / checkbox / radio / date / range / etc.) via `ref_N`, `ref_b…`, `selector`, or `{ role, name }`, or batch `fields` + `submit`; secrets are masked in both return & trace |
+| `browser_type` / `browser_press_key` | Type text / press keys (`type` supports `{ role, name }` and inline `snapshot`) |
+| `browser_scroll` | Scroll (supports inline `snapshot`) |
 | `browser_emulate` | Viewport / dark mode / throttling / geolocation emulation: reads back whether the viewport really took (mobile on a page without a viewport meta falls back to 980), geolocation also grants the origin's permission, `reset:true` undoes it all |
-| `browser_batch` | Run a sequence of actions, stopping at the first failure and reporting which step broke |
+| `browser_batch` | Run a sequence of actions, stopping at the first failure and reporting which step broke; `compact: true` trims intermediate ok results while keeping full placeholder resolution |
 | `browser_upload_file` | Put a local file into an `<input type=file>` (hidden, shadow, and in-iframe inputs all work) |
 
 **Data and network**
 
 | Tool | What it does |
 |---|---|
-| `browser_eval` | Evaluate in-page to extract data; results aren't truncated and can go to `outFile` |
-| `browser_fetch` | Same-origin HTTP fetch in the tab context (carries `HttpOnly` cookies, supports `outFile`) |
+| `browser_eval` | Evaluate in-page to extract data (accepts `fn` / `function` aliases); results aren't truncated and can go to `outFile` |
+| `browser_fetch` | Same-origin HTTP fetch in the tab context (single `url` or 1–10 concurrent `urls`, carries `HttpOnly` cookies, supports `outFile`) |
 | `browser_cdp` | Raw CDP passthrough (escape hatch) |
 | `browser_console` | Console output and page exceptions |
 | `browser_network` | Request list (`type:"api"` filter, `bodyContains` searches response bodies directly) |
-| `browser_request_detail` | Raw headers (including `Set-Cookie` and rejection reasons) / request body / response body / timing / initiator stack |
+| `browser_request_detail` | Raw headers (including `Set-Cookie` and rejection reasons) / request body / response body / timing / initiator stack; supports single `requestId` or batch 1–20 `requestIds` |
 | `browser_network_wait` | Wait for this particular call to a given endpoint and return its result |
 | `browser_websocket` | WebSocket connections and the messages over them |
 | `browser_as_curl` | Export as curl for replay (using the raw request headers from the network layer, including the cookies actually sent) |
-| `browser_wait_for` / `browser_handle_dialog` / `browser_trace` | Wait for a condition / pre-decide how to handle the next dialog / review the audit trail |
+| `browser_wait_for` / `browser_handle_dialog` / `browser_trace` | Wait for a condition (up-front CSS syntax check, inline `snapshot`) / pre-decide how to handle the next dialog / review the audit trail |
 
 </details>
 

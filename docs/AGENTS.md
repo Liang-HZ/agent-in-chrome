@@ -117,3 +117,10 @@ args = ["<RUNTIME>/server.mjs"]
 **其他 MCP 客户端**：任意 stdio 配置指向 `node <RUNTIME>/server.mjs` 即可；不想依赖固定安装路径的话，命令也可以用 `npx -y stagefinch serve`。
 
 不想手抄的话，让安装器把本机的精确配置吐出来：`npx stagefinch check --print-config=json|toml|claude-cli`（`json` 是默认值，可省略 `=json`；`toml` 给 Codex 那种 `[mcp_servers.*]` 形状；`claude-cli` 直接给一条 `claude mcp add` 命令）。stdout 只有配置本身，可以直接喂 `jq`，也可以让 agent 照着改写成那家客户端自己的 schema——这条路径一个字节都不写盘。
+
+## 推荐调用习惯（与 `skills/stagefinch/SKILL.md` 一致）
+
+- **开页即读**：`browser_new_tab({ url, label, waitUntil: "domcontentloaded", snapshot: "compact" })`（需等全部子资源再省去 `waitUntil`）。
+- **少查 `ref`、一步完成**：已知精确角色与文案时，在 `click` / `type` / `set` / `hover` 直接传 `{ role, name }`；多字段表单优先用 `browser_set({ fields, submit, snapshot: "compact" })`（敏感字段自动打码）；`hover` / `scroll` / `wait_for` / `tab_use` 也支持内联 `snapshot: "compact"`（`<= 8,500 B` 预算）。
+- **零 JS 抓列表与并发接口**：结构化提取用 `browser_read_page({ extract })`（`<= 8,000 B`、自动脱敏）；多接口同源请求用 `browser_fetch({ urls })`（1–10 个）；多条抓包详情用 `browser_request_detail({ requestIds })`（1–20 个）。
+- **批处理与新页接管**：多步固定动作走 `browser_batch({ compact: true, steps })`（保留占位符引用并裁剪中间冗余输出）；点击打开新标签页后直接读 `click.openedTabs[0].tabId` 并 `browser_tab_use({ tabId, snapshot: "compact" })`。

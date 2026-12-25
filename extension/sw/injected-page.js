@@ -196,13 +196,32 @@ function pageAgent(op, arg) {
     return null;
   };
 
-  const walk = (root, visit, budget) => {
+  const isSvgEl = (el) =>
+    (typeof SVGElement !== "undefined" && el instanceof SVGElement) ||
+    String((el && el.namespaceURI) || "") === "http://www.w3.org/2000/svg";
+
+  const isPrunableHiddenSubtree = (el) => {
+    if (!el) return false;
+    if (el.hidden === true) return true;
+    const tag = el.tagName;
+    if (tag === "BODY" || tag === "HTML" || isSvgEl(el)) return false;
+    const op = el.offsetParent;
+    if (op === null || (op === undefined && !el.namespaceURI)) {
+      if (styleOf(el).display === "none") return true;
+    }
+    return false;
+  };
+
+  const walk = (root, visit, budget, pruneHidden = false) => {
     const doc = root.ownerDocument || document;
     let w = null;
     try {
       w = doc.createTreeWalker(root, 1 , {
-        acceptNode: (el) =>
-          SKIP_SUBTREE.has(el.tagName) || el.id === "__aic_cursor__" ? 2  : 1 ,
+        acceptNode: (el) => {
+          if (SKIP_SUBTREE.has(el.tagName) || el.id === "__aic_cursor__") return 2 ;
+          if (pruneHidden && isPrunableHiddenSubtree(el)) return 2 ;
+          return 1 ;
+        },
       });
     } catch {
       w = null;
@@ -214,16 +233,32 @@ function pageAgent(op, arg) {
       } catch {
         return;
       }
+      const skippedRoots = pruneHidden ? [] : null;
       for (let i = 0; i < list.length; i++) {
         if (budget.stop) return;
+        const node = list[i];
+        if (node.id === "__aic_cursor__" || SKIP_SUBTREE.has(node.tagName)) continue;
+        if (skippedRoots && skippedRoots.length) {
+          let underSkipped = false;
+          for (let si = skippedRoots.length - 1; si >= 0; si--) {
+            if (skippedRoots[si].contains && skippedRoots[si].contains(node)) {
+              underSkipped = true;
+              break;
+            }
+          }
+          if (underSkipped) continue;
+        }
+        if (pruneHidden && isPrunableHiddenSubtree(node)) {
+          skippedRoots.push(node);
+          continue;
+        }
         if (++budget.n > budget.max) {
           budget.stop = true;
           return;
         }
-        if (list[i].id === "__aic_cursor__") continue;
-        visit(list[i]);
-        const sr = shadowOf(list[i]);
-        if (sr) walk(sr, visit, budget);
+        visit(node);
+        const sr = shadowOf(node);
+        if (sr) walk(sr, visit, budget, pruneHidden);
       }
       return;
     }
@@ -236,7 +271,7 @@ function pageAgent(op, arg) {
       }
       visit(el);
       const sr = shadowOf(el);
-      if (sr) walk(sr, visit, budget);
+      if (sr) walk(sr, visit, budget, pruneHidden);
     }
   };
 
@@ -443,6 +478,30 @@ function pageAgent(op, arg) {
       }
       n = p;
     }
+    return false;
+  };
+
+  const sameControl = (target, node) => {
+    if (!target || !node) return false;
+    if (inside(target, node)) return true;
+    try {
+      const lbl = node.closest && node.closest("label");
+      if (lbl) {
+        if (lbl.control === target) return true;
+        const forId = lbl.htmlFor || (lbl.getAttribute && lbl.getAttribute("for"));
+        if (forId && target.id && String(forId) === String(target.id)) return true;
+        if (!forId && !lbl.control && inside(lbl, target)) {
+          const firstCtrl = lbl.querySelector && lbl.querySelector('button,input:not([type="hidden" i]),select,textarea');
+          if (firstCtrl === target) return true;
+        }
+      }
+      if (target.labels && target.labels.length) {
+        for (let i = 0; i < target.labels.length; i++) {
+          const l = target.labels[i];
+          if (l && (l === node || inside(l, node))) return true;
+        }
+      }
+    } catch {}
     return false;
   };
 
@@ -703,7 +762,7 @@ function pageAgent(op, arg) {
       if (px < 0 || py < 0 || px >= vw || py >= vh) continue;
       const hit = deepHit(document, px, py);
       if (hit) sawAny = true;
-      if (hit && inside(el, hit)) {
+      if (hit && sameControl(el, hit)) {
         return { ok: true, x: Math.round(px), y: Math.round(py), scrolled, hit: desc(hit) };
       }
       if (blocker === undefined) blocker = hit || null;
@@ -717,10 +776,21 @@ function pageAgent(op, arg) {
         ...note,
       };
     }
+    let transientBusy = false;
+    if (blocker) {
+      try {
+        const busyEl = blocker.closest && blocker.closest('[aria-busy="true"], [role="progressbar"]');
+        if (busyEl) {
+          const bs = styleOf(busyEl);
+          transientBusy = bs.display !== "none" && bs.visibility !== "hidden" && String(bs.opacity) !== "0";
+        }
+      } catch {}
+    }
     return {
       code: "occluded",
       msg: blocker ? `被 ${desc(blocker)} 挡住` : sawAny ? "命中的是别的元素" : "该位置命中不到任何元素（可能整块区域被裁掉了）",
       blockerClass: blocker ? String((blocker.getAttribute && blocker.getAttribute("class")) || blocker.className || "") : "",
+      transientBusy,
       scrolled,
     };
   };
@@ -817,8 +887,13 @@ function pageAgent(op, arg) {
     if (!w) {
       w = W.__aicWitness = { armed: false, onTarget: [], elsewhere: [], el: null, fn: null };
       const global = (e) => {
-        if (!w.armed || w.elsewhere.length >= 8) return;
+        if (!w.armed) return;
         if (!e || !e.target) return;
+        if (w.el && sameControl(w.el, e.target)) {
+          if (w.onTarget.length < 8 && !inside(w.el, e.target)) w.onTarget.push(e.type);
+          return;
+        }
+        if (w.elsewhere.length >= 8) return;
         try {
           w.elsewhere.push({ type: e.type, what: desc(e.target) });
         } catch {}
@@ -940,7 +1015,14 @@ function pageAgent(op, arg) {
     const res = actionable(el, !!A.force);
     const rb = box(el);
     const nowBox = [Math.round(rb.x), Math.round(rb.y), Math.round(rb.w), Math.round(rb.h)];
-    if (!res.ok) return { error: failMsg(A.ref, el, res), code: res.code, blockerClass: res.blockerClass || "", box: nowBox };
+    if (!res.ok)
+      return {
+        error: failMsg(A.ref, el, res),
+        code: res.code,
+        blockerClass: res.blockerClass || "",
+        transientBusy: !!res.transientBusy,
+        box: nowBox,
+      };
 
     const chain = frameChain(res.x, res.y, !A.force);
     if (chain.blocked) {
@@ -972,7 +1054,309 @@ function pageAgent(op, arg) {
     };
   }
 
+  const SEL =
+    'a[href], area[href], button, input:not([type="hidden" i]), select, textarea, summary, [role], [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false" i])';
+  const TRUE_INTERACTIVE_SEL =
+    'a[href], area[href], button, input:not([type="hidden" i]), select, textarea, summary, [onclick], [contenteditable]:not([contenteditable="false" i])';
+  const CURSOR_WRAPPER_TAGS = new Set([
+    "HTML", "BODY", "MAIN", "SECTION", "ARTICLE", "NAV", "ASIDE", "HEADER", "FOOTER",
+    "UL", "OL", "TABLE", "TBODY", "THEAD", "TFOOT", "TR", "FORM", "FIELDSET",
+  ]);
+  const NONINTERACTIVE_ROLES = {
+    presentation: 1, none: 1, list: 1, listitem: 1, group: 1, region: 1, main: 1, img: 1,
+    banner: 1, contentinfo: 1, navigation: 1, article: 1, complementary: 1, separator: 1,
+    paragraph: 1, figure: 1, definition: 1, term: 1, note: 1, document: 1, generic: 1,
+  };
+  const isContainerWrapper = (el) => {
+    try {
+      const cs = styleOf(el);
+      const scrollable =
+        ((cs.overflowY === "auto" || cs.overflowY === "scroll") && el.scrollHeight > el.clientHeight + 2) ||
+        ((cs.overflowX === "auto" || cs.overflowX === "scroll") && el.scrollWidth > el.clientWidth + 2);
+      if (scrollable) return true;
+      if (el.querySelector && el.querySelector(TRUE_INTERACTIVE_SEL)) return true;
+    } catch {}
+    return false;
+  };
+  const childCountOf = (el) => {
+    if (typeof el.childElementCount === "number") return el.childElementCount;
+    if (el.children && typeof el.children.length === "number") return el.children.length;
+    if (el._children && typeof el._children.length === "number") return el._children.length;
+    return 0;
+  };
+  const classifyInteractiveEl = (el, cursorBudget, allowExplicitRole = "") => {
+    const tag = el.tagName;
+    if (tag === "IFRAME" || tag === "FRAME") return null;
+    if (tag === "INPUT" && String(el.type || "").toLowerCase() === "hidden") return null;
+    let m = false;
+    try {
+      m = !!(el.matches && el.matches(SEL));
+    } catch {
+      m = false;
+    }
+    if (m) {
+      const b = box(el);
+      if (!isVisibleEl(el, b)) return null;
+      const role = roleOf(el);
+      const roleLow = String(role).toLowerCase();
+      if (NONINTERACTIVE_ROLES[roleLow] && (!allowExplicitRole || roleLow !== allowExplicitRole)) {
+        let isTrueCtrl = false;
+        try {
+          isTrueCtrl = !!(el.matches && el.matches(TRUE_INTERACTIVE_SEL));
+        } catch {}
+        if (!isTrueCtrl) {
+          const rawTab = el.getAttribute && el.getAttribute("tabindex");
+          const focusable = rawTab !== null && rawTab !== undefined && String(rawTab).trim() !== "-1";
+          if (role !== "generic" || !focusable || isContainerWrapper(el)) return null;
+        }
+      }
+      return { b, role, name: accName(el) };
+    }
+    if (!cursorBudget || cursorBudget.n >= 600) return null;
+    if (el.hidden === true || isSvgEl(el) || CURSOR_WRAPPER_TAGS.has(tag)) return null;
+    const kids = childCountOf(el);
+    if (kids > 12) return null;
+    cursorBudget.n++;
+    if (styleOf(el).cursor !== "pointer") return null;
+    const p = parentOf(el);
+    if (p && styleOf(p).cursor === "pointer") return null;
+    const b = box(el);
+    if (!isVisibleEl(el, b)) return null;
+    if (tag === "LABEL") {
+      let ctl = el.control || null;
+      if (!ctl) {
+        const forId = el.htmlFor || (el.getAttribute && el.getAttribute("for"));
+        if (forId && document.getElementById) ctl = document.getElementById(forId);
+      }
+      if (ctl && isVisibleEl(ctl)) return null;
+    }
+    const nm = String(accName(el) || "").trim();
+    if (!nm || nm.length > 120) return null;
+    if (kids > 0 && el.querySelectorAll) {
+      let sub = [];
+      try {
+        sub = el.querySelectorAll(SEL);
+      } catch {}
+      for (let i = 0; i < sub.length; i++) {
+        const d = sub[i];
+        if (!isVisibleEl(d)) continue;
+        const dRole = String(roleOf(d)).toLowerCase();
+        let dTrue = false;
+        try {
+          dTrue = !!(d.matches && d.matches(TRUE_INTERACTIVE_SEL));
+        } catch {}
+        const dRawTab = d.getAttribute && d.getAttribute("tabindex");
+        const dFocusable = dRawTab !== null && dRawTab !== undefined && String(dRawTab).trim() !== "-1";
+        if (dTrue || !NONINTERACTIVE_ROLES[dRole] || (dRole === "generic" && dFocusable && !isContainerWrapper(d))) {
+          return null;
+        }
+      }
+    }
+    let explicitRole = "";
+    try {
+      const r = el.getAttribute && el.getAttribute("role");
+      if (r) explicitRole = String(r).trim().toLowerCase().split(/\s+/)[0];
+    } catch {}
+    return { b, role: explicitRole || "button", name: nm };
+  };
+
+  const hasAnyFrames = () => {
+    try {
+      if (document.querySelector("iframe,frame")) return true;
+    } catch {}
+    return false;
+  };
+
+  const queryShadowRoots = (root, sel, sink, bud) => {
+    walk(
+      root,
+      (el) => {
+        const sr = shadowOf(el);
+        if (!sr) return;
+        try {
+          const hits = sr.querySelectorAll(sel);
+          for (let i = 0; i < hits.length; i++) sink.push(hits[i]);
+        } catch {}
+        queryShadowRoots(sr, sel, sink, bud);
+      },
+      bud,
+      false
+    );
+  };
+
+  if (op === "locateBatch") {
+    const reqItems = Array.isArray(A.items) ? A.items : [];
+    const framesExist = hasAnyFrames();
+    const normWS = (s) => String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+    let interactiveList = null;
+    const getInteractiveList = () => {
+      if (interactiveList) return interactiveList;
+      interactiveList = [];
+      const locBudget = { n: 0, max: 30000, stop: false };
+      const curBudget = { n: 0 };
+      walk(
+        document,
+        (el) => {
+          const info = classifyInteractiveEl(el, curBudget, "");
+          if (!info) return;
+          interactiveList.push({
+            el,
+            role: String(info.role || "").toLowerCase(),
+            name: normWS(info.name),
+            b: info.b,
+          });
+        },
+        locBudget,
+        true
+      );
+      return interactiveList;
+    };
+
+    const out = [];
+    for (let i = 0; i < reqItems.length; i++) {
+      const it = reqItems[i] || {};
+      if (it.kind === "ref") {
+        const el = (W.__aicRefs || [])[Number(it.idx) - 1];
+        if (!el || el.isConnected === false) {
+          out.push({ ok: false });
+          continue;
+        }
+        try {
+          el.setAttribute(String(it.attr), "");
+          out.push({ ok: true, ref: `ref_${it.idx}`, idx: Number(it.idx), attr: it.attr });
+        } catch {
+          out.push({ ok: false });
+        }
+        continue;
+      }
+      if (it.kind === "selector") {
+        const sel = String(it.selector || "").trim();
+        let list = null;
+        try {
+          list = document.querySelectorAll(sel);
+        } catch {
+          out.push({ ok: false });
+          continue;
+        }
+        const all = Array.prototype.slice.call(list || []);
+        if (!all.length) {
+          const bud = { n: 0, max: 30000, stop: false };
+          queryShadowRoots(document, sel, all, bud);
+        }
+        if (!all.length) {
+          out.push({ ok: false, hasFrames: framesExist });
+          continue;
+        }
+        const visible = [];
+        for (let k = 0; k < all.length; k++) {
+          try {
+            if (all[k].hidden !== true && isVisibleEl(all[k])) visible.push(all[k]);
+          } catch {}
+        }
+        if (visible.length > 1 || (visible.length === 0 && all.length > 1) || framesExist) {
+          out.push({ ok: false });
+          continue;
+        }
+        const picked = visible[0] || all[0];
+        const idx = slotFor(picked);
+        try {
+          picked.setAttribute(String(it.attr), "");
+          out.push({ ok: true, ref: `ref_${idx}`, idx, attr: it.attr });
+        } catch {
+          out.push({ ok: false });
+        }
+        continue;
+      }
+      if (it.kind === "roleName") {
+        if (framesExist) {
+          out.push({ ok: false });
+          continue;
+        }
+        const wantRole = it.role ? normWS(it.role).toLowerCase() : "";
+        const wantName = it.name !== undefined && it.name !== null ? normWS(it.name) : "";
+        if (wantRole && NONINTERACTIVE_ROLES[wantRole]) {
+          out.push({ ok: false });
+          continue;
+        }
+        const pool = getInteractiveList();
+        let hitEl = null;
+        let hits = 0;
+        for (let k = 0; k < pool.length; k++) {
+          const cand = pool[k];
+          if (wantRole && cand.role !== wantRole) continue;
+          if (wantName && cand.name !== wantName) continue;
+          hits++;
+          if (hits === 1) hitEl = cand.el;
+          else break;
+        }
+        if (hits !== 1 || !hitEl) {
+          out.push({ ok: false });
+          continue;
+        }
+        const idx = slotFor(hitEl);
+        try {
+          hitEl.setAttribute(String(it.attr), "");
+          out.push({ ok: true, ref: `ref_${idx}`, idx, attr: it.attr });
+        } catch {
+          out.push({ ok: false });
+        }
+        continue;
+      }
+      out.push({ ok: false });
+    }
+    return { ok: true, hasFrames: framesExist, items: out };
+  }
+
   if (op === "locate") {
+    if (A && A.byRoleName) {
+      const normWS = (s) => String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+      const wantRole = A.role ? normWS(A.role).toLowerCase() : "";
+      const wantName = A.name !== undefined && A.name !== null ? normWS(A.name) : "";
+      const allowExplicit =
+        wantRole && wantRole !== "generic" && wantRole !== "none" && wantRole !== "presentation" ? wantRole : "";
+      const locBudget = { n: 0, max: 30000, stop: false };
+      const curBudget = { n: 0 };
+      const matches = [];
+      let totalMatched = 0;
+      walk(
+        document,
+        (el) => {
+          const info = classifyInteractiveEl(el, curBudget, allowExplicit);
+          if (!info) return;
+          const rLow = String(info.role || "").toLowerCase();
+          if (wantRole && rLow !== wantRole) return;
+          const nm = normWS(info.name);
+          if (wantName && nm !== wantName) return;
+          totalMatched++;
+          if (matches.length < 6) {
+            matches.push({
+              idx: slotFor(el),
+              role: rLow,
+              name: nm,
+              x: Math.round(info.b.x + info.b.w / 2),
+              y: Math.round(info.b.y + info.b.h / 2),
+              w: Math.round(info.b.w),
+              h: Math.round(info.b.h),
+              what: desc(el),
+            });
+          }
+        },
+        locBudget,
+        true
+      );
+      const chain = frameChain(0, 0, false);
+      return {
+        ok: totalMatched > 0,
+        totalMatched,
+        matches,
+        isTop: !W.top || W === W.top,
+        offset: { x: chain.ox, y: chain.oy, exact: chain.exact },
+        hiddenFrame: chain.hiddenFrame,
+        url: location.href,
+        hasFrames: hasAnyFrames(),
+      };
+    }
+
     const sel = String(A.selector || "");
     let list = null;
     try {
@@ -986,21 +1370,13 @@ function pageAgent(op, arg) {
     const all = Array.prototype.slice.call(list || []);
     if (!all.length) {
       const bud = { n: 0, max: 30000, stop: false };
-      walk(
-        document,
-        (el) => {
-          try {
-            if (el.matches && el.matches(sel)) all.push(el);
-          } catch {}
-        },
-        bud
-      );
+      queryShadowRoots(document, sel, all, bud);
     }
-    if (!all.length) return { notFound: true, url: location.href, count: 0 };
+    if (!all.length) return { notFound: true, url: location.href, count: 0, hasFrames: hasAnyFrames() };
     const visible = [];
     for (const el of all) {
       try {
-        if (isVisibleEl(el)) visible.push(el);
+        if (el.hidden !== true && isVisibleEl(el)) visible.push(el);
       } catch {}
     }
     const picked = visible[0] || all[0];
@@ -1011,6 +1387,416 @@ function pageAgent(op, arg) {
       visibleCount: visible.length,
       what: desc(picked),
       url: location.href,
+      hasFrames: hasAnyFrames(),
+    };
+  }
+
+  if (op === "focusoverlay") {
+    const el = (W.__aicRefs || [])[Number(A.idx) - 1];
+    if (!el || el.isConnected === false) return { ok: false };
+    if (disabledOf(el)) return { ok: false };
+    const tag = String(el.tagName || "").toLowerCase();
+    const type = String(el.type || "").toLowerCase();
+    let isEditable = false;
+    if (tag === "textarea") isEditable = true;
+    else if (tag === "input") {
+      isEditable = !["button", "submit", "reset", "checkbox", "radio", "file", "hidden", "image"].includes(type);
+    } else {
+      const ce = el.getAttribute && el.getAttribute("contenteditable");
+      isEditable = ce !== null && ce !== undefined && String(ce).toLowerCase() !== "false";
+    }
+    if (!isEditable) return { ok: false };
+    const b = box(el);
+    if (!isVisibleEl(el, b)) return { ok: false };
+    const vw = W.innerWidth || 0;
+    const vh = W.innerHeight || 0;
+    const cx = Math.round(b.x + b.w / 2);
+    const cy = Math.round(b.y + b.h / 2);
+    if (cx < 0 || cy < 0 || (vw > 0 && cx >= vw) || (vh > 0 && cy >= vh)) return { ok: false };
+    const hit = deepHit(document, cx, cy);
+    if (!hit || sameControl(el, hit)) return { ok: false };
+    const hitTag = String(hit.tagName || "").toUpperCase();
+    if (["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA"].includes(hitTag)) return { ok: false };
+    const hitCe = hit.getAttribute && hit.getAttribute("contenteditable");
+    if (hitCe !== null && hitCe !== undefined && String(hitCe).toLowerCase() !== "false") return { ok: false };
+    const hitTabAttr = hit.getAttribute && hit.getAttribute("tabindex");
+    if ((typeof hit.tabIndex === "number" && hit.tabIndex >= 0) || (hitTabAttr !== null && hitTabAttr !== undefined && Number(hitTabAttr) >= 0)) {
+      return { ok: false };
+    }
+    const hitRole = String((hit.getAttribute && hit.getAttribute("role")) || "").trim().toLowerCase();
+    if (hitRole && ["button", "link", "checkbox", "radio", "switch", "combobox", "listbox", "menuitem", "tab", "dialog", "alertdialog"].includes(hitRole)) {
+      return { ok: false };
+    }
+    const hb = box(hit);
+    if (vw > 0 && vh > 0 && hb.w * hb.h >= vw * vh * 0.6) return { ok: false };
+    let sharedAnc = null;
+    let cur = parentOf(el);
+    for (let hop = 1; hop <= 3 && cur && cur.nodeType === 1; hop++) {
+      const cTag = String(cur.tagName || "").toUpperCase();
+      if (cTag === "BODY" || cTag === "HTML") break;
+      if (inside(cur, hit)) {
+        sharedAnc = cur;
+        break;
+      }
+      cur = parentOf(cur);
+    }
+    if (!sharedAnc) return { ok: false };
+    const ab = box(sharedAnc);
+    if (vw > 0 && vh > 0 && ab.w * ab.h >= vw * vh * 0.6) return { ok: false };
+    for (let n = hit, g = 0; n && n !== sharedAnc && g < 8; n = parentOf(n), g++) {
+      const cs = styleOf(n);
+      if (cs.position === "fixed") return { ok: false };
+      if (n.getAttribute && n.getAttribute("aria-modal") === "true") return { ok: false };
+    }
+    if (styleOf(sharedAnc).position === "fixed") return { ok: false };
+    let controls = [];
+    try {
+      controls = sharedAnc.querySelectorAll(
+        'input:not([type="hidden" i]),textarea,select,button,a[href],[contenteditable]:not([contenteditable="false" i])'
+      );
+    } catch {
+      return { ok: false };
+    }
+    if (controls.length !== 1 || controls[0] !== el) return { ok: false };
+    try {
+      if (typeof el.focus === "function") el.focus();
+    } catch {}
+    let active = document.activeElement;
+    for (let g = 0; g < 16 && active && shadowOf(active) && shadowOf(active).activeElement; g++) {
+      active = shadowOf(active).activeElement;
+    }
+    if (active !== el) return { ok: false };
+    return {
+      ok: true,
+      x: cx,
+      y: cy,
+      tag,
+      name: accName(el).slice(0, 60),
+    };
+  }
+
+  if (op === "extract") {
+    const utf8Len = (str) => {
+      const s = String(str == null ? "" : str);
+      if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(s).length;
+      let n = 0;
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c < 0x80) n += 1;
+        else if (c < 0x800) n += 2;
+        else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+          const c2 = s.charCodeAt(i + 1);
+          if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+            n += 4;
+            i++;
+          } else n += 3;
+        } else n += 3;
+      }
+      return n;
+    };
+    const sliceSafe = (s, maxChars) => {
+      let end = Math.max(0, Math.min(s.length, Math.floor(maxChars)));
+      if (end > 0 && end < s.length) {
+        const c = s.charCodeAt(end - 1);
+        if (c >= 0xd800 && c <= 0xdbff) end--;
+      }
+      return s.slice(0, end);
+    };
+    const fieldsObj = A.fields;
+    if (!fieldsObj || typeof fieldsObj !== "object" || Array.isArray(fieldsObj)) {
+      return { badExtract: true, error: "extract.fields 必须是非空对象。" };
+    }
+    const fieldKeys = Object.keys(fieldsObj);
+    if (fieldKeys.length < 1 || fieldKeys.length > 30) {
+      return { badExtract: true, error: `extract.fields 字段数须在 1..30 之间，收到 ${fieldKeys.length} 个。` };
+    }
+    const limRaw = A.limit === undefined || A.limit === null ? 50 : Number(A.limit);
+    if (!Number.isFinite(limRaw) || limRaw < 1 || limRaw > 200) {
+      return { badExtract: true, error: `extract.limit 必须在 1..200 之间，收到 ${JSON.stringify(A.limit)}。` };
+    }
+    const limit = Math.trunc(limRaw);
+    const budgetBytes = Math.max(512, Math.min(8000, Number(A.budgetBytes) || 8000));
+    const rootSel = typeof A.root === "string" ? A.root.trim() : "";
+    if (rootSel) {
+      try {
+        document.querySelector(rootSel);
+      } catch (e) {
+        return {
+          badSelector: true,
+          error: `extract.root ${JSON.stringify(rootSel)} 不是合法的 CSS 选择器：${String((e && e.message) || e)}`,
+        };
+      }
+    }
+    const parsedFields = [];
+    for (let i = 0; i < fieldKeys.length; i++) {
+      const key = fieldKeys[i];
+      const rawSpec = String(fieldsObj[key] == null ? "" : fieldsObj[key]).trim();
+      if (!rawSpec) {
+        return { badExtract: true, error: `extract.fields[${JSON.stringify(key)}] 不能为空。` };
+      }
+      let subSel = rawSpec;
+      let kind = "text";
+      let attrName = "";
+      const m = /^(.*?)@(text|href|value|attr:([A-Za-z_][A-Za-z0-9_.:-]*))$/.exec(rawSpec);
+      if (m) {
+        subSel = m[1].trim();
+        if (m[3]) {
+          kind = "attr";
+          attrName = m[3];
+        } else {
+          kind = m[2];
+        }
+      }
+      if (subSel) {
+        try {
+          document.querySelector(subSel);
+        } catch (e) {
+          return {
+            badSelector: true,
+            error: `extract.fields[${JSON.stringify(key)}] 的选择器 ${JSON.stringify(subSel)} 不是合法的 CSS 选择器：${String((e && e.message) || e)}`,
+          };
+        }
+      }
+      parsedFields.push({ key, subSel, kind, attrName });
+    }
+
+    const extContainerSel = typeof A.container === "string" && A.container.trim() ? A.container.trim() : "";
+    let extScope = document;
+    let extContainerMatched = false;
+    let extContainerInvalid = false;
+    if (extContainerSel) {
+      try {
+        const hit = document.querySelector(extContainerSel);
+        if (hit) {
+          extScope = hit;
+          extContainerMatched = true;
+        }
+      } catch {
+        extContainerInvalid = true;
+      }
+    }
+    const chain = frameChain(0, 0, false);
+    const isTopFrame = !W.top || W === W.top;
+    if (extContainerInvalid) {
+      return {
+        url: location.href,
+        title: document.title,
+        isTop: isTopFrame,
+        hiddenFrame: chain.hiddenFrame,
+        containerInvalid: true,
+        rows: [],
+        count: 0,
+        totalMatched: 0,
+      };
+    }
+    if (extContainerSel && !extContainerMatched) {
+      return {
+        url: location.href,
+        title: document.title,
+        isTop: isTopFrame,
+        hiddenFrame: chain.hiddenFrame,
+        containerMatched: false,
+        rows: [],
+        count: 0,
+        totalMatched: 0,
+      };
+    }
+
+    const queryOneDeep = (scope, sel) => {
+      if (!sel) return scope === document ? document.body || document.documentElement : scope;
+      try {
+        const direct = scope.querySelector(sel);
+        if (direct) return direct;
+      } catch {}
+      let found = null;
+      const bud = { n: 0, max: 30000, stop: false };
+      const searchSr = (r) => {
+        if (found) return;
+        const sr0 = r.nodeType === 1 ? shadowOf(r) : null;
+        if (sr0) {
+          try {
+            const h0 = sr0.querySelector(sel);
+            if (h0) {
+              found = h0;
+              bud.stop = true;
+              return;
+            }
+          } catch {}
+          walk(
+            sr0,
+            (el) => {
+              if (found) return;
+              const sr = shadowOf(el);
+              if (!sr) return;
+              try {
+                const h = sr.querySelector(sel);
+                if (h) {
+                  found = h;
+                  bud.stop = true;
+                }
+              } catch {}
+            },
+            bud,
+            false
+          );
+          if (found) return;
+        }
+        walk(
+          r,
+          (el) => {
+            if (found) return;
+            const sr = shadowOf(el);
+            if (!sr) return;
+            try {
+              const h = sr.querySelector(sel);
+              if (h) {
+                found = h;
+                bud.stop = true;
+              }
+            } catch {}
+          },
+          bud,
+          false
+        );
+      };
+      searchSr(scope);
+      return found;
+    };
+
+    const queryAllDeep = (scope, sel) => {
+      const out = [];
+      const seenEls = typeof Set === "function" ? new Set() : null;
+      const visitMatch = (el) => {
+        if (!el) return;
+        let hit = false;
+        try {
+          hit = !!(el.matches && el.matches(sel));
+        } catch {}
+        if (!hit) return;
+        if (seenEls) {
+          if (seenEls.has(el)) return;
+          seenEls.add(el);
+        }
+        out.push(el);
+      };
+      const bud = { n: 0, max: 30000, stop: false };
+      if (scope && scope.nodeType === 1) {
+        const sr0 = shadowOf(scope);
+        if (sr0) walk(sr0, visitMatch, bud, false);
+      }
+      walk(scope, visitMatch, bud, false);
+      return out;
+    };
+
+    const isHiddenInputEl = (el) => {
+      if (!el) return false;
+      if (el.tagName === "INPUT" && String(el.type || (el.getAttribute && el.getAttribute("type")) || "").toLowerCase() === "hidden") {
+        return true;
+      }
+      try {
+        if (el.matches && el.matches('input[type="hidden" i]')) return true;
+      } catch {}
+      return false;
+    };
+
+    const scrubbedTxt = (el) => {
+      let t = txt(el);
+      if (!t || !el) return t;
+      try {
+        const ces = queryAllDeep(el, "[contenteditable]");
+        for (let i = 0; i < ces.length; i++) {
+          const ce = ces[i];
+          const ceAttr = ce.getAttribute ? ce.getAttribute("contenteditable") : null;
+          if (ceAttr === "false" || !isSecretField(ce)) continue;
+          const ct = txt(ce);
+          if (ct) t = t.split(ct).join("[REDACTED]");
+        }
+      } catch {}
+      return t;
+    };
+
+    const readFieldVal = (targetEl, spec) => {
+      if (!targetEl) return null;
+      if (isHiddenInputEl(targetEl) || isSecretField(targetEl)) return "[REDACTED]";
+      if (spec.kind === "value" || (spec.kind === "attr" && spec.attrName.toLowerCase() === "value")) {
+        if (spec.kind === "value") {
+          if (typeof targetEl.value === "string") return targetEl.value;
+          if (targetEl.getAttribute) {
+            const av = targetEl.getAttribute("value");
+            if (av !== null && av !== undefined) return String(av);
+          }
+          return scrubbedTxt(targetEl);
+        }
+        return targetEl.getAttribute ? targetEl.getAttribute(spec.attrName) : null;
+      }
+      if (spec.kind === "href") {
+        if (typeof targetEl.href === "string" && targetEl.href) return targetEl.href;
+        return targetEl.getAttribute ? targetEl.getAttribute("href") : null;
+      }
+      if (spec.kind === "attr") {
+        return targetEl.getAttribute ? targetEl.getAttribute(spec.attrName) : null;
+      }
+      return scrubbedTxt(targetEl);
+    };
+
+    const roots = rootSel ? queryAllDeep(extScope, rootSel) : [extScope];
+    const totalMatched = roots.length;
+    const takeCount = Math.min(totalMatched, limit);
+    const rows = [];
+    let truncated = totalMatched > limit;
+
+    for (let ri = 0; ri < takeCount; ri++) {
+      const rootNode = roots[ri];
+      const row = {};
+      for (let fi = 0; fi < parsedFields.length; fi++) {
+        const pf = parsedFields[fi];
+        const targetEl = queryOneDeep(rootNode, pf.subSel);
+        row[pf.key] = readFieldVal(targetEl, pf);
+      }
+      const nextRows = rows.concat([row]);
+      let bytes = utf8Len(JSON.stringify({ rows: nextRows, count: nextRows.length, totalMatched, truncated: true }));
+      if (bytes > budgetBytes) {
+        if (rows.length === 0) {
+          let longestKey = null;
+          for (let iter = 0; iter < 10 && bytes > budgetBytes; iter++) {
+            longestKey = null;
+            let longestLen = 0;
+            for (let fi = 0; fi < parsedFields.length; fi++) {
+              const k = parsedFields[fi].key;
+              const v = row[k];
+              if (typeof v === "string" && v !== "[REDACTED]" && v.length > longestLen) {
+                longestLen = v.length;
+                longestKey = k;
+              }
+            }
+            if (!longestKey || longestLen <= 16) break;
+            const excess = bytes - budgetBytes;
+            const curBytes = Math.max(1, utf8Len(row[longestKey]));
+            const ratio = Math.max(0.1, (curBytes - excess - 32) / curBytes);
+            const nextLen = Math.max(16, Math.min(longestLen - 1, Math.floor(longestLen * ratio)));
+            row[longestKey] = sliceSafe(row[longestKey], nextLen);
+            bytes = utf8Len(JSON.stringify({ rows: [row], count: 1, totalMatched, truncated: true }));
+          }
+          rows.push(row);
+          truncated = true;
+          break;
+        }
+        truncated = true;
+        break;
+      }
+      rows.push(row);
+    }
+
+    return {
+      url: location.href,
+      title: document.title,
+      isTop: isTopFrame,
+      hiddenFrame: chain.hiddenFrame,
+      ...(extContainerSel ? { containerMatched: extContainerMatched } : {}),
+      rows,
+      count: rows.length,
+      totalMatched,
+      ...(truncated ? { truncated: true } : {}),
     };
   }
 
@@ -1150,31 +1936,12 @@ function pageAgent(op, arg) {
   }
 
   const budget = { n: 0, max: 30000, stop: false };
+  const cursorBudget = { n: 0 };
   const items = [];
   let total = 0;
   const wantElements = op === "snapshot";
   const wantMaxEl = Number(A.maxElements);
   const maxEl = Number.isFinite(wantMaxEl) ? Math.max(0, wantMaxEl) : 200;
-  const SEL =
-    'a[href], area[href], button, input:not([type="hidden" i]), select, textarea, summary, [role], [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false" i])';
-  const TRUE_INTERACTIVE_SEL =
-    'a[href], area[href], button, input:not([type="hidden" i]), select, textarea, summary, [onclick], [contenteditable]:not([contenteditable="false" i])';
-  const isContainerWrapper = (el) => {
-    try {
-      const cs = styleOf(el);
-      const scrollable =
-        ((cs.overflowY === "auto" || cs.overflowY === "scroll") && el.scrollHeight > el.clientHeight + 2) ||
-        ((cs.overflowX === "auto" || cs.overflowX === "scroll") && el.scrollWidth > el.clientWidth + 2);
-      if (scrollable) return true;
-      if (el.querySelector && el.querySelector(TRUE_INTERACTIVE_SEL)) return true;
-    } catch {}
-    return false;
-  };
-  const NONINTERACTIVE_ROLES = {
-    presentation: 1, none: 1, list: 1, listitem: 1, group: 1, region: 1, main: 1, img: 1,
-    banner: 1, contentinfo: 1, navigation: 1, article: 1, complementary: 1, separator: 1,
-    paragraph: 1, figure: 1, definition: 1, term: 1, note: 1, document: 1, generic: 1,
-  };
 
   const containerSel =
     wantElements && typeof A.container === "string" && A.container.trim() ? A.container.trim() : "";
@@ -1220,30 +1987,10 @@ function pageAgent(op, arg) {
   const collectedSet = typeof WeakSet === "function" ? new WeakSet() : null;
   const canvases = [];
   const collectEl = (el) => {
-    const tag = el.tagName;
-    if (tag === "IFRAME" || tag === "FRAME") return;
-    if (tag === "INPUT" && String(el.type || "").toLowerCase() === "hidden") return;
-    let m = false;
-    try {
-      m = !!(el.matches && el.matches(SEL));
-    } catch {
-      m = false;
-    }
-    if (!m) return;
-    const b = box(el);
-    if (!isVisibleEl(el, b)) return;
-    const role = roleOf(el);
-    if (NONINTERACTIVE_ROLES[String(role).toLowerCase()]) {
-      let isTrueCtrl = false;
-      try {
-        isTrueCtrl = !!(el.matches && el.matches(TRUE_INTERACTIVE_SEL));
-      } catch {}
-      if (!isTrueCtrl) {
-        const rawTab = el.getAttribute && el.getAttribute("tabindex");
-        const focusable = rawTab !== null && rawTab !== undefined && String(rawTab).trim() !== "-1";
-        if (role !== "generic" || !focusable || isContainerWrapper(el)) return;
-      }
-    }
+    const classified = classifyInteractiveEl(el, cursorBudget);
+    if (!classified) return;
+    const b = classified.b;
+    const role = classified.role;
     if (collectedSet) {
       try {
         collectedSet.add(el);
@@ -1254,7 +2001,7 @@ function pageAgent(op, arg) {
     const item = {
       i: slotFor(el),
       role,
-      name: accName(el),
+      name: classified.name,
       box: [Math.round(b.x), Math.round(b.y), Math.round(b.w), Math.round(b.h)],
     };
     try {
@@ -1334,25 +2081,44 @@ function pageAgent(op, arg) {
   };
 
   const frameEls = [];
+  const frameSeen = typeof Set === "function" ? new Set() : null;
+  const pushFrame = (el) => {
+    if (!el) return;
+    if (frameSeen) {
+      if (frameSeen.has(el)) return;
+      frameSeen.add(el);
+    }
+    frameEls.push(el);
+  };
+  try {
+    const lightFrames = document.querySelectorAll("iframe,frame");
+    for (let i = 0; i < lightFrames.length; i++) pushFrame(lightFrames[i]);
+  } catch {}
+
   if (containerEl) {
-    visitNode(containerEl);
-    const csr = shadowOf(containerEl);
-    if (csr) walk(csr, visitNode, budget);
-    walk(containerEl, visitNode, budget);
+    if (!isPrunableHiddenSubtree(containerEl)) {
+      visitNode(containerEl);
+      const csr = shadowOf(containerEl);
+      if (csr) walk(csr, visitNode, budget, true);
+      walk(containerEl, visitNode, budget, true);
+    }
   }
-  walk(
-    document,
-    (el) => {
-      const tag = el.tagName;
-      if (tag === "IFRAME" || tag === "FRAME") {
-        frameEls.push(el);
-        return;
-      }
-      if (!wantElements || containerSel) return;
-      visitNode(el);
-    },
-    budget
-  );
+  if (!containerSel) {
+    walk(
+      document,
+      (el) => {
+        const tag = el.tagName;
+        if (tag === "IFRAME" || tag === "FRAME") {
+          pushFrame(el);
+          return;
+        }
+        if (!wantElements) return;
+        visitNode(el);
+      },
+      budget,
+      wantElements
+    );
+  }
 
   const chain = frameChain(0, 0, false);
   const isTopFrame = !W.top || W === W.top;
@@ -1657,7 +2423,226 @@ function removeStampInPage(attr) {
   return n;
 }
 
+function boxOfRefInPage(_op, arg) {
+  const W = typeof window !== "undefined" ? window : globalThis;
+  const A = arg || {};
+  const refs = W.__aicRefs || [];
+  const measure = (el) => {
+    let r = null;
+    try {
+      r = el.getBoundingClientRect();
+    } catch {}
+    if (!r) return [0, 0, 0, 0];
+    const x = r.left !== undefined ? r.left : r.x || 0;
+    const y = r.top !== undefined ? r.top : r.y || 0;
+    return [Math.round(x), Math.round(y), Math.round(r.width || 0), Math.round(r.height || 0)];
+  };
+  if (Array.isArray(A.idxs)) {
+    return A.idxs.map((idx) => {
+      const el = refs[Number(idx) - 1];
+      return el ? measure(el) : null;
+    });
+  }
+  const el = refs[Number(A.idx) - 1];
+  if (!el) return { ok: false };
+  return { ok: true, box: measure(el) };
+}
+
+function witnessRefInPage(_op, arg) {
+  const W = typeof window !== "undefined" ? window : globalThis;
+  const A = arg || {};
+  const KINDS = ["pointerdown", "mousedown", "click"];
+  const descMini = (el) => {
+    if (!el) return "(空)";
+    let s = "<" + String(el.tagName || "?").toLowerCase();
+    try {
+      if (el.id) s += ' id="' + String(el.id).slice(0, 40) + '"';
+    } catch {}
+    try {
+      const c = el.getAttribute && el.getAttribute("class");
+      if (c) s += ' class="' + String(c).slice(0, 40) + '"';
+    } catch {}
+    s += ">";
+    try {
+      const t = String(el.innerText || el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 40);
+      if (t) s += " " + t;
+    } catch {}
+    return s;
+  };
+  const insideEl = (target, node) => {
+    let n = node;
+    for (let g = 0; n && g < 400; g++) {
+      if (n === target) return true;
+      let p = null;
+      try {
+        p = n.parentNode || null;
+      } catch {}
+      if (p && p.nodeType === 11) p = p.host || null;
+      if (!p) {
+        try {
+          const r = n.getRootNode && n.getRootNode();
+          p = r && r.host ? r.host : null;
+        } catch {}
+      }
+      n = p;
+    }
+    return false;
+  };
+  const sameCtrl = (target, node) => {
+    if (!target || !node) return false;
+    if (insideEl(target, node)) return true;
+    try {
+      const lbl = node.closest && node.closest("label");
+      if (lbl) {
+        if (lbl.control === target) return true;
+        const forId = lbl.htmlFor || (lbl.getAttribute && lbl.getAttribute("for"));
+        if (forId && target.id && String(forId) === String(target.id)) return true;
+        if (!forId && !lbl.control && insideEl(lbl, target)) {
+          const firstCtrl = lbl.querySelector && lbl.querySelector('button,input:not([type="hidden" i]),select,textarea');
+          if (firstCtrl === target) return true;
+        }
+      }
+      if (target.labels && target.labels.length) {
+        for (let i = 0; i < target.labels.length; i++) {
+          const l = target.labels[i];
+          if (l && (l === node || insideEl(l, node))) return true;
+        }
+      }
+    } catch {}
+    return false;
+  };
+  let w = W.__aicWitness;
+  if (!w) {
+    w = W.__aicWitness = { armed: false, onTarget: [], elsewhere: [], el: null, fn: null };
+    const global = (e) => {
+      if (!w.armed || !e || !e.target) return;
+      if (w.el && sameCtrl(w.el, e.target)) {
+        if (w.onTarget.length < 8 && !insideEl(w.el, e.target)) w.onTarget.push(e.type);
+        return;
+      }
+      if (w.elsewhere.length >= 8) return;
+      try {
+        w.elsewhere.push({ type: e.type, what: descMini(e.target) });
+      } catch {}
+    };
+    for (const t of KINDS) {
+      try {
+        addEventListener(t, global, true);
+      } catch {}
+    }
+  }
+  const detach = () => {
+    if (w.el && w.fn) {
+      for (const t of KINDS) {
+        try {
+          w.el.removeEventListener(t, w.fn, true);
+        } catch {}
+      }
+    }
+    w.el = null;
+    w.fn = null;
+  };
+  const snapState = (target) => {
+    try {
+      if (!target) return null;
+      return {
+        expanded: target.getAttribute?.("aria-expanded") ?? null,
+        state: target.getAttribute?.("data-state") ?? null,
+        selected: target.getAttribute?.("aria-selected") ?? null,
+        checked: target.getAttribute?.("aria-checked") ?? null,
+        pressed: target.getAttribute?.("aria-pressed") ?? null,
+        open: typeof target.hasAttribute === "function" ? target.hasAttribute("open") : false,
+      };
+    } catch {
+      return null;
+    }
+  };
+  const countPopups = () => {
+    try {
+      return document.querySelectorAll(
+        '[role="listbox"],[role="menu"],[role="dialog"],[data-radix-popper-content-wrapper],[data-state="open"]'
+      ).length;
+    } catch {
+      return 0;
+    }
+  };
+  if (A.arm) {
+    detach();
+    w.armed = true;
+    w.onTarget = [];
+    w.elsewhere = [];
+    const el = (W.__aicRefs || [])[Number(A.idx) - 1] || null;
+    if (!el) return { ok: false };
+    w.beforeState = snapState(el);
+    w.beforePopups = countPopups();
+    const fn = (e) => {
+      if (!w.armed || w.onTarget.length >= 8) return;
+      w.onTarget.push(e && e.type);
+    };
+    w.el = el;
+    w.fn = fn;
+    for (const t of KINDS) {
+      try {
+        el.addEventListener(t, fn, true);
+      } catch {}
+    }
+    return { ok: true };
+  }
+  w.armed = false;
+  let stateChanged = false;
+  if (w.beforeState && w.el) {
+    const afterState = snapState(w.el);
+    if (afterState) {
+      for (const k of ["expanded", "state", "selected", "checked", "pressed", "open"]) {
+        if (afterState[k] !== w.beforeState[k]) {
+          stateChanged = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!stateChanged && typeof w.beforePopups === "number" && countPopups() > w.beforePopups) {
+    stateChanged = true;
+  }
+  w.beforeState = null;
+  w.beforePopups = 0;
+  detach();
+  const out = { ok: true, onTarget: w.onTarget.slice(), elsewhere: w.elsewhere.slice(), url: location.href, stateChanged };
+  w.onTarget = [];
+  w.elsewhere = [];
+  return out;
+}
+
+function stampRefInPage(_op, arg) {
+  const W = typeof window !== "undefined" ? window : globalThis;
+  const A = arg || {};
+  const refs = W.__aicRefs || [];
+  if (Array.isArray(A.entries)) {
+    for (let i = 0; i < A.entries.length; i++) {
+      const e = A.entries[i];
+      const el = refs[Number(e.idx) - 1];
+      if (!el) continue;
+      try {
+        if (A.clear) el.removeAttribute(String(e.attr));
+        else if (el.isConnected !== false) el.setAttribute(String(e.attr), "");
+      } catch {}
+    }
+    return { ok: true };
+  }
+  const el = refs[Number(A.idx) - 1];
+  if (!el) return { ok: false };
+  try {
+    if (!A.clear && el.isConnected === false) return { ok: false };
+    if (A.clear) el.removeAttribute(String(A.attr));
+    else el.setAttribute(String(A.attr), "");
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+}
+
 export {
+  boxOfRefInPage,
   grabForeignOverlay,
   listForeignExtFrames,
   markFileInputInPage,
@@ -1666,4 +2651,6 @@ export {
   readFileInputInPage,
   removeOverlayAgent,
   removeStampInPage,
+  stampRefInPage,
+  witnessRefInPage,
 };

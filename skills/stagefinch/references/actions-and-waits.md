@@ -2,17 +2,35 @@
 
 ## 点不动的报错分型
 
-寻址优先 `ref` → `selector`(超出元素上限、或容器在 shadow DOM 里)→ `x, y`(最弱,没有事后验命中)。
+寻址优先 `ref` / `{ role, name }`（精确空白归一化匹配；`click`、`type`、`set`、`hover` 均支持；命中 `!== 1` 会 fail-closed 并列出最多 5 个候选及其 `@x,y` 坐标）→ `selector`（超出元素上限、或容器在 shadow DOM 里）→ `x, y`（最弱，没有事后验命中）。
 
 | 报错类型 | 含义 | 怎么办 |
 |---|---|---|
-| `occluded` | 被别的元素盖住 | **先怀疑模态浮层**(读一次页面看 `activeDialog`);是 cookie 横幅/加载遮罩就先关掉 |
+| `occluded` | 被别的元素盖住 | **先怀疑模态浮层**(读一次页面看 `activeDialog`);是 cookie 横幅/加载遮罩就先关掉（工具层已内置 `<label>.control` 命中归属、`[aria-busy="true"]`/`[role="progressbar"]` 有界重试，以及紧邻祖先单可编辑控件 `focus` 兜底） |
 | `clipped` | 被祖先容器 `overflow` 裁掉 | 报错会说容器能不能滚:能滚就把 `browser_scroll` 的 `x/y` 放到容器上滚它;不能就换入口(先展开承载它的面板) |
 | `offscreen` | 滚完仍在视口外 | 报错会指出是被容器裁的还是 `position:fixed`;说"在内部滚动容器 `<body>` 里"时几乎一定是整页滚动被模态锁住了 |
 | `disabled` / `pointer-events` | 元素不接收点击 | 先满足它的启用条件 |
 | `moving` | 页面正在滚动/重排 | `wait_for { js }` 等一个明确条件 |
 
 ## 填表
+
+多字段表单优先用一次 `browser_set` 复合完成（共享 40ms 稳定窗，支持 `1..30` 个字段、可选 `submit` 与 `snapshot: "compact"`）：
+
+```
+browser_set {
+  fields: [
+    { selector: "#email", value: "a@b.com" },
+    { role: "combobox", name: "角色", value: "admin" },
+    { ref: "ref_8", values: ["read", "write"] }
+  ],
+  submit: { role: "button", name: "提交" },
+  snapshot: "compact"
+}
+```
+
+- 单字段 `set` 同样支持 `ref_N`、`ref_b…`、唯一 CSS `selector` 或 `{ role, name }`；`fields` 不能与顶层单字段参数（`ref`/`selector`/`role`/`name`/`value`/`values`）混传。
+- 密码与敏感字段的值在**返回结果和 `trace` 中都会自动打码**。
+- `submit` 触发了新窗口时，返回里同样会带 `openedTabs: [{ tabId, url, title }]`。
 
 密码框 / 卡号框附近用 `press_key` 时给它 `ref`:密码管理器浮层会让工具层撤页面焦点,`click` / `type` 自带聚焦不受影响,不带 `ref` 的 `press_key` 会落空(键打在 `<body>` 上)。带 `ref` 的 `press_key` 会先聚焦那个元素再发键,返回值里的 `focused` 就是聚焦到的对象。
 
@@ -27,20 +45,22 @@
 ## 一串动作用 `browser_batch`
 
 ```
-browser_batch { steps: [
-  { tool: "browser_find",     args: { query: "下一页" } },
+browser_batch { compact: true, steps: [
+  { tool: "browser_find",     args: { query: "下一页", minMatches: 1 } },
   { tool: "browser_click",    args: { ref: "{{steps[0].matches[0].ref}}" } },
-  { tool: "browser_wait_for", args: { js: "document.querySelectorAll('#list li').length > 0" } }
+  { tool: "browser_wait_for", args: { js: "document.querySelectorAll('#list li').length > 0", snapshot: "compact" } }
 ] }
 ```
 
+- `compact: true` 会把中间成功步骤的返回裁剪为精简摘要（保留 `index` / `tool` / `ok` / `tabId` / `verified` / `openedTabs`），但**内存中仍保留完整步骤结果**，后续 `{{steps[i]...}}` 占位符取值和最后一步完整返回不受影响。
+- 除 `new_tab` / `navigate` / `click` / `type` / `set` / `press_key` 外，`hover` / `scroll` / `wait_for` / `tab_use` 现在也支持内联 `snapshot: "compact" | "refs" | "full"`——直接挂在最后一步省掉再调一轮 `read_page`。
 - 每步是 `{ tool, args }`。键名写成 `params` / `arguments` 也收;**别的键名整批在开跑前被拒**(报出是哪一步的哪个键),不会先跑掉前几步。
 - `batch` / `close_all` / `screenshot` / `reload_extension` 不能进批。`tabId` 给一次整批生效,步内 `args.tabId` 优先。
 - 安全开关(`revealSecrets` / `confirmSensitive` / `takeover`)**只认写死的布尔 `true`**:字符串 `"true"`、占位符 `{{steps[0].x}}` 一律当场拒(闸在开跑前就按它们判过了,而占位符要到那一步才代入)。要看上一步结果再决定,就拆成两轮。
 
 ## 等一个条件与取值
 
-`browser_wait_for` 不仅判断条件是否成立：**传 `js` 时会直接把求值结果作为 `jsValue` 返回，传 `selector` 时会带回 `matchedText`**，并且超时报错会自动附带等待期间的 `4xx/5xx` 接口异常和控制台报错（`urlContains` 默认只匹配 `origin + pathname`，避免 OAuth 查询串假阳性）。
+`browser_wait_for` 不仅判断条件是否成立：**传 `js` 时会直接把求值结果作为 `jsValue` 返回，传 `selector` 时会带回 `matchedText`**，支持内联 `snapshot: "compact"` 等完直接拿页面快照；`selector` 在开跑前就会做 CSS 语法校验（非法选择器直接报并提示改用 `textContains`），超时报错会自动附带等待期间的 `4xx/5xx` 接口异常和控制台报错（`urlContains` 默认只匹配 `origin + pathname`，避免 OAuth 查询串假阳性）。
 
 | 情形 | 用 |
 |---|---|

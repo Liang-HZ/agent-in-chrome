@@ -10,7 +10,7 @@ description: 查看 Stagefinch 的连接状态，列出可接管的标签页
 2. 若未连上，按顺序给出排查项，不要一次全倒出来：
    - Chrome 是否在运行
    - `chrome://extensions` 里 "Stagefinch" 是否已启用
-   - 装完 native host 后是否重启过 Chrome（Chrome 只在启动时读 host 配置）
+   - 装完 native host 后是否加载过扩展（扩展重连时 Chrome 会动态读取 host 配置）
    - 扩展弹窗里点一下"重新连接"
 3. 若已连上，调用 `browser_tabs_list`，用表格列出 tabId / 标题 / URL，并标出当前活动页和已接管页。
 4. 结尾提示用户可以说"接管 xxx 那个标签页"来开始。

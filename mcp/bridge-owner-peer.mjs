@@ -506,7 +506,13 @@ function createBridgeRuntime({
     );
   }
 
-  async function callBrowser(tool, args, sid = getSessionId(), timeoutMs = CALL_TIMEOUT_MS, { probe = true, onDispatch = null, onPage = null } = {}) {
+  async function callBrowser(
+    tool,
+    args,
+    sid = getSessionId(),
+    timeoutMs = CALL_TIMEOUT_MS,
+    { probe = true, onDispatch = null, onPage = null, agent: agentOpt = undefined, batchHint = null } = {}
+  ) {
     if (!(await waitForBridge())) throw new Error(notReadyMessage());
     return new Promise((resolve, reject) => {
       const id = `c${++seq}`;
@@ -527,12 +533,15 @@ function createBridgeRuntime({
         tool,
         args,
         session: sid,
+        ...(batchHint && typeof batchHint === "object"
+          ? { batchHint: { stepIndex: batchHint.stepIndex, isLast: batchHint.isLast } }
+          : {}),
         ...(role === "peer"
           ? { ttlMs: Math.min(maxForwardTtlMs, Math.max(FORWARD_TTL_MS, timeoutMs + 5000)) }
           : {}),
       };
       if (role !== "peer") foregroundGuard().arm();
-      const agent = agentForFrame();
+      const agent = agentOpt !== undefined ? agentOpt : agentForFrame();
       if (agent) frame.agent = agent;
       AGENT_SIDS.add(sid);
       if (agent?.session) lastPushedTitle = agent.session;
@@ -670,6 +679,9 @@ function createBridgeRuntime({
         const frame = { type: "call", id: inner, tool: msg.tool, args: msg.args, session: msg.session };
         foregroundGuard().arm();
         if (msg.agent) frame.agent = msg.agent;
+        if (msg.batchHint && typeof msg.batchHint === "object") {
+          frame.batchHint = { stepIndex: msg.batchHint.stepIndex, isLast: msg.batchHint.isLast };
+        }
         const trySend = () => (CDP_MODE ? !!(cdp && cdp.send(frame)) : sendLine(hostConn, frame));
         if (!trySend()) {
           waitForBridge().then((ok) => {
@@ -1100,13 +1112,21 @@ function createBridgeRuntime({
     const mins = Math.max(0, Math.round((Date.now() - at) / 60000));
     return `${new Date(at).toLocaleString()}（${mins} 分钟前加载）`;
   }
+  function parseSemver3(v) {
+    const core = String(v || "").trim().split(/[-+]/)[0];
+    const parts = core.split(".");
+    if (parts.length < 2 || parts.some((p) => !/^\d+$/.test(p))) return null;
+    return [Number(parts[0]), Number(parts[1]), Number(parts[2] ?? 0)];
+  }
   function versionMismatchNotice() {
     if (versionMismatchSaid) return null;
     const ext = toolLayerVersion();
     if (!ext) return null;
-    const [a, b] = String(version).split(".");
-    const [ea, eb] = String(ext).split(".");
-    if (a === ea && b === eb) return null;
+    const sv = parseSemver3(version);
+    const ev = parseSemver3(ext);
+    if (sv && ev ? sv[0] === ev[0] && sv[1] === ev[1] && sv[2] === ev[2] : String(version).trim() === String(ext).trim()) {
+      return null;
+    }
     versionMismatchSaid = true;
     return (
       `（提示：Chrome 扩展是 v${ext}，本机组件是 v${version}，版本不一致——个别工具的行为或参数可能对不上。` +
@@ -1169,6 +1189,7 @@ function createBridgeRuntime({
     waitForBridge,
     noteRpcMeta,
     refreshAgentInfo,
+    agentForFrame,
     probeIdentityLater,
     sidFor,
     callBrowser,

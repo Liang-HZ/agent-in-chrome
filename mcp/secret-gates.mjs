@@ -33,9 +33,16 @@ function createSecretGates({ getByName, getConfig }) {
     let out = data;
     let hit = false;
     if (hasSecrets(out)) ({ value: out, hit } = redactSecrets(out));
-    if (hasCookieObjects(out)) {
-      const byObj = redactCookieObjects(out);
-      out = byObj.value;
+    const hasSnap = Object.prototype.hasOwnProperty.call(out, "snapshot");
+    const cookieTarget = hasSnap
+      ? (() => {
+          const { snapshot: _s, ...rest } = out;
+          return rest;
+        })()
+      : out;
+    if (hasCookieObjects(cookieTarget)) {
+      const byObj = redactCookieObjects(cookieTarget);
+      out = hasSnap ? { ...byObj.value, snapshot: out.snapshot } : byObj.value;
       hit = hit || byObj.hit;
     }
 

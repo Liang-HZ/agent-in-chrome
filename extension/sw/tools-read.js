@@ -9,7 +9,15 @@ import { holdTab, withTarget } from "./tabs-and-groups.js";
 
 async function readPageCore(
   tabId,
-  { maxElements = DEFAULT_MAX_ELEMENTS, maxText = 20000, textOffset, container, settleMs, compact = false } = {}
+  {
+    maxElements = DEFAULT_MAX_ELEMENTS,
+    maxText = 20000,
+    textOffset,
+    container,
+    settleMs,
+    compact = false,
+    immediate = false,
+  } = {}
 ) {
   const wantSettle = Math.min(DOM_SETTLE_MAX_MS, Math.max(0, Number(settleMs) || 0));
   const settle = wantSettle ? await settleDom(tabId, wantSettle) : null;
@@ -21,22 +29,27 @@ async function readPageCore(
   const txOff = Number.isFinite(wantTxOff) ? Math.trunc(wantTxOff) : 0;
   const containerSel = typeof container === "string" && container.trim() ? container.trim() : "";
   const nonce = frameNonce();
-  const res = await inAllFrames(tabId, pageAgent, [
-    "snapshot",
-    {
-      maxElements: maxEl,
-      maxText: maxTx,
-      ...(txOff ? { textOffset: txOff } : {}),
-      nonce,
-      ...(containerSel ? { container: containerSel } : {}),
-    },
-  ]);
+  const res = await inAllFrames(
+    tabId,
+    pageAgent,
+    [
+      "snapshot",
+      {
+        maxElements: maxEl,
+        maxText: maxTx,
+        ...(txOff ? { textOffset: txOff } : {}),
+        nonce,
+        ...(containerSel ? { container: containerSel } : {}),
+      },
+    ],
+    immediate ? { injectImmediately: true } : undefined
+  );
   if (!res.length) {
     throw new Error(
       "页面没有响应脚本注入。可能正在导航、是浏览器内部页、或被 CSP 挡住。等一下重试，或先 browser_navigate 到目标页。"
     );
   }
-  const geo = await frameGeometry(tabId, { snapshotRes: res });
+  const geo = await frameGeometry(tabId, { snapshotRes: res, immediate });
   const frames = geo.frames;
   const offsets = geo.offsets;
   const notes = geo.notes;
@@ -58,7 +71,7 @@ async function readPageCore(
           ? `container 选择器 ${JSON.stringify(containerSel)} 只在不可见的 iframe 里匹配到，那里面的元素点不了。换个选择器，或去掉 container 读整页。`
           : `container 选择器 ${JSON.stringify(containerSel)} 在这一页的任何一帧里都没匹配到元素，什么都没读到。` +
             "这次没有回落到整页——否则你会以为读的是子树、其实读的是全页。" +
-            "先不带 container 读一次看清结构，或用 browser_eval 跑 document.querySelector(...) 确认选择器；" +
+            "先不带 container 调 browser_read_page 看清结构，或用 browser_find 按文字定位目标元素；" +
             "浮层类容器常见的写法是 '[role=dialog]'、'[aria-modal=true]'、'dialog'。"
       );
     }
@@ -216,7 +229,12 @@ async function readPageCore(
         "还在变的只是广告位、轮播、倒计时这类永远动的东西时，这份结果照常可用。"
       : undefined;
 
-  const elemField = compact ? { elementsCompact: elements.map(formatCompactElement) } : { elements };
+  let pageOrigin = "";
+  try {
+    const u = new URL(String(top.url || ""));
+    if (u.protocol === "http:" || u.protocol === "https:") pageOrigin = u.origin;
+  } catch {}
+  const elemField = compact ? { elementsCompact: elements.map((e) => formatCompactElement(e, pageOrigin)) } : { elements };
   const out = {
     tabId,
     url: top.url,
@@ -265,10 +283,102 @@ async function readPageCore(
   return out;
 }
 
-async function capturePostActionSnapshot(tabId, sid, snapMode, { navTriggered = false, allowFold = true } = {}) {
+const POST_ACTION_COMPACT_BUDGET_BYTES = 8500;
+const EXTRACT_BUDGET_BYTES = 8000;
+const FIND_DOC_META_TAGS = new Set(["html", "head", "body", "meta", "link", "title", "script", "style", "noscript", "template"]);
+
+function readUtf8Bytes(str) {
+  const s = String(str ?? "");
+  if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(s).length;
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      const c2 = s.charCodeAt(i + 1);
+      if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+        n += 4;
+        i++;
+      } else n += 3;
+    } else n += 3;
+  }
+  return n;
+}
+
+function sliceSurrogateSafeMin(str, targetChars, minChars = 0) {
+  const s = String(str ?? "");
+  if (targetChars >= s.length) return s;
+  let end = Math.max(minChars, Math.min(s.length, Math.floor(targetChars)));
+  if (end > 0 && end < s.length) {
+    const code = s.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end = end - 1 >= minChars ? end - 1 : Math.min(s.length, end + 1);
+    }
+  }
+  return s.slice(0, end);
+}
+
+function trimCompactPostActionSnapshot(snap) {
+  let bytes = readUtf8Bytes(JSON.stringify(snap));
+  if (bytes <= POST_ACTION_COMPACT_BUDGET_BYTES) return snap;
+
+  if (Array.isArray(snap.elementsCompact) && snap.elementsCompact.length > 120) {
+    snap.elementsCompact = snap.elementsCompact.slice(0, 120);
+    snap.elementsTruncated = true;
+    bytes = readUtf8Bytes(JSON.stringify(snap));
+  }
+
+  if (bytes > POST_ACTION_COMPACT_BUDGET_BYTES && typeof snap.text === "string" && snap.text.length > 200) {
+    const origText = snap.text;
+    const baseOff = Number(snap.textOffset) || 0;
+    const total = Number(snap.textTotal) || origText.length;
+    const minChars = Math.min(200, origText.length);
+    let curLen = origText.length;
+    for (let iter = 0; iter < 8 && bytes > POST_ACTION_COMPACT_BUDGET_BYTES && curLen > minChars; iter++) {
+      const excess = bytes - POST_ACTION_COMPACT_BUDGET_BYTES;
+      const textBytes = Math.max(1, readUtf8Bytes(snap.text));
+      const keepBytes = Math.max(200, textBytes - excess - 140);
+      let nextLen = Math.floor(curLen * (keepBytes / textBytes));
+      if (nextLen >= curLen) nextLen = curLen - Math.max(1, Math.ceil((curLen - minChars) / 2));
+      nextLen = Math.max(minChars, nextLen);
+      snap.text = sliceSurrogateSafeMin(origText, nextLen, minChars);
+      curLen = snap.text.length;
+      const nextOff = baseOff + curLen;
+      const left = Math.max(0, total - nextOff);
+      snap.textTruncated = true;
+      snap.nextTextOffset = nextOff;
+      snap.textHint =
+        `顶层正文共 ${total} 字符，操作后紧凑快照已控流返回 ${curLen} 字符（还剩 ${left} 字符）：` +
+        `续读请传 browser_read_page({ textOffset: ${nextOff} })。`;
+      bytes = readUtf8Bytes(JSON.stringify(snap));
+      if (curLen <= minChars) break;
+    }
+  }
+
+  while (
+    bytes > POST_ACTION_COMPACT_BUDGET_BYTES &&
+    Array.isArray(snap.elementsCompact) &&
+    snap.elementsCompact.length > 10
+  ) {
+    const nextCount = Math.max(10, Math.floor(snap.elementsCompact.length * 0.75));
+    if (nextCount >= snap.elementsCompact.length) break;
+    snap.elementsCompact = snap.elementsCompact.slice(0, nextCount);
+    snap.elementsTruncated = true;
+    bytes = readUtf8Bytes(JSON.stringify(snap));
+  }
+  return snap;
+}
+
+async function capturePostActionSnapshot(
+  tabId,
+  sid,
+  snapMode,
+  { navTriggered = false, allowFold = true, skipLoadWait = false } = {}
+) {
   try {
     const tab0 = await chrome.tabs.get(tabId).catch(() => null);
-    if (navTriggered || tab0?.status === "loading") {
+    if (!skipLoadWait && (navTriggered || tab0?.status === "loading")) {
       await waitForLoad(tabId, 15000).catch(() => {});
       const fresh = await chrome.tabs.get(tabId).catch(() => null);
       if (fresh && tabOwner.get(tabId) === sid) holdTab(sid, tabId, fresh.url, fresh.title);
@@ -279,6 +389,7 @@ async function capturePostActionSnapshot(tabId, sid, snapMode, { navTriggered = 
       maxElements: DEFAULT_MAX_ELEMENTS,
       maxText: snapMode === "refs" ? 0 : snapMode === "compact" ? 4000 : 20000,
       compact: snapMode === "compact",
+      ...(skipLoadWait ? { immediate: true } : {}),
     });
     if (snap && tabOwner.get(tabId) === sid && typeof snap.url === "string" && typeof snap.title === "string") {
       holdTab(sid, tabId, snap.url, snap.title);
@@ -310,6 +421,9 @@ async function capturePostActionSnapshot(tabId, sid, snapMode, { navTriggered = 
       Object.defineProperty(folded, "_dlg", { value: snap._dlg, enumerable: false });
       return { snapshot: folded, error: null };
     }
+    if (snapMode === "compact") {
+      trimCompactPostActionSnapshot(snap);
+    }
     return { snapshot: snap, error: null };
   } catch (e) {
     await stopActionSettle(tabId);
@@ -327,15 +441,157 @@ async function attachActionSnapshot(tabId, sid, snapMode, baseOut, opts = {}) {
   return { ...baseOut, snapshot: null, snapshotError: error };
 }
 
+function validateExtractSpec(extract) {
+  if (!extract || typeof extract !== "object" || Array.isArray(extract)) {
+    throw new Error('extract 必须是对象：{ root?: string, limit?: number, fields: { [key]: "selector[@text|@href|@value|@attr:name]" } }。');
+  }
+  const fields = extract.fields;
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) {
+    throw new Error("extract.fields 必须是非空对象（键为输出字段名，值为选择器及属性后缀）。");
+  }
+  const keys = Object.keys(fields);
+  if (keys.length < 1 || keys.length > 30) {
+    throw new Error(`extract.fields 字段数须在 1..30 之间，收到 ${keys.length} 个。`);
+  }
+  for (const k of keys) {
+    if (typeof fields[k] !== "string" || !fields[k].trim()) {
+      throw new Error(`extract.fields[${JSON.stringify(k)}] 必须是非空字符串（例如 ".title" 或 "a@href"）。`);
+    }
+  }
+  let root = "";
+  if (extract.root !== undefined && extract.root !== null) {
+    if (typeof extract.root !== "string") throw new Error("extract.root 必须是 CSS 选择器字符串。");
+    root = extract.root.trim();
+  }
+  let limit = 50;
+  if (extract.limit !== undefined && extract.limit !== null) {
+    const n = Number(extract.limit);
+    if (!Number.isFinite(n) || Math.trunc(n) !== n || n < 1 || n > 200) {
+      throw new Error(`extract.limit 必须是 1..200 的整数，收到 ${JSON.stringify(extract.limit)}。`);
+    }
+    limit = n;
+  }
+  return { root, limit, fields };
+}
+
+async function runExtractCore(tabId, spec, { container, settleMs } = {}) {
+  const wantSettle = Math.min(DOM_SETTLE_MAX_MS, Math.max(0, Number(settleMs) || 0));
+  if (wantSettle) await settleDom(tabId, wantSettle);
+  const containerSel = typeof container === "string" && container.trim() ? container.trim() : "";
+  const res = await inAllFrames(tabId, pageAgent, [
+    "extract",
+    {
+      root: spec.root,
+      limit: spec.limit,
+      fields: spec.fields,
+      budgetBytes: EXTRACT_BUDGET_BYTES,
+      ...(containerSel ? { container: containerSel } : {}),
+    },
+  ]);
+  if (!res.length) {
+    throw new Error(
+      "页面没有响应脚本注入。可能正在导航、是浏览器内部页、或被 CSP 挡住。等一下重试，或先 browser_navigate 到目标页。"
+    );
+  }
+  const frames = res.map((r) => ({ frameId: r.frameId, ...(r.result || {}) }));
+  const bad = frames.find((f) => f.badSelector || f.badExtract);
+  if (bad) throw new Error(bad.error);
+  const top = frames.find((f) => f.isTop) || frames[0];
+  const ordered = [top, ...frames.filter((f) => f !== top).sort((a, b) => a.frameId - b.frameId)];
+  if (containerSel) {
+    if (frames.some((f) => f.containerInvalid)) {
+      throw new Error(
+        `container 选择器 ${JSON.stringify(containerSel)} 不是合法的 CSS 选择器（页面的 querySelector 直接报错）。` +
+          "改成合法选择器再试，例如 '[role=dialog]'、'#filter-panel'、'dialog'。"
+      );
+    }
+    const matched = ordered.filter((f) => f.containerMatched && !(f !== top && f.hiddenFrame));
+    if (!matched.length) {
+      throw new Error(
+        `container 选择器 ${JSON.stringify(containerSel)} 在这一页的任何可见帧里都没匹配到元素，什么都没提取到。` +
+          "先不带 container 调 browser_read_page 看清结构，或用 browser_find 按文字定位目标元素。"
+      );
+    }
+  }
+
+  const rows = [];
+  let totalMatched = 0;
+  let truncated = false;
+  const targets = !spec.root
+    ? [containerSel ? ordered.find((f) => f.containerMatched && !(f !== top && f.hiddenFrame)) || top : top]
+    : ordered.filter((f) => !(f !== top && f.hiddenFrame) && (!containerSel || f.containerMatched));
+
+  for (const f of targets) {
+    totalMatched += Number(f.totalMatched) || 0;
+    if (f.truncated) truncated = true;
+    for (const row of f.rows || []) {
+      if (rows.length >= spec.limit) {
+        truncated = true;
+        break;
+      }
+      const candidate = [...rows, row];
+      const probeBytes = readUtf8Bytes(
+        JSON.stringify({ rows: candidate, count: candidate.length, totalMatched: Math.max(totalMatched, candidate.length), truncated: true })
+      );
+      if (probeBytes > EXTRACT_BUDGET_BYTES && rows.length > 0) {
+        truncated = true;
+        break;
+      }
+      rows.push(row);
+    }
+  }
+  if (rows.length < totalMatched) truncated = true;
+
+  return {
+    url: top.url || "",
+    title: top.title || "",
+    containerSel,
+    extracted: {
+      rows,
+      count: rows.length,
+      totalMatched,
+      ...(truncated ? { truncated: true } : {}),
+    },
+  };
+}
+
 const readTools = {
   // 读页面：所有帧各扫一遍再合并，shadow DOM 也穿进去。
   // container 是给「元素多到装不下」用的逃生舱：只读这棵子树；匹配不到直接报错，不会悄悄读成整页。
   // settleMs 是给「页面还在异步渲染」用的：先等 DOM 连续这么久没变过再快照，默认 0（不等）。
   async read_page(
-    { maxElements = DEFAULT_MAX_ELEMENTS, maxText = 20000, textOffset, container, settleMs, compact = false, tabId: wantTab } = {},
+    {
+      maxElements = DEFAULT_MAX_ELEMENTS,
+      maxText = 20000,
+      textOffset,
+      container,
+      settleMs,
+      compact = false,
+      extract,
+      includeSnapshot = false,
+      tabId: wantTab,
+    } = {},
     sid
   ) {
+    const extractSpec = extract !== undefined ? validateExtractSpec(extract) : null;
     const tabId = await withTarget(sid, wantTab);
+    if (extractSpec) {
+      const extRes = await runExtractCore(tabId, extractSpec, { container, settleMs });
+      if (!compact && !includeSnapshot) {
+        return {
+          tabId,
+          url: extRes.url,
+          title: extRes.title,
+          ...(extRes.containerSel ? { container: extRes.containerSel } : {}),
+          extracted: extRes.extracted,
+          _fromPage: ["title", "extracted"],
+        };
+      }
+      const out = await readPageCore(tabId, { maxElements, maxText, textOffset, container, settleMs: 0, compact });
+      out.extracted = extRes.extracted;
+      if (Array.isArray(out._fromPage) && !out._fromPage.includes("extracted")) out._fromPage.push("extracted");
+      return out;
+    }
     const out = await readPageCore(tabId, { maxElements, maxText, textOffset, container, settleMs, compact });
     const wantEl = Number(maxElements);
     const wantTx = Number(maxText);
@@ -574,12 +830,25 @@ const readTools = {
     const scored = [];
     const nearRoles = new Set();
     for (const el of items) {
+      if (FIND_DOC_META_TAGS.has(el.tag) && !cssHitBackends.has(el._bn) && !looksXPath && !el._byRole) continue;
       const { s, how, tier, queryHit } = scoreOf(el);
       if (s > 0) scored.push({ ...el, _s: s, _tier: tier, matchedBy: how });
       else if (queryHit && el.role) nearRoles.add(el.role);
     }
     const hasCore = scored.some((x) => x._tier <= 1);
-    const kept = hasCore ? scored.filter((x) => x._tier <= 1) : scored;
+    let kept = hasCore ? scored.filter((x) => x._tier <= 1) : scored;
+    if (kept.some((x) => x._s >= 55)) {
+      kept = kept.filter(
+        (x) =>
+          !(
+            x._s <= 30 &&
+            !norm(x.name) &&
+            (x.role === "generic" || x.role === "none") &&
+            !cssHitBackends.has(x._bn) &&
+            !looksXPath
+          )
+      );
+    }
     kept.sort((a, b) => a._tier - b._tier || b._s - a._s);
     const lim = Math.max(1, Math.min(50, Number(limit) || 8));
     const out = kept.slice(0, lim).map(({ _s, _tier, _byRole, _bn, ...rest }) => rest);
@@ -681,7 +950,7 @@ const readTools = {
     if (given.length > 1) {
       throw new Error(`region / ref / selector / fullPage 只能给一个，收到了 ${given.join(" 和 ")}，什么都没截。`);
     }
-    if (selector) ref = (await resolveSelector(tabId, selector)).ref;
+    if (selector) ref = (await resolveSelector(tabId, selector, { verb: "截", tool: "browser_screenshot" })).ref;
     const params = { format, captureBeyondViewport: false };
     if (format === "jpeg" && quality) params.quality = Number(quality);
     let clip;
