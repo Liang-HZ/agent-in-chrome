@@ -24,6 +24,8 @@ if (process.argv.includes("--fake-helper")) {
   process.stdout.write(JSON.stringify({ t: "ready", ms: Date.now(), front: "com.fake.Editor" }) + "\n");
   let armedUntil = 0;
   let stealAt = 0;
+  let armBase = "com.fake.Editor";
+  let front = "com.fake.Editor";
   let buf = "";
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (d) => {
@@ -34,20 +36,33 @@ if (process.argv.includes("--fake-helper")) {
       buf = buf.slice(i + 1);
       const [cmd, arg] = line.split(" ");
       const now = Date.now();
+      const winMs = Number(process.env.FAKE_WINDOW_MS || 600);
       if (cmd === "arm") {
-        armedUntil = now + Number(arg || 0);
-        // 「被抢」由环境变量摆布：FAKE_STEAL=0 就是「点了个不开新页的元素」
-        stealAt = process.env.FAKE_STEAL === "0" ? 0 : now;
-        process.stdout.write(JSON.stringify({ t: "armed", ms: now, base: "com.fake.Editor" }) + "\n");
+        const ttl = Number(arg || 0);
+        if (process.env.FAKE_PRESERVE_STEAL === "1" && now <= armedUntil && stealAt > 0 && now - stealAt <= winMs) {
+          // 保留原 armBase / stealAt，仅延长武装有效期
+          armedUntil = Math.max(armedUntil, now + ttl);
+          process.stdout.write(JSON.stringify({ t: "armed", ms: now, base: armBase, preserved: true }) + "\n");
+        } else {
+          armedUntil = now + ttl;
+          armBase = front;
+          // 「被抢」由环境变量摆布：FAKE_STEAL=0 就是「点了个不开新页的元素」
+          stealAt = process.env.FAKE_STEAL === "0" ? 0 : now;
+          if (stealAt > 0 && process.env.FAKE_PRESERVE_STEAL === "1") front = "com.fake.Browser";
+          process.stdout.write(JSON.stringify({ t: "armed", ms: now, base: armBase }) + "\n");
+        }
       } else if (cmd === "confirm") {
         if (now > armedUntil) process.stdout.write(JSON.stringify({ t: "skip", ms: now, why: "not-armed" }) + "\n");
         else if (!stealAt) process.stdout.write(JSON.stringify({ t: "skip", ms: now, why: "no-steal" }) + "\n");
-        else if (now - stealAt > Number(process.env.FAKE_WINDOW_MS || 600))
+        else if (now - stealAt > winMs)
           process.stdout.write(JSON.stringify({ t: "skip", ms: now, why: "late" }) + "\n");
-        else
+        else {
           process.stdout.write(
-            JSON.stringify({ t: "restore", ms: now, to: "com.fake.Editor", ok: true, exposureMs: now - stealAt }) + "\n"
+            JSON.stringify({ t: "restore", ms: now, to: armBase, ok: true, exposureMs: now - stealAt }) + "\n"
           );
+          stealAt = 0;
+          front = armBase;
+        }
       } else if (cmd === "disarm") {
         armedUntil = 0;
         stealAt = 0;
@@ -392,6 +407,47 @@ async function main() {
     check("自定义启动器不比对、不致命", rc.fatal === null && rc.line.includes("/my/launcher"), JSON.stringify(rc));
 
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  section("16. 多配置并发 arm() 竞态：活跃未确认 steal 不得被另一配置的 arm 抹掉");
+  {
+    // 病灶（多 Chrome profile 并发时高频触发）：Profile A 触发新页抢走前台（stealAt > 0）后，
+    // 在 extension 发回 foreground-restore 的 ~15ms 窗口里，Profile B 恰好下发工具调 arm()。
+    // 旧实现（stagefinch-fg.swift:84-91）无条件覆盖 armBase = front（此时已是 Chrome）并清零
+    // stealer/stealAt，导致随后到达的 confirm 被误判成 no-steal、前台归还失效。
+    const swiftPath = path.join(path.dirname(SELF), "..", "native-host", "mac-foreground", "stagefinch-fg.swift");
+    const swiftSrc = fs.readFileSync(swiftPath, "utf8");
+    const armStart = swiftSrc.indexOf("func arm(");
+    const disarmStart = swiftSrc.indexOf("func disarm(", armStart);
+    const armBody = armStart >= 0 && disarmStart > armStart ? swiftSrc.slice(armStart, disarmStart) : "";
+
+    check("stagefinch-fg.swift 里找得到 func arm() 源码段", armBody.length > 0);
+    // 修复后 arm() 在 t <= armUntil && stealAt > 0 && t - stealAt <= CONFIRM_WINDOW_MS 成立时
+    // 只顺延 armUntil（不覆盖 armBase、不清零 stealAt/stealer）。旧代码里根本没有对 stealAt /
+    // CONFIRM_WINDOW_MS 的前置守卫，直接无条件覆盖 armBase = front + stealAt = 0。
+    const hasStealGuard =
+      /stealAt\s*>\s*0/.test(armBody) &&
+      /CONFIRM_WINDOW_MS/.test(armBody) &&
+      /armUntil/.test(armBody);
+    const guardIdx = armBody.search(/stealAt\s*>\s*0/);
+    const clobberIdx = armBody.indexOf("armBase = front");
+    check(
+      "stagefinch-fg.swift 的 arm() 在覆盖 armBase/stealAt 前守卫活跃未确认 steal 窗口",
+      hasStealGuard && guardIdx >= 0 && clobberIdx > guardIdx,
+      armBody.replace(/\s+/g, " ").slice(0, 260)
+    );
+
+    // 协议层并发验证：单条 guard 连续收到 Profile A 的 arm → 被抢 → Profile B 的二次 arm → confirm，
+    // 在遵守上述状态机语义的 helper 上必须仍向原始 armBase 发出 restore，不退化成 no-steal。
+    const g = helperGuard({ FAKE_PRESERVE_STEAL: "1" });
+    g.arm();
+    await until(() => g.events().filter((e) => e.t === "armed").length >= 1);
+    g.arm(); // 模拟 Profile B 在 steal 未 confirm 窗口内并发 arm()
+    await until(() => g.events().filter((e) => e.t === "armed").length >= 2);
+    g.confirm({ profileId: "p_a00001" });
+    const ev = await until(() => g.events().find((e) => e.t === "restore"));
+    check("并发二次 arm() 后 confirm 仍能收到 restore（还给最初的 Editor，不是被覆盖后的浏览器）", !!ev && ev.to === "com.fake.Editor", JSON.stringify(g.events()));
+    g.stop();
   }
 
   console.log(`\n${fail === 0 ? "\x1b[32m" : "\x1b[31m"}${pass} 通过, ${fail} 失败\x1b[0m`);

@@ -1920,15 +1920,40 @@ function makeChrome(state) {
     // 于是「新起一个 sw 实例」能读到上一个存进去的东西
     storage: {
       session: {
-        get: async (key) => (key in state.storage ? { [key]: state.storage[key] } : {}),
+        get: async (key) => {
+          if (key == null) return { ...state.storage };
+          if (Array.isArray(key)) {
+            const out = {};
+            for (const k of key) if (k in state.storage) out[k] = state.storage[k];
+            return out;
+          }
+          if (typeof key === "object") {
+            const out = {};
+            for (const [k, def] of Object.entries(key)) out[k] = k in state.storage ? state.storage[k] : def;
+            return out;
+          }
+          return key in state.storage ? { [key]: state.storage[key] } : {};
+        },
         set: async (obj) => Object.assign(state.storage, obj),
       },
-      // session 存跨调用的会话状态（SW 被回收要捞回来），local 存用户偏好
-      // （光标开关，该活过浏览器重启）。两者语义不同，桩里也分开
+      // session 存跨调用的会话状态（SW 被回收要捞回来），local 存用户偏好与单配置身份
+      // （该活过浏览器重启且绝不跨账号同步）。两者语义不同，桩里也分开
       local: {
-        // 真实 API：get(null) 给整个 store（认领账本靠它遍历自己的 key）
-        get: async (key) =>
-          key == null ? { ...state.localStorage } : key in state.localStorage ? { [key]: state.localStorage[key] } : {},
+        // 真实 API：get(null) 给整个 store，支持 string / string[] / defaults object
+        get: async (key) => {
+          if (key == null) return { ...state.localStorage };
+          if (Array.isArray(key)) {
+            const out = {};
+            for (const k of key) if (k in state.localStorage) out[k] = state.localStorage[k];
+            return out;
+          }
+          if (typeof key === "object") {
+            const out = {};
+            for (const [k, def] of Object.entries(key)) out[k] = k in state.localStorage ? state.localStorage[k] : def;
+            return out;
+          }
+          return key in state.localStorage ? { [key]: state.localStorage[key] } : {};
+        },
         set: async (obj) => Object.assign(state.localStorage, obj),
         remove: async (keys) => {
           for (const k of Array.isArray(keys) ? keys : [keys]) delete state.localStorage[k];
@@ -1937,8 +1962,21 @@ function makeChrome(state) {
       // sync 随 Google 账号跨设备漫游：用户偏好（sepWin / cursorOn）的首选存放地。
       // 另一台设备写入的漫游到本机时，真实 Chrome 会发 onChanged(area:"sync")
       sync: {
-        get: async (key) =>
-          key == null ? { ...state.syncStorage } : key in (state.syncStorage = state.syncStorage || {}) ? { [key]: state.syncStorage[key] } : {},
+        get: async (key) => {
+          const store = (state.syncStorage = state.syncStorage || {});
+          if (key == null) return { ...store };
+          if (Array.isArray(key)) {
+            const out = {};
+            for (const k of key) if (k in store) out[k] = store[k];
+            return out;
+          }
+          if (typeof key === "object") {
+            const out = {};
+            for (const [k, def] of Object.entries(key)) out[k] = k in store ? store[k] : def;
+            return out;
+          }
+          return key in store ? { [key]: store[key] } : {};
+        },
         set: async (obj) => Object.assign((state.syncStorage = state.syncStorage || {}), obj),
       },
       onChanged: listeners(),
@@ -2052,6 +2090,7 @@ function loadSw(state, chromeOver, patchSrc) {
     RegExp,
     URL,
     URLSearchParams,
+    crypto: globalThis.crypto,
     // 上传的兜底分支会 new Event("change")。沙箱里没有这个构造器时
     // 它会抛 ReferenceError 并被 try/catch 吞掉——表现为「补发没发生」，
     // 看起来像产品 bug，实际是桩缺东西。
@@ -20014,6 +20053,550 @@ console.log("\n\x1b[1mWS-5 10x 全量升级回归：M-01..M-13 & A-01..A-12 确�
       afterMidOk === 0 && afterMidErr === 1 && afterMidMutate2 === 1 && afterLastOk === 2,
       JSON.stringify({ afterMidOk, afterMidErr, afterMidMutate2, afterLastOk })
     );
+  }
+}
+
+// =====================================================================
+// 多 Chrome 配置文件：SW 身份/冲突轮换 + 可执行弹窗 VM/Mock-DOM + 暗色 CSS 卫生 + 4 语言 i18n 守卫
+// =====================================================================
+console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可执行弹窗 DOM、主题 CSS 与 4 语言 i18n 守卫\x1b[0m");
+{
+  // --- 1. SW 身份（aic-profile-id 仅落 local 绝不落 sync）、openHosts、host-ping、profile-id-conflict 轮换、cluster-state 与 popup-profile-*
+  {
+    const st = freshState();
+    st.tabs = [
+      { id: 1, windowId: 10, title: "Secret Path", url: "https://github.com/org/private?token=abc", active: true, status: "complete" },
+      { id: 2, windowId: 10, title: "GitHub 2", url: "https://github.com/issues", active: false, status: "complete" },
+      { id: 3, windowId: 10, title: "Admin", url: "https://admin.corp.example/orders", active: false, status: "complete" },
+      { id: 4, windowId: 10, title: "Extensions", url: "chrome://extensions", active: false, status: "complete" },
+      { id: 5, windowId: 10, title: "Local File", url: "file:///etc/passwd", active: false, status: "complete" },
+    ];
+    loadSw(st);
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 按 #13 约定：冷启动先同步发 provisional hello，下一微任务发带 profileId 的完整 hello
+    const fullHello = [...st.sent].reverse().find((m) => m.type === "hello" && m.role === "extension" && typeof m.profileId === "string");
+    const pid = fullHello?.profileId;
+    check("SW 发出带合法 profileId (p_*) 与 runtimeId 的扩展 hello", /^p_[a-f0-9]{8,}$/.test(String(pid || "")) && typeof fullHello?.runtimeId === "string" && fullHello.runtimeId.length > 0, JSON.stringify(fullHello));
+    check("aic-profile-id 落盘在 chrome.storage.local 且绝不写入 chrome.storage.sync", typeof pid === "string" && /^p_/.test(pid) && st.localStorage["aic-profile-id"] === pid && !("aic-profile-id" in (st.syncStorage || {})), JSON.stringify({ pid, local: st.localStorage["aic-profile-id"], sync: Object.keys(st.syncStorage || {}) }));
+    check("aic-runtime-id 存入 chrome.storage.session（扛 30s SW 回收且不落盘）", typeof st.storage["aic-runtime-id"] === "string" && st.storage["aic-runtime-id"] === fullHello?.runtimeId, JSON.stringify(st.storage["aic-runtime-id"]));
+
+    const hosts = Array.isArray(fullHello?.meta?.openHosts) ? fullHello.meta.openHosts : [];
+    const hostStr = JSON.stringify(hosts);
+    check(
+      "openHosts 严格仅提 http/https 的 host 并按频次降序（零 chrome://、零 file://、零路径/查询/标题）",
+      hosts.length === 2 &&
+        hosts[0]?.host === "github.com" && hosts[0]?.count === 2 &&
+        hosts[1]?.host === "admin.corp.example" && hosts[1]?.count === 1 &&
+        !hostStr.includes("private") && !hostStr.includes("token") && !hostStr.includes("chrome") && !hostStr.includes("passwd"),
+      hostStr
+    );
+
+    // host-ping → 立即回 host-pong
+    st.sent.length = 0;
+    await st.hostPort.onMessage._fire({ type: "host-ping", id: "hp-42" });
+    check("SW 收到 host-ping 立即回复匹配 id 的 host-pong", st.sent.some((m) => m.type === "host-pong" && m.id === "hp-42"), JSON.stringify(st.sent));
+
+    // profile-id-conflict（非法 suggestedId 必须拒绝，合法 suggestedId 必须轮换 storage.local 并重发 hello）
+    st.sent.length = 0;
+    await st.hostPort.onMessage._fire({ type: "profile-id-conflict", profileId: pid, suggestedId: "../BAD!!" });
+    await new Promise((r) => setTimeout(r, 20));
+    check("非法 suggestedId 被 fail-closed 忽略，不篡改 aic-profile-id", typeof pid === "string" && st.localStorage["aic-profile-id"] === pid, JSON.stringify({ pid, local: st.localStorage["aic-profile-id"] }));
+
+    st.sent.length = 0;
+    await st.hostPort.onMessage._fire({ type: "profile-id-conflict", profileId: pid, suggestedId: "p_beef1234" });
+    await new Promise((r) => setTimeout(r, 30));
+    const reHello = [...st.sent].reverse().find((m) => m.type === "hello" && m.role === "extension");
+    check(
+      "合法 profile-id-conflict 立即轮换 chrome.storage.local 的 aic-profile-id 并重发新 hello",
+      st.localStorage["aic-profile-id"] === "p_beef1234" && reHello?.profileId === "p_beef1234",
+      JSON.stringify({ stored: st.localStorage["aic-profile-id"], reHello })
+    );
+
+    // cluster-state 缓存并透出到 popup-status 的 selfProfile / cluster
+    await st.hostPort.onMessage._fire({
+      type: "cluster-state",
+      ownerPid: 12345,
+      ownerVersion: "0.64.0",
+      defaultProfileId: "p_beef1234",
+      defaultOnline: true,
+      offlineDefault: null,
+      shareHostHints: true,
+      profiles: [
+        { profileId: "p_beef1234", label: "工作主号", note: "SSO", browser: "Chrome 152", isDefault: true, version: "0.64.0", activeSessions: 0, openTabCount: 5 },
+        { profileId: "p_other999", label: "个人副号", note: "生活", browser: "Chrome 152", isDefault: false, version: "0.64.0", activeSessions: 1, openTabCount: 2 },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const pSt = await new Promise((resolve) => st.chrome.runtime.onMessage._fire({ type: "popup-status" }, {}, resolve));
+    check(
+      "popup-status 带出 selfProfile 与 cluster（同步 config 真源 label/note）",
+      pSt?.selfProfile?.profileId === "p_beef1234" &&
+        pSt?.selfProfile?.label === "工作主号" &&
+        pSt?.selfProfile?.isDefault === true &&
+        Array.isArray(pSt?.cluster?.profiles) &&
+        pSt.cluster.profiles.length === 2,
+      JSON.stringify({ selfProfile: pSt?.selfProfile, clusterCount: pSt?.cluster?.profiles?.length })
+    );
+
+    // popup-profile-save / set-default / share-hosts 经 host config-set 落盘，且受 sender.id 守卫
+    let foreignDone = false;
+    st.chrome.runtime.onMessage._fire({ type: "popup-profile-save", label: "hacked", note: "x" }, { id: "evil-other-ext" }, () => (foreignDone = true));
+    check("外来 sender.id 的 popup-profile-save 被忽略", foreignDone === false);
+
+    st.sent.length = 0;
+    const saveP = new Promise((resolve) => st.chrome.runtime.onMessage._fire({ type: "popup-profile-save", label: "研发号", note: "内网" }, {}, resolve));
+    await new Promise((r) => setTimeout(r, 20));
+    const cfgSaveMsg = st.sent.find((m) => m.type === "config-set");
+    check(
+      "popup-profile-save 转发 config-set（chromeProfiles.profiles[selfId]）并更新本地缓存",
+      !!cfgSaveMsg?.patch?.chromeProfiles?.profiles?.p_beef1234 &&
+        cfgSaveMsg.patch.chromeProfiles.profiles.p_beef1234.label === "研发号" &&
+        st.localStorage["aic-profile-meta"]?.label === "研发号",
+      JSON.stringify({ cfgSaveMsg, meta: st.localStorage["aic-profile-meta"] })
+    );
+    if (cfgSaveMsg) st.hostPort.onMessage._fire({ type: "config-result", id: cfgSaveMsg.id, ok: true, value: { version: 1, tools: { profile: "full", disable: [], enable: [] }, chromeProfiles: { defaultId: "p_beef1234", shareHostHints: true, profiles: { p_beef1234: { label: "研发号", note: "内网" } } } } });
+    await Promise.race([saveP, new Promise((r) => setTimeout(r, 100))]);
+
+    st.sent.length = 0;
+    const defP = new Promise((resolve) => st.chrome.runtime.onMessage._fire({ type: "popup-profile-set-default", profileId: "p_other999" }, {}, resolve));
+    await new Promise((r) => setTimeout(r, 20));
+    const cfgDefMsg = st.sent.find((m) => m.type === "config-set");
+    check("popup-profile-set-default 转发 config-set({ chromeProfiles: { defaultId } })", cfgDefMsg?.patch?.chromeProfiles?.defaultId === "p_other999", JSON.stringify(cfgDefMsg));
+    if (cfgDefMsg) st.hostPort.onMessage._fire({ type: "config-result", id: cfgDefMsg.id, ok: true, value: { version: 1, tools: { profile: "full", disable: [], enable: [] }, chromeProfiles: { defaultId: "p_other999", shareHostHints: true, profiles: {} } } });
+    await Promise.race([defP, new Promise((r) => setTimeout(r, 100))]);
+
+    st.sent.length = 0;
+    const shP = new Promise((resolve) => st.chrome.runtime.onMessage._fire({ type: "popup-profile-share-hosts", enabled: false }, {}, resolve));
+    await new Promise((r) => setTimeout(r, 20));
+    const cfgShMsg = st.sent.find((m) => m.type === "config-set");
+    check("popup-profile-share-hosts 转发 config-set({ chromeProfiles: { shareHostHints: false } })", cfgShMsg?.patch?.chromeProfiles?.shareHostHints === false, JSON.stringify(cfgShMsg));
+    if (cfgShMsg) st.hostPort.onMessage._fire({ type: "config-result", id: cfgShMsg.id, ok: true, value: { version: 1, tools: { profile: "full", disable: [], enable: [] }, chromeProfiles: { defaultId: "p_other999", shareHostHints: false, profiles: {} } } });
+    await Promise.race([shP, new Promise((r) => setTimeout(r, 100))]);
+  }
+
+  // --- 2. 可执行弹窗 VM/Mock-DOM 测试（真跑 extension/popup.js + extension/popup-ui.js，不是只靠正则）
+  {
+    const popupHtml = fs.readFileSync(path.join(ROOT, "extension", "popup.html"), "utf8");
+    const popupJs = fs.readFileSync(path.join(ROOT, "extension", "popup.js"), "utf8");
+    const popupUiJs = fs.readFileSync(path.join(ROOT, "extension", "popup-ui.js"), "utf8");
+
+    // 静态结构守卫：约定好的 4 个多配置 DOM ID 与既有 #profile 互不冲突
+    for (const id of ["prof-strip", "prof-drawer", "prof-prefs"]) {
+      check(`popup.html 包含多配置容器 id="${id}"`, new RegExp(`id="${id}"`).test(popupHtml));
+    }
+    check("popup.html 仍保留工具档位 id=\"profile\" 且无重名冲突", (popupHtml.match(/id="profile"/g) || []).length === 1);
+
+    // 构造轻量级可执行 DOM 树：从 popup.html 提取全部静态元素 ID 及父子关系
+    function buildPopupDom(html) {
+      const byId = new Map();
+      const innerHtmlWrites = [];
+      const allNodes = [];
+      const mkNode = (tag, id = "") => {
+        const classes = new Set();
+        const attrs = {};
+        const listeners = {};
+        const children = [];
+        let _text = "";
+        let _html = "";
+        let _value = "";
+        let _checked = false;
+        let _hidden = false;
+        const node = {
+          nodeType: 1,
+          tagName: String(tag || "DIV").toUpperCase(),
+          parentNode: null,
+          children,
+          childNodes: children,
+          style: {
+            _props: {},
+            setProperty(k, v) { this._props[k] = v; },
+            getPropertyValue(k) { return this._props[k] || ""; },
+          },
+          dataset: {},
+          type: "",
+          name: "",
+          title: "",
+          disabled: false,
+          href: "",
+          src: "",
+          alt: "",
+          target: "",
+          placeholder: "",
+          maxLength: 0,
+          classList: {
+            add: (...cs) => cs.forEach((c) => c && classes.add(c)),
+            remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+            toggle: (c, f) => (f === undefined ? (classes.has(c) ? (classes.delete(c), false) : (classes.add(c), true)) : (f ? classes.add(c) : classes.delete(c), !!f)),
+            contains: (c) => classes.has(c),
+          },
+          get id() { return attrs.id || ""; },
+          set id(v) {
+            attrs.id = String(v);
+            if (attrs.id) byId.set(attrs.id, node);
+          },
+          get className() { return [...classes].join(" "); },
+          set className(v) {
+            classes.clear();
+            for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
+          },
+          get hidden() { return _hidden; },
+          set hidden(v) { _hidden = !!v; },
+          get value() { return _value; },
+          set value(v) { _value = String(v ?? ""); },
+          get checked() { return _checked; },
+          set checked(v) { _checked = !!v; },
+          get textContent() {
+            if (children.length === 0) return _text;
+            return _text + children.map((c) => (typeof c === "string" ? c : c.textContent)).join("");
+          },
+          set textContent(v) {
+            children.length = 0;
+            _text = String(v ?? "");
+          },
+          get innerHTML() { return _html; },
+          set innerHTML(v) {
+            const s = String(v ?? "");
+            if (s !== "") innerHtmlWrites.push({ id: node.id, tag: node.tagName, html: s });
+            _html = s;
+            _text = "";
+            children.length = 0;
+          },
+          setAttribute(k, v) {
+            attrs[k] = String(v);
+            if (k === "id") byId.set(attrs.id, node);
+            if (k === "class") node.className = v;
+            if (k === "hidden") _hidden = true;
+          },
+          getAttribute(k) { return k in attrs ? attrs[k] : null; },
+          removeAttribute(k) {
+            delete attrs[k];
+            if (k === "hidden") _hidden = false;
+          },
+          append(...items) {
+            for (const it of items) {
+              if (it == null) continue;
+              if (it.nodeType === 11) {
+                for (const c of it.children.slice()) {
+                  c.parentNode = node;
+                  children.push(c);
+                }
+                it.children.length = 0;
+              } else if (typeof it === "string") {
+                children.push(it);
+              } else {
+                it.parentNode = node;
+                children.push(it);
+              }
+            }
+          },
+          appendChild(it) { node.append(it); return it; },
+          replaceWith(other) {
+            if (!node.parentNode) return;
+            const arr = node.parentNode.children;
+            const idx = arr.indexOf(node);
+            if (idx >= 0) {
+              other.parentNode = node.parentNode;
+              arr.splice(idx, 1, other);
+            }
+          },
+          addEventListener(t, fn) { (listeners[t] = listeners[t] || []).push(fn); },
+          removeEventListener(t, fn) { if (listeners[t]) listeners[t] = listeners[t].filter((f) => f !== fn); },
+          dispatchEvent(ev) {
+            const e = typeof ev === "string" ? { type: ev, target: node, currentTarget: node, preventDefault() {}, stopPropagation() {} } : { target: node, currentTarget: node, preventDefault() {}, stopPropagation() {}, ...ev };
+            for (const fn of (listeners[e.type] || []).slice()) fn(e);
+            return true;
+          },
+          click() { node.dispatchEvent({ type: "click" }); },
+          focus() {},
+          select() {},
+          matches(sel) {
+            const s = String(sel).trim();
+            if (s.startsWith("#")) return node.id === s.slice(1);
+            if (s.startsWith(".")) return classes.has(s.slice(1));
+            if (s.includes("[")) {
+              const m = /^([a-z0-9]*)?\[([^=\]]+)(?:=["']?([^"'\]]+)["']?)?\]$/i.exec(s);
+              if (m) {
+                if (m[1] && node.tagName.toLowerCase() !== m[1].toLowerCase()) return false;
+                const val = m[2] === "type" ? node.type : m[2] === "name" ? node.name : node.getAttribute(m[2]);
+                return m[3] === undefined ? val != null : String(val) === m[3];
+              }
+            }
+            return node.tagName.toLowerCase() === s.toLowerCase();
+          },
+          querySelectorAll(sel) {
+            const parts = String(sel).trim().split(/\s+/);
+            const out = [];
+            const walk = (n) => {
+              for (const c of n.children) {
+                if (typeof c === "string") continue;
+                const last = parts[parts.length - 1];
+                if (c.matches(last)) {
+                  if (parts.length === 1) out.push(c);
+                  else {
+                    let anc = c.parentNode;
+                    let matched = false;
+                    while (anc) {
+                      if (anc.matches(parts[0])) { matched = true; break; }
+                      anc = anc.parentNode;
+                    }
+                    if (matched) out.push(c);
+                  }
+                }
+                walk(c);
+              }
+            };
+            walk(node);
+            return out;
+          },
+          querySelector(sel) { return node.querySelectorAll(sel)[0] || null; },
+        };
+        if (id) node.id = id;
+        allNodes.push(node);
+        return node;
+      };
+
+      const body = mkNode("body");
+      // 扫描 popup.html 中所有带 id 的元素（含 hidden 属性与 input type/value）
+      for (const m of html.matchAll(/<([a-z][a-z0-9-]*)\b([^>]*)>/gi)) {
+        const tag = m[1];
+        const attrStr = m[2] || "";
+        const idM = /\bid="([^"]+)"/.exec(attrStr);
+        if (!idM) continue;
+        const n = mkNode(tag, idM[1]);
+        const clsM = /\bclass="([^"]+)"/.exec(attrStr);
+        if (clsM) n.className = clsM[1];
+        if (/\bhidden\b/.test(attrStr)) n.hidden = true;
+        const titleM = /\btitle="([^"]*)"/.exec(attrStr);
+        if (titleM) n.title = titleM[1];
+        const typeM = /\btype="([^"]+)"/.exec(attrStr);
+        if (typeM) n.type = typeM[1];
+        body.append(n);
+      }
+      // 给 #profile 挂入两个单选框，满足 popup.js cfgShow
+      const tierBox = byId.get("profile");
+      if (tierBox) {
+        for (const v of ["observe", "full"]) {
+          const inp = mkNode("input");
+          inp.type = "radio";
+          inp.name = "tier";
+          inp.value = v;
+          tierBox.append(inp);
+        }
+      }
+      const doc = {
+        body,
+        getElementById: (id) => byId.get(id) || null,
+        createElement: (tag) => mkNode(tag),
+        createDocumentFragment: () => ({ nodeType: 11, children: [], append(...xs) { this.children.push(...xs); } }),
+        querySelector: (sel) => body.querySelector(sel),
+        querySelectorAll: (sel) => body.querySelectorAll(sel),
+      };
+      return { doc, byId, innerHtmlWrites, allNodes };
+    }
+
+    async function runPopupWithStatus(statusPayload) {
+      const { doc, byId, innerHtmlWrites, allNodes } = buildPopupDom(popupHtml);
+      const sentMsgs = [];
+      let statusCb = null;
+      const sandbox = {
+        document: doc,
+        console,
+        URL,
+        Map,
+        Set,
+        Array,
+        Object,
+        String,
+        Number,
+        Boolean,
+        Date,
+        Math,
+        RegExp,
+        JSON,
+        Promise,
+        setTimeout: (fn) => { return 0; },
+        clearTimeout: () => {},
+        setInterval: () => 0,
+        clearInterval: () => {},
+        MutationObserver: class {
+          constructor(cb) { this._cb = cb; }
+          observe() {}
+          disconnect() {}
+        },
+        navigator: { clipboard: { writeText: async () => {} } },
+        aicUpdateCheck: { check: async () => ({ latest: null, hasUpdate: false, channel: "unpacked" }) },
+        chrome: {
+          runtime: {
+            lastError: undefined,
+            getManifest: () => ({ version: "0.64.0" }),
+            sendMessage: (msg, cb) => {
+              sentMsgs.push(msg);
+              if (msg.type === "popup-status") {
+                statusCb = cb;
+                cb?.(statusPayload);
+              } else if (msg.type === "popup-config") {
+                cb?.({ ok: true, value: { version: 1, tools: { profile: "full", disable: [], enable: [] }, chromeProfiles: { defaultId: statusPayload?.cluster?.defaultProfileId ?? null, shareHostHints: statusPayload?.selfProfile?.shareHostHints ?? true, profiles: {} } } });
+              } else if (msg.type === "popup-cookie-gate") {
+                cb?.({ asks: [], grants: [], onceGrants: [] });
+              } else if (msg.type === "popup-cursor" || msg.type === "popup-sepwin") {
+                cb?.({ on: true });
+              } else {
+                cb?.({ ok: true });
+              }
+            },
+          },
+          tabs: { get: async () => ({}) },
+        },
+        close: () => {},
+      };
+      sandbox.window = sandbox;
+      sandbox.globalThis = sandbox;
+      const ctx = vm.createContext(sandbox);
+      vm.runInContext(popupJs + "\n;\n" + popupUiJs, ctx, { filename: "popup-bundle.js" });
+      await new Promise((r) => setTimeout(r, 30));
+      return { doc, byId, innerHtmlWrites, allNodes, sentMsgs, sandbox };
+    }
+
+    // (a) 单配置模式：#prof-strip 与 #prof-drawer 保持隐藏，零视觉膨胀
+    const singleRun = await runPopupWithStatus({
+      connected: true,
+      version: "0.64.0",
+      sessions: [],
+      orphans: [],
+      selfProfile: { profileId: "p_solo0001", label: "", note: "", browser: "Chrome 152", isDefault: false, shareHostHints: true },
+      cluster: {
+        defaultProfileId: null,
+        defaultOnline: false,
+        offlineDefault: null,
+        shareHostHints: true,
+        profiles: [{ profileId: "p_solo0001", label: "", note: "", browser: "Chrome 152", isDefault: false, version: "0.64.0", activeSessions: 0, openTabCount: 2 }],
+      },
+    });
+    check(
+      "可执行弹窗（1 配置）：#prof-strip 与 #prof-drawer 均保持 hidden（单配置零视觉噪音）",
+      singleRun.byId.get("prof-strip")?.hidden === true && singleRun.byId.get("prof-drawer")?.hidden === true,
+      JSON.stringify({ stripHidden: singleRun.byId.get("prof-strip")?.hidden, drawerHidden: singleRun.byId.get("prof-drawer")?.hidden })
+    );
+
+    // (b) 多配置模式 + XSS 注入载荷（<img src=x onerror=alert(1)> / <script>）：
+    //     #prof-strip 显示、#prof-other-note 提示其它配置活跃、展开 #prof-drawer 列出全部配置、零 innerHTML XSS
+    const XSS_LABEL = '<img src=x onerror="alert(1)">工作号';
+    const XSS_NOTE = "<script>window.__pwn=1</script>公司";
+    const multiRun = await runPopupWithStatus({
+      connected: true,
+      version: "0.64.0",
+      sessions: [],
+      orphans: [],
+      selfProfile: { profileId: "p_work0001", label: XSS_LABEL, note: XSS_NOTE, browser: "Chrome 152", isDefault: true, shareHostHints: true },
+      cluster: {
+        defaultProfileId: "p_work0001",
+        defaultOnline: true,
+        offlineDefault: null,
+        shareHostHints: true,
+        profiles: [
+          { profileId: "p_work0001", label: XSS_LABEL, note: XSS_NOTE, browser: "Chrome 152", isDefault: true, version: "0.64.0", activeSessions: 0, openTabCount: 3 },
+          { profileId: "p_pers0002", label: "个人号", note: "日常", browser: "Chrome 152", isDefault: false, version: "0.64.0", activeSessions: 2, openTabCount: 4 },
+        ],
+      },
+    });
+    const stripEl = multiRun.byId.get("prof-strip");
+    const drawerEl = multiRun.byId.get("prof-drawer");
+    check(
+      "可执行弹窗（2+ 配置）：#prof-strip 显示并呈现本配置名",
+      stripEl?.hidden === false && String(stripEl?.textContent || "").includes("工作号"),
+      JSON.stringify({ stripHidden: stripEl?.hidden, stripText: stripEl?.textContent?.slice(0, 120) })
+    );
+    // 点开 #prof-strip 上的展开按钮（或条本身），验证 #prof-drawer 展开并渲染两个配置
+    const toggleBtn = stripEl?.querySelector("button");
+    if (toggleBtn) toggleBtn.click();
+    if (drawerEl?.hidden !== false && stripEl) stripEl.click();
+    check(
+      "可执行弹窗（2+ 配置）：点击展开后 #prof-drawer 显示并列出全部在线配置",
+      drawerEl?.hidden === false &&
+        String(drawerEl?.textContent || "").includes("工作号") &&
+        String(drawerEl?.textContent || "").includes("个人号"),
+      JSON.stringify({ drawerHidden: drawerEl?.hidden, drawerText: drawerEl?.textContent?.slice(0, 160) })
+    );
+    const otherNoteEl = multiRun.byId.get("prof-other-note");
+    check(
+      "可执行弹窗（2+ 配置）：当前配置空闲且其它配置有活跃任务时展示 #prof-other-note",
+      !!otherNoteEl && otherNoteEl.hidden === false && /2/.test(String(otherNoteEl.textContent || "")),
+      JSON.stringify({ exists: !!otherNoteEl, hidden: otherNoteEl?.hidden, text: otherNoteEl?.textContent })
+    );
+    const renderedLiteralXss =
+      String(stripEl?.textContent || "").includes(XSS_LABEL) ||
+      String(drawerEl?.textContent || "").includes(XSS_LABEL) ||
+      multiRun.allNodes.some((n) => n.value === XSS_LABEL);
+    check(
+      "可执行弹窗 XSS 守卫：恶意 label/note 实际渲染且仅走 textContent（零非空 innerHTML 写入，零脚本/图片标签注入）",
+      renderedLiteralXss &&
+        multiRun.innerHtmlWrites.length === 0 &&
+        !multiRun.allNodes.some((n) => n.tagName === "SCRIPT") &&
+        !multiRun.allNodes.some((n) => n.tagName === "IMG" && n.src === "x"),
+      JSON.stringify({ renderedLiteralXss, innerHtmlWrites: multiRun.innerHtmlWrites })
+    );
+
+    // --- 3. Light/Dark CSS Token 卫生：新增 #prof-* / .prof-* 样式严禁硬编码亮/暗色十六进制颜色
+    const styleMatch = popupHtml.match(/<style>([\s\S]*?)<\/style>/i);
+    const css = styleMatch ? styleMatch[1] : "";
+    const profRuleLines = css
+      .split("\n")
+      .filter((l) => /#prof-|\.prof-/.test(l) || false);
+    // 提取每个含 #prof- 或 .prof- 的完整规则块
+    const profBlocks = [...css.matchAll(/([^{}]*(?:#prof-|\.prof-)[^{}]*)\{([^}]*)\}/g)].map((m) => ({
+      sel: m[1].trim(),
+      body: m[2],
+    }));
+    const rawColorLeaks = profBlocks.filter((b) => /(?:^|;)\s*(?:color|background|background-color|border-color)\s*:\s*(?:#[0-9a-fA-F]{3,8}|rgba?\()/i.test(b.body));
+    check("popup.html 包含多配置 CSS 规则（#prof-* / .prof-*）", profBlocks.length > 0, `found=${profBlocks.length} lines=${profRuleLines.length}`);
+    check(
+      "popup.html 多配置 CSS 全部使用主题 CSS 变量（零硬编码 hex/rgb 亮暗色泄漏）",
+      profBlocks.length > 0 && rawColorLeaks.length === 0,
+      JSON.stringify(rawColorLeaks)
+    );
+  }
+
+  // --- 4. 4 语言 i18n（en / zh_CN / zh_TW / ja）键集、占位符与 CWS 长度 / Yellow Argon 守卫
+  {
+    const LOCALES = ["en", "zh_CN", "zh_TW", "ja"];
+    const dicts = Object.fromEntries(
+      LOCALES.map((loc) => [
+        loc,
+        JSON.parse(fs.readFileSync(path.join(ROOT, "extension", "_locales", loc, "messages.json"), "utf8")),
+      ])
+    );
+    const baseKeys = Object.keys(dicts.en).sort();
+    const keyMismatch = LOCALES.filter((l) => JSON.stringify(Object.keys(dicts[l]).sort()) !== JSON.stringify(baseKeys));
+    check("4 套 _locales/*/messages.json 键集完全一致", keyMismatch.length === 0, JSON.stringify(keyMismatch));
+
+    const phOf = (msg) => [...new Set(String(msg || "").match(/\$[A-Za-z0-9_]+\$|\$\d+/g) || [])].sort();
+    const phMismatch = [];
+    for (const k of baseKeys) {
+      const want = JSON.stringify(phOf(dicts.en[k]?.message));
+      for (const l of LOCALES.slice(1)) {
+        if (JSON.stringify(phOf(dicts[l]?.[k]?.message)) !== want) phMismatch.push(`${l}.${k}`);
+      }
+    }
+    check("4 套 _locales 占位符集合逐键完全一致", phMismatch.length === 0, phMismatch.join(", "));
+
+    // 扫描 manifest.json (__MSG_xxx__) 及 extension/*.{html,js} (chrome.i18n.getMessage("xxx")) 引用
+    const extRoot = path.join(ROOT, "extension");
+    const refs = new Set();
+    const mfRaw = fs.readFileSync(path.join(extRoot, "manifest.json"), "utf8");
+    for (const m of mfRaw.matchAll(/__MSG_([A-Za-z0-9_]+)__/g)) refs.add(m[1]);
+    for (const f of fs.readdirSync(extRoot).filter((x) => /\.(html|js)$/.test(x))) {
+      const txt = fs.readFileSync(path.join(extRoot, f), "utf8");
+      for (const m of txt.matchAll(/i18n\.getMessage\(\s*["']([A-Za-z0-9_]+)["']/g)) refs.add(m[1]);
+    }
+    const missingRefs = [...refs].filter((k) => LOCALES.some((l) => !dicts[l]?.[k]?.message));
+    check("manifest 与扩展代码中引用的全部 i18n 键在 4 语言均存在", missingRefs.length === 0, missingRefs.join(", "));
+
+    // CWS 商店硬约束：extDescription <= 132 字符，extName 非空干净
+    const tooLong = LOCALES.filter((l) => String(dicts[l]?.extDescription?.message || "").length > 132);
+    check("4 语言 extDescription 均满足 Chrome 应用商店 <= 132 字符上限", tooLong.length === 0, tooLong.map((l) => `${l}=${dicts[l]?.extDescription?.message?.length}`).join(", "));
+    const badNames = LOCALES.filter((l) => !String(dicts[l]?.extName?.message || "").includes("Stagefinch"));
+    check("4 语言 extName 均保持 Stagefinch 品牌纯净", badNames.length === 0, badNames.join(", "));
   }
 }
 

@@ -991,5 +991,199 @@ console.log("\n\x1b[1mM-12 (B-03): tools 非对象与 disable/enable 非数组�
   }
 }
 
+console.log("\n\x1b[1m多 Chrome 配置文件：chromeProfiles 配置真源、向后兼容与 12 入口工具 Schema 契约\x1b[0m");
+{
+  // 1) DEFAULTS & normalize() 合法 chromeProfiles
+  check(
+    "DEFAULTS 含 chromeProfiles 默认结构（defaultId:null, shareHostHints:true, profiles:{}）",
+    cfg.DEFAULTS?.chromeProfiles?.defaultId === null &&
+      cfg.DEFAULTS?.chromeProfiles?.shareHostHints === true &&
+      cfg.DEFAULTS?.chromeProfiles?.profiles !== null &&
+      typeof cfg.DEFAULTS?.chromeProfiles?.profiles === "object" &&
+      !Array.isArray(cfg.DEFAULTS?.chromeProfiles?.profiles),
+    JSON.stringify(cfg.DEFAULTS?.chromeProfiles)
+  );
+
+  const okProf = cfg.normalize({
+    version: 1,
+    tools: { profile: "observe" },
+    chromeProfiles: {
+      defaultId: "p_a1b2c3d4",
+      shareHostHints: false,
+      profiles: {
+        p_a1b2c3d4: { label: "工作主号", note: "公司 SSO" },
+        p_b2c3d4e5: { label: "个人号", note: "" },
+      },
+    },
+  });
+  check(
+    "合法 chromeProfiles 通过 normalize 且零 problems（不把 chromeProfiles 当未知顶层字段）",
+    okProf.value !== null &&
+      okProf.problems.length === 0 &&
+      okProf.value.chromeProfiles?.defaultId === "p_a1b2c3d4" &&
+      okProf.value.chromeProfiles?.shareHostHints === false &&
+      okProf.value.chromeProfiles?.profiles?.p_a1b2c3d4?.label === "工作主号",
+    JSON.stringify(okProf)
+  );
+
+  // 2) 非法 chromeProfiles 严格失败关闭（value === null，绝不静默回落）
+  const badCases = [
+    ["chromeProfiles 为非对象字符串", { chromeProfiles: "bad" }],
+    ["chromeProfiles 为数组", { chromeProfiles: [] }],
+    ["chromeProfiles 为 null", { chromeProfiles: null }],
+    ["defaultId 为非字符串数字", { chromeProfiles: { defaultId: 123 } }],
+    ["defaultId 格式非法（大写/路径穿越）", { chromeProfiles: { defaultId: "../Evil" } }],
+    ["defaultId 为空串", { chromeProfiles: { defaultId: "" } }],
+    ["shareHostHints 为非布尔字符串", { chromeProfiles: { shareHostHints: "false" } }],
+    ["profiles 为数组", { chromeProfiles: { profiles: [] } }],
+    ["profiles 含非法 ID 键", { chromeProfiles: { profiles: { "BAD ID": { label: "x" } } } }],
+    ["profiles 条目为非对象", { chromeProfiles: { profiles: { p_a1b2c3d4: "bad" } } }],
+    ["profiles 条目 label 为非字符串", { chromeProfiles: { profiles: { p_a1b2c3d4: { label: 42 } } } }],
+    ["profiles 条目 note 为非字符串", { chromeProfiles: { profiles: { p_a1b2c3d4: { note: ["x"] } } } }],
+  ];
+  for (const [desc, raw] of badCases) {
+    const r = cfg.normalize(raw);
+    check(`非法配置严格失败关闭：${desc}`, r.value === null && r.problems.length > 0, JSON.stringify(r));
+  }
+
+  // 3) 真实 host.mjs config-set：chromeProfiles 与 tools 局部合并互不抹除 + 非法补丁拒写
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-cfg-mp-"));
+    const file = path.join(dir, "config.json");
+    const HOST = path.join(ROOT, "native-host", "host.mjs");
+    const frame = (o) => {
+      const body = Buffer.from(JSON.stringify(o), "utf8");
+      const head = Buffer.allocUnsafe(4);
+      head.writeUInt32LE(body.length, 0);
+      return Buffer.concat([head, body]);
+    };
+    const child = spawn(process.execPath, [HOST], {
+      stdio: ["pipe", "pipe", "ignore"],
+      env: { ...process.env, HOME: dir, USERPROFILE: dir, STAGEFINCH_SOCK: path.join(dir, "s.sock") },
+    });
+    const replies = [];
+    let hbuf = Buffer.alloc(0);
+    child.stdout.on("data", (d) => {
+      hbuf = Buffer.concat([hbuf, d]);
+      for (;;) {
+        if (hbuf.length < 4) return;
+        const len = hbuf.readUInt32LE(0);
+        if (hbuf.length < 4 + len) return;
+        replies.push(JSON.parse(hbuf.subarray(4, 4 + len).toString("utf8")));
+        hbuf = hbuf.subarray(4 + len);
+      }
+    });
+    const waitReply = (id, ms = 4000) =>
+      new Promise((resolve) => {
+        const t0 = Date.now();
+        const poll = () => {
+          const hit = replies.find((r) => r.type === "config-result" && r.id === id);
+          if (hit) return resolve(hit);
+          if (Date.now() - t0 > ms) return resolve(null);
+          setTimeout(poll, 30);
+        };
+        poll();
+      });
+
+    // 先写已有 tools 设置，再通过 host config-set 写 chromeProfiles：不得抹掉 tools.profile / disable
+    cfg.saveSync({ tools: { profile: "observe", disable: ["browser_batch"] } }, file);
+    child.stdin.write(
+      frame({
+        type: "config-set",
+        id: "mp1",
+        patch: { chromeProfiles: { defaultId: "p_work1111", profiles: { p_work1111: { label: "工作", note: "SSO" } } } },
+      })
+    );
+    const mp1 = await waitReply("mp1");
+    check(
+      "host config-set 写 chromeProfiles 成功且不抹掉已有 tools 设置",
+      mp1?.ok === true &&
+        mp1.value?.tools?.profile === "observe" &&
+        JSON.stringify(mp1.value?.tools?.disable) === '["browser_batch"]' &&
+        mp1.value?.chromeProfiles?.defaultId === "p_work1111" &&
+        mp1.value?.chromeProfiles?.profiles?.p_work1111?.label === "工作",
+      JSON.stringify(mp1)
+    );
+
+    // 增量添加第二个 profile 与切 shareHostHints：不抹掉第一个 profile 与 defaultId
+    child.stdin.write(
+      frame({
+        type: "config-set",
+        id: "mp2",
+        patch: { chromeProfiles: { shareHostHints: false, profiles: { p_pers2222: { label: "个人", note: "日常" } } } },
+      })
+    );
+    const mp2 = await waitReply("mp2");
+    check(
+      "host config-set 局部合并第二个 chromeProfile 时保留同级条目与 defaultId",
+      mp2?.ok === true &&
+        mp2.value?.chromeProfiles?.defaultId === "p_work1111" &&
+        mp2.value?.chromeProfiles?.shareHostHints === false &&
+        mp2.value?.chromeProfiles?.profiles?.p_work1111?.label === "工作" &&
+        mp2.value?.chromeProfiles?.profiles?.p_pers2222?.label === "个人",
+      JSON.stringify(mp2)
+    );
+
+    // 向后兼容：只带 tools 的旧版 config-set 补丁必须保留已有的 chromeProfiles
+    child.stdin.write(frame({ type: "config-set", id: "mp3", patch: { tools: { profile: "full" } } }));
+    const mp3 = await waitReply("mp3");
+    check(
+      "旧版 tools-only config-set 补丁保持向后兼容且完整保留 chromeProfiles",
+      mp3?.ok === true &&
+        mp3.value?.tools?.profile === "full" &&
+        mp3.value?.chromeProfiles?.defaultId === "p_work1111" &&
+        mp3.value?.chromeProfiles?.profiles?.p_pers2222?.label === "个人",
+      JSON.stringify(mp3)
+    );
+
+    // 非法 chromeProfiles 补丁拒收且不改盘
+    const beforeBad = fs.readFileSync(file, "utf8");
+    child.stdin.write(frame({ type: "config-set", id: "mp4", patch: { chromeProfiles: { defaultId: "INVALID!!" } } }));
+    const mp4 = await waitReply("mp4");
+    check(
+      "非法 chromeProfiles 补丁被 host 拒收且磁盘文件一字节未动",
+      mp4?.ok === false && fs.readFileSync(file, "utf8") === beforeBad,
+      JSON.stringify(mp4)
+    );
+
+    child.kill();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 4) 多配置 MCP Schema 契约：12 个入口工具暴露 profile，tabId 兼容整数与复合串，38 工具与字节预算照旧生效
+  const PROFILE_ENTRY_TOOLS = [
+    "browser_status",
+    "browser_tabs_list",
+    "browser_new_tab",
+    "browser_tab_use",
+    "browser_navigate",
+    "browser_close_all",
+    "browser_tab_release",
+    "browser_set_label",
+    "browser_set_task_state",
+    "browser_batch",
+    "browser_cookies_export",
+    "browser_cookies_import",
+  ];
+  const byName2 = new Map(allTools.map((t) => [t.name, t.inputSchema?.properties || {}]));
+  const missingProf = PROFILE_ENTRY_TOOLS.filter((n) => byName2.get(n)?.profile?.type !== "string");
+  check(
+    "12 个多配置入口工具均暴露 profile:{type:'string'}",
+    missingProf.length === 0,
+    `缺少 profile：${missingProf.join("、")}`
+  );
+  check(
+    "TAB_ID 与 batch.tabId 放开单 type 锁死（兼容整数与 p_id:num 复合串）",
+    byName2.get("browser_read_page")?.tabId?.type === undefined &&
+      byName2.get("browser_click")?.tabId?.type === undefined &&
+      byName2.get("browser_batch")?.tabId?.type === undefined,
+    JSON.stringify({
+      read_page: byName2.get("browser_read_page")?.tabId,
+      click: byName2.get("browser_click")?.tabId,
+      batch: byName2.get("browser_batch")?.tabId,
+    })
+  );
+}
+
 console.log(`\n${failed ? "\x1b[31m" : "\x1b[32m"}${passed} 通过，${failed} 失败\x1b[0m\n`);
 process.exit(failed ? 1 : 0);

@@ -2275,5 +2275,106 @@ console.log("\n\x1b[1mSecurity Catches #1–#4 & A-11: browser_set 留痕脱敏�
   }
 }
 
+// --------------------------------- 多配置文件安全闸：batch profile 占位符禁偷渡 + role:"diag" 强 HMAC 认证
+console.log("\n\x1b[1m多配置文件安全闸：batch.profile 禁占位符 + role:\"diag\" 强 HMAC fail-closed\x1b[0m");
+{
+  const box = sandbox("mp-sec");
+  const TOKEN = getToken(box.dir);
+  const EP = bridgeEndpoint(box.sock);
+  const S = mcpServer(box);
+  await S.rpc("initialize", { protocolVersion: "2024-11-05" });
+  await waitFor(async () => {
+    const d = dial(EP);
+    const ok = await Promise.race([d.ready.then(() => true), sleep(300).then(() => false)]);
+    d.c.destroy();
+    return ok;
+  }, 8000);
+
+  const dispatched = [];
+  const host = await fakeHost(EP, TOKEN, (m, send) => {
+    dispatched.push(m);
+    send({ type: "result", id: m.id, ok: true, data: { value: "p_work01", ok: true } });
+  });
+  host.send({ type: "hello", role: "extension", version: "0.64.0", profileId: "p_work01", runtimeId: "rt-sec-1", meta: { label: "Work" } });
+  await sleep(250);
+
+  // 1) browser_batch 顶层 profile 与步骤级 profile 均严禁 {{steps[...]}} 占位符（防页内提示注入跨账号横跳）
+  dispatched.length = 0;
+  const phStepProf = await S.rpc("tools/call", {
+    name: "browser_batch",
+    arguments: {
+      steps: [
+        { tool: "browser_eval", args: { expression: "'p_work01'" } },
+        { tool: "browser_new_tab", args: { url: "https://example.com/", profile: "{{steps[0].value}}" } },
+      ],
+    },
+  });
+  const phStepTxt = phStepProf?.result?.content?.[0]?.text || "";
+  check(
+    "batch 计划阶段拒绝步骤级 args.profile 使用 {{steps[0]...}} 占位符（0 帧下发）",
+    phStepProf?.result?.isError === true && /不能使用占位符/.test(phStepTxt) && dispatched.length === 0,
+    oneline(phStepTxt, 240)
+  );
+
+  dispatched.length = 0;
+  const phTopProf = await S.rpc("tools/call", {
+    name: "browser_batch",
+    arguments: {
+      profile: "{{steps[0].value}}",
+      steps: [{ tool: "browser_new_tab", args: { url: "https://example.com/" } }],
+    },
+  });
+  const phTopTxt = phTopProf?.result?.content?.[0]?.text || "";
+  check(
+    "batch 计划阶段拒绝顶层 profile 使用 {{steps[0]...}} 占位符（0 帧下发）",
+    phTopProf?.result?.isError === true && /不能使用占位符|profile/.test(phTopTxt) && dispatched.length === 0,
+    oneline(phTopTxt, 240)
+  );
+
+  // 2) role:"diag" 只读诊断握手必须经过严格 HMAC 认证（fail-closed）
+  // 2a) 错 proof → 报 unauthorized、零 cluster-state 泄露并断开
+  const badDiag = dial(EP);
+  await badDiag.ready;
+  await waitFor(() => badDiag.lines.some((m) => m.type === "challenge"), 4000);
+  const snBad = badDiag.lines.find((m) => m.type === "challenge")?.nonce || "";
+  const cnBad = handshakeNonce();
+  badDiag.send({ type: "hello", role: "diag", pid: 4444, nonce: cnBad, proof: handshakeProof("wrong-token", "client", snBad, cnBad) });
+  await waitFor(() => badDiag.isClosed() || badDiag.lines.some((m) => m.type === "error"), 4000);
+  check(
+    "role:'diag' 错证明被 fail-closed 拒收（回 unauthorized、0 条 cluster-state 泄露）",
+    badDiag.lines.some((m) => m.type === "error" && m.code === "unauthorized") &&
+      !badDiag.lines.some((m) => m.type === "cluster-state"),
+    oneline(JSON.stringify(badDiag.lines), 240)
+  );
+  badDiag.c.destroy();
+
+  // 2b) 合法 HMAC proof → 返回 welcome + 精确一条 cluster-state 后自动断开
+  const okDiag = dial(EP);
+  await okDiag.ready;
+  await waitFor(() => okDiag.lines.some((m) => m.type === "challenge"), 4000);
+  const snOk = okDiag.lines.find((m) => m.type === "challenge")?.nonce || "";
+  const cnOk = handshakeNonce();
+  okDiag.send({ type: "hello", role: "diag", pid: 4445, nonce: cnOk, proof: handshakeProof(TOKEN, "client", snOk, cnOk) });
+  await waitFor(() => okDiag.isClosed() && okDiag.lines.some((m) => m.type === "cluster-state"), 4000);
+  const cs = okDiag.lines.find((m) => m.type === "cluster-state");
+  const wDiag = okDiag.lines.find((m) => m.type === "welcome");
+  check(
+    "role:'diag' 合法 HMAC 握手通过、返回反向证明与单条 cluster-state 并自动关闭连接",
+    !!wDiag &&
+      timingSafeEqualStr(wDiag.proof, handshakeProof(TOKEN, "server", snOk, cnOk)) &&
+      !!cs &&
+      Array.isArray(cs.profiles) &&
+      cs.profiles.some((p) => p?.profileId === "p_work01") &&
+      okDiag.isClosed(),
+    oneline(JSON.stringify(okDiag.lines), 260)
+  );
+  okDiag.c.destroy();
+
+  host.close();
+  S.kill();
+  await sleep(200);
+  box.clean();
+}
+
 console.log(failed ? `\n\x1b[31m${passed} 通过, ${failed} 失败\x1b[0m` : `\n\x1b[32m${passed} 通过, 0 失败\x1b[0m`);
 process.exit(failed ? 1 : 0);
