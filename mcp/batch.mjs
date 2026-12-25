@@ -147,12 +147,14 @@ function assertNoSwitchPlaceholder(v, at, toolName = null, isTop = true, underBl
     // 别让 "{ {steps…} }" 从安全开关的门缝里溜过去
     const xn = typeof x === "string" ? normPlaceholderSpacing(x) : x;
     if (why && typeof xn === "string" && (PLACEHOLDER_RE.test(xn) || xn.includes("{{steps"))) {
+      const literalHint =
+        k === "profile" ? `确实要指定就直接写死 profile: "<profileId>"` : `确实要开就直接写死 ${k}: true`;
       throw new Error(
         `${at}的 ${k} 不能用占位符（${JSON.stringify(x)}），什么都没做。\n` +
           `${k} 是${why}，闸门在整批开跑之前就按它的值判过一次，而占位符要到执行那一步` +
           `才代入——「校验时看到的」和「实际生效的」不是同一个值。何况占位符取的是前面步骤` +
           `的返回，那里面很多字段是页面写的（带 _fromPage），安全开关不能由被检查的一方供值。\n` +
-          `确实要开就直接写死 ${k}: true；要依据前一步的结果再决定，就把这一步单独发一次调用。`
+          `${literalHint}；要依据前一步的结果再决定，就把这一步单独发一次调用。`
       );
     }
     const nextBlocked = underBlockedKey || (toolBlocked?.has(k) ? k : null);
@@ -303,6 +305,10 @@ function createBatchTool({ getByName, hasTool, isVisible, disabledHint, normaliz
         `一批最多 ${BATCH_MAX_STEPS} 步，收到 ${steps.length} 步，什么都没做。` +
           "步数一多，中途断掉之后的状态就没人说得清了；拆成几批，每批之间看一眼结果。"
       );
+    }
+
+    if (args?.profile !== undefined) {
+      assertNoSwitchPlaceholder({ profile: args.profile }, "batch 顶层", "browser_batch");
     }
 
     // 全部校验完再开跑：第 5 步的工具名写错了却已经点掉了前 4 步，是最难收拾的失败

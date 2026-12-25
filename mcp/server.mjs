@@ -537,7 +537,11 @@ async function runTool(spec, rawArgsIn, ctx) {
   } catch (e) {
     if (step) {
       const stepProfile = resolvedProfileId || rawArgs?.profile || ctx.batchProfile || profileFromTabArg(rawArgs?.tabId) || null;
-      const page = hasBridgePage ? bridgePage : await probeStepPage(rawArgs?.tabId, sid, stepProfile);
+      const page = hasBridgePage
+        ? bridgePage
+        : !resolvedProfileId && !CDP_MODE
+          ? null
+          : await probeStepPage(rawArgs?.tabId, sid, stepProfile);
       safeEnd(step, { ok: false, error: e, page, profileId: resolvedProfileId });
     }
     throw e;

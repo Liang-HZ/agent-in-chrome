@@ -530,7 +530,11 @@ function createBridgeRuntime({
     if (typeof meta.note === "string") m.note = meta.note.trim().slice(0, 120);
     if (Number.isFinite(Number(meta.openTabCount))) m.openTabCount = Math.max(0, Math.trunc(Number(meta.openTabCount)));
     if (Number.isFinite(Number(meta.activeSessions))) m.activeSessions = Math.max(0, Math.trunc(Number(meta.activeSessions)));
-    if (Number.isFinite(Number(meta.heldTabs))) m.heldTabs = Math.max(0, Math.trunc(Number(meta.heldTabs)));
+    const heldRaw = meta.heldTabCount ?? meta.heldTabs;
+    if (heldRaw !== undefined && heldRaw !== null && heldRaw !== "" && Number.isFinite(Number(heldRaw))) {
+      m.heldTabCount = Math.max(0, Math.trunc(Number(heldRaw)));
+      m.heldTabs = m.heldTabCount;
+    }
     if (Number.isFinite(Number(meta.cookieAsks))) m.cookieAsks = Math.max(0, Math.trunc(Number(meta.cookieAsks)));
     if (Array.isArray(meta.openHosts)) m.openHosts = sanitizeOpenHosts(meta.openHosts);
   }
@@ -619,7 +623,8 @@ function createBridgeRuntime({
           connectedAt: h.connectedAt,
           openTabCount: h.meta.openTabCount ?? 0,
           activeSessions: h.meta.activeSessions ?? 0,
-          heldTabs: h.meta.heldTabs ?? 0,
+          heldTabCount: h.meta.heldTabCount ?? h.meta.heldTabs ?? 0,
+          heldTabs: h.meta.heldTabCount ?? h.meta.heldTabs ?? 0,
           cookieAsks: h.meta.cookieAsks ?? 0,
           ...(h.meta.openHosts?.length ? { openHosts: h.meta.openHosts } : {}),
         };
@@ -1258,6 +1263,10 @@ function createBridgeRuntime({
 
   async function installHostWithKey(entry, targetKey, { isLegacy = false, runtimeId = null } = {}) {
     if (!entry || entry.conn.destroyed) return;
+    if (entry.conflictChecking && entry.conflictCheckingKey === targetKey) {
+      if (runtimeId) entry.runtimeId = runtimeId;
+      return;
+    }
     if (entry.provisionalTimer) {
       clearTimeout(entry.provisionalTimer);
       entry.provisionalTimer = null;
@@ -1268,6 +1277,7 @@ function createBridgeRuntime({
       entry.provisional = false;
       entry.legacy = isLegacy;
       entry.profileId = targetKey;
+      entry.conflictIssuedKey = null;
       if (runtimeId) entry.runtimeId = runtimeId;
       recentlyDisconnected.delete(targetKey);
       wakeHostWaiters();
@@ -1279,14 +1289,24 @@ function createBridgeRuntime({
       const sameRuntime = !!(existing.runtimeId && runtimeId && existing.runtimeId === runtimeId);
       const canReplaceImmediately = isLegacy || sameRuntime || !existing.conn || existing.conn.destroyed;
       if (!canReplaceImmediately) {
+        // 已向该连接发过同一 targetKey 的冲突轮换指令且旧连接仍存活：跳过重复探活与二次下发
+        if (entry.provisional && entry.conflictIssuedKey === targetKey) {
+          if (runtimeId) entry.runtimeId = runtimeId;
+          return;
+        }
         // 不同 runtimeId 且旧连接仍未断：发 300ms host-ping 鉴别是扩展重载残影还是双开克隆配置
         if (hosts.get(prevKey) === entry) hosts.delete(prevKey);
+        const checkSeq = ++entry.conflictSeq;
         entry.conflictChecking = true;
+        entry.conflictCheckingKey = targetKey;
         const alive = await probeHostAlive(existing);
+        if (entry.conflictSeq !== checkSeq) return;
         entry.conflictChecking = false;
+        entry.conflictCheckingKey = null;
         if (entry.conn.destroyed) return;
         if (alive && hosts.get(targetKey) === existing && !existing.conn.destroyed) {
           const suggestedId = generateUniqueProfileId();
+          entry.conflictIssuedKey = targetKey;
           sendLine(entry.conn, { type: "profile-id-conflict", profileId: targetKey, suggestedId });
           // 保留在 hostByConn 等待新连接轮换后重发 hello，绝不踢掉旧连接
           entry.provisional = true;
@@ -1304,6 +1324,10 @@ function createBridgeRuntime({
       } catch {}
     }
 
+    entry.conflictSeq++;
+    entry.conflictChecking = false;
+    entry.conflictCheckingKey = null;
+    entry.conflictIssuedKey = null;
     if (prevKey && prevKey !== targetKey && hosts.get(prevKey) === entry) hosts.delete(prevKey);
     entry.key = targetKey;
     entry.profileId = targetKey;
@@ -2064,6 +2088,9 @@ function createBridgeRuntime({
           provisional: true,
           provisionalTimer: null,
           conflictChecking: false,
+          conflictCheckingKey: null,
+          conflictIssuedKey: null,
+          conflictSeq: 0,
           legacy: false,
           conn,
           connId,
@@ -2077,6 +2104,7 @@ function createBridgeRuntime({
             note: "",
             openTabCount: 0,
             activeSessions: 0,
+            heldTabCount: 0,
             heldTabs: 0,
             cookieAsks: 0,
             openHosts: [],

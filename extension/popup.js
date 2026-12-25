@@ -378,16 +378,14 @@ function renderProfiles(s) {
       defBtn.addEventListener("click", () => setDefaultProfile(p.profileId));
       acts.append(defBtn);
     }
-    if (isSelf) {
+    if (isSelf && !profDrawerEditing) {
       const editBtn = document.createElement("button");
       editBtn.type = "button";
       editBtn.className = "prof-btn";
-      editBtn.textContent = profDrawerEditing ? "取消" : "编辑";
+      editBtn.textContent = "编辑";
       editBtn.addEventListener("click", () => {
-        profDrawerEditing = !profDrawerEditing;
-        if (profDrawerEditing) {
-          profDrawerDraft = { label: p.label || "", note: p.note || "" };
-        }
+        profDrawerEditing = true;
+        profDrawerDraft = { label: p.label || "", note: p.note || "" };
         drawer.innerHTML = "";
         rerender();
       });

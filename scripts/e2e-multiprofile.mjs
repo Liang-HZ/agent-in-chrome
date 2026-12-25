@@ -388,12 +388,25 @@ try {
   const S2 = spawnMcp("peer");
   await S2.init();
 
-  // 3. 拉起两个独立 CfT 实例（加载真实扩展 + 真实 native-host/host.mjs 连到同一个隔离 socket）
+  // 3. 顺序拉起两个独立 CfT 实例（先等 CfT-A 就绪锁定 idA，再拉 CfT-B 锁定 idB，消除启动先后竞态）
   section("1. 双 CfT 真扩展同时接入同一桥接（零踢出、不同 profileId）");
   const cftA = launchCfT(PROF_A);
-  const cftB = launchCfT(PROF_B);
 
   let lastStatus = null;
+  const stFirst = await until(async () => {
+    try {
+      const r = await S1.call("browser_status", {}, 3000);
+      lastStatus = r;
+      const profs = Array.isArray(r.json?.profiles) ? r.json.profiles : [];
+      return profs.length === 1 ? r : null;
+    } catch (e) {
+      lastStatus = { ok: false, isError: true, text: `POLL_ERR: ${e.message}` };
+      return null;
+    }
+  }, 16000, 300);
+  const idA = stFirst?.json?.profiles?.[0]?.profileId || null;
+
+  const cftB = launchCfT(PROF_B);
   const stReady = await until(async () => {
     try {
       const r = await S1.call("browser_status", {}, 3000);
@@ -412,8 +425,7 @@ try {
     profs.length === 2,
     String(JSON.stringify(lastStatus?.json || lastStatus?.text || null)).slice(0, 260)
   );
-  const idA = profs[0]?.profileId;
-  const idB = profs[1]?.profileId;
+  const idB = profs.find((p) => p?.profileId && p.profileId !== idA)?.profileId || null;
   check(
     "两个真实扩展各自生成不同的稳定 profileId (p_*)",
     /^p_[a-f0-9]{8,}$/.test(String(idA || "")) && /^p_[a-f0-9]{8,}$/.test(String(idB || "")) && idA !== idB,

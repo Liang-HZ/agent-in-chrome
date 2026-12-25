@@ -634,6 +634,7 @@ async function fakeHost(EP, TOKEN, handler = () => {}) {
   const seen = [];
   const c = net.connect(EP);
   let buf = "";
+  let welcomed = false;
   c.setEncoding("utf8");
   const send = (o) => {
     try {
@@ -658,14 +659,17 @@ async function fakeHost(EP, TOKEN, handler = () => {}) {
         send({ type: "hello", role: "host", nonce: cnonce, proof: handshakeProof(TOKEN, "client", m.nonce, cnonce) });
         continue;
       }
-      if (m.type === "welcome") continue;
+      if (m.type === "welcome") {
+        welcomed = true;
+        continue;
+      }
       seen.push(m);
       if (m.type === "call") handler(m, send, c);
     }
   });
   c.on("error", () => {});
   await new Promise((r) => c.on("connect", r));
-  await waitFor(() => seen.length >= 0 && !c.connecting, 2000);
+  await waitFor(() => welcomed, 2000);
   return { seen, send, raw: c, calls: () => seen.filter((m) => m.type === "call"), close: () => c.destroy() };
 }
 
@@ -2312,7 +2316,7 @@ console.log("\n\x1b[1m多配置文件安全闸：batch.profile 禁占位符 + ro
   const phStepTxt = phStepProf?.result?.content?.[0]?.text || "";
   check(
     "batch 计划阶段拒绝步骤级 args.profile 使用 {{steps[0]...}} 占位符（0 帧下发）",
-    phStepProf?.result?.isError === true && /不能使用占位符/.test(phStepTxt) && dispatched.length === 0,
+    phStepProf?.result?.isError === true && /不能使?用占位符/.test(phStepTxt) && dispatched.length === 0,
     oneline(phStepTxt, 240)
   );
 
@@ -2327,7 +2331,7 @@ console.log("\n\x1b[1m多配置文件安全闸：batch.profile 禁占位符 + ro
   const phTopTxt = phTopProf?.result?.content?.[0]?.text || "";
   check(
     "batch 计划阶段拒绝顶层 profile 使用 {{steps[0]...}} 占位符（0 帧下发）",
-    phTopProf?.result?.isError === true && /不能使用占位符|profile/.test(phTopTxt) && dispatched.length === 0,
+    phTopProf?.result?.isError === true && /不能使?用占位符/.test(phTopTxt) && dispatched.length === 0,
     oneline(phTopTxt, 240)
   );
 

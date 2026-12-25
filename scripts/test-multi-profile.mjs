@@ -191,11 +191,17 @@ function startServer(box, name, extraEnv = {}) {
       const params = { name: tool, arguments: args };
       if (meta) params._meta = meta;
       const r = await rpc("tools/call", params, opts);
-      const text = (r?.result?.content || []).map((c) => c.text || "").join("\n");
+      const blocks = Array.isArray(r?.result?.content) ? r.result.content : [];
+      const firstText = blocks[0]?.text || "";
+      const text = blocks.map((c) => c.text || "").join("\n");
       let json = null;
       try {
-        json = JSON.parse(text);
-      } catch {}
+        json = JSON.parse(firstText);
+      } catch {
+        try {
+          json = JSON.parse(text);
+        } catch {}
+      }
       return {
         raw: r,
         ok: !r?.error && r?.result?.isError === false,
@@ -824,12 +830,14 @@ section("B1. 主从 + subagent 跨配置并发：零串台、快配置不被慢�
       pFast.json?.url === "https://fast.test/sub2",
     JSON.stringify([oSlow.json || oSlow.text, oFast.json || oFast.text, pSlow.json || pSlow.text, pFast.json || pFast.text])
   );
+  const slowNewTabs = hSlow.calls.filter((c) => c.tool === "new_tab");
+  const fastNewTabs = hFast.calls.filter((c) => c.tool === "new_tab");
   check(
     "B1: 两个 host 只收到各自对应的 2 帧（零串台）",
-    hSlow.calls.filter((c) => c.tool === "new_tab").length === 2 &&
-      hFast.calls.filter((c) => c.tool === "new_tab").length === 2 &&
-      hSlow.calls.every((c) => String(c.args?.url || "").includes("slow.test")) &&
-      hFast.calls.every((c) => String(c.args?.url || "").includes("fast.test")),
+    slowNewTabs.length === 2 &&
+      fastNewTabs.length === 2 &&
+      slowNewTabs.every((c) => String(c.args?.url || "").includes("slow.test")) &&
+      fastNewTabs.every((c) => String(c.args?.url || "").includes("fast.test")),
     JSON.stringify({ slow: hSlow.calls.map((c) => c.args), fast: hFast.calls.map((c) => c.args) })
   );
   // 确定性顺序断言（非墙钟比例）：两个 fast 调用必须都在 slow 之前落袋，证明无跨配置队头阻塞

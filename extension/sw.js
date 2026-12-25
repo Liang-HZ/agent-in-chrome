@@ -11,7 +11,7 @@
 const HOST_NAME = "dev.stagefinch.host";
 const LEGACY_HOST_NAME = "org.liangai.agent_in_chrome";
 
-import { DEFAULT_STATE, DORMANT_SWEEP_ALARM, ORPHAN_SWEEP_ALARM, S, SW_BOOTED_AT, SW_HOOKS, activeSessionCounts, agentBySid, agentLabel, attached, cancelledCalls, collectOpenHosts, detectBrowserName, ensureProfileIdentity, ensureRestored, genProfileId, genRuntimeId, groupLedgerDrop, groupLedgerTouch, humanHold, isValidProfileId, noteAgent, noteCancelled, ourTabs, persist, prefGet, prefSet, sessions, setProfileId, setProfileMeta, tabOwner, tabsOf } from "./sw/state.js";
+import { DEFAULT_STATE, DORMANT_SWEEP_ALARM, ORPHAN_SWEEP_ALARM, S, SW_BOOTED_AT, SW_HOOKS, activeSessionCounts, agentBySid, agentLabel, attached, cancelledCalls, collectOpenHosts, detectBrowserName, ensureProfileIdentity, ensureRestored, genRuntimeId, groupLedgerDrop, groupLedgerTouch, humanHold, isValidProfileId, noteAgent, noteCancelled, ourTabs, persist, prefGet, prefSet, sessions, setProfileId, setProfileMeta, tabOwner, tabsOf } from "./sw/state.js";
 import { ensureAgentWindow, envelopePageFor, groupColor, handleDebuggerDetach, handleTabCreated, handleTabGroupRemoved, handleTabRemoved, handleTabUpdated, housekeeping, onSessionEnd, openAgentWindow, orphanGroups, reclaimForSid, releaseTab, sweepDormant, sweepOrphanGroups, syncGroupTitle, ungroupIfEmptying } from "./sw/tabs-and-groups.js";
 import { applyCursorPref, attach, collectAutoDismissed, collectFocusLosses, collectRecoveryReloads, detach, detachAll, ensureCursorPref, focusLossErrorSuffix, handleOverlayLeaseAlarm, handleStorageChanged, handleTabActivated, handleWindowFocusChanged } from "./sw/cdp-core.js";
 import { COOKIE_ASK_PREFIX, COOKIE_GRANT_PREFIX, COOKIE_ONCE_PREFIX, cookieDomainKey, cookieGateStore, cookieGrantCovers, cookiePendingAskCountCached, isSensitiveCookieDomain, pruneCookieGate } from "./sw/cookie-gate.js";
@@ -262,18 +262,24 @@ function connect(hostName = HOST_NAME, { allowLegacyFallback = true } = {}) {
   lastDisconnect = null;
   // bootedAt 是**这个 SW 实例**起来的时刻（= 磁盘上这份代码被读进来的时刻），browser_status 报它。
   if (S.profileId) {
-    send({
-      type: "hello",
-      role: "extension",
-      version: VERSION,
-      bootedAt: SW_BOOTED_AT,
-      profileId: S.profileId,
-      runtimeId: S.runtimeId,
-      meta: buildSyncProfileMeta(),
-    });
-    scheduleProfileState(500);
+    Promise.resolve()
+      .then(() => chrome.tabs?.query?.({}))
+      .catch(() => [])
+      .then((tabs) => {
+        if (S.port !== port || !S.profileId) return;
+        send({
+          type: "hello",
+          role: "extension",
+          version: VERSION,
+          bootedAt: SW_BOOTED_AT,
+          profileId: S.profileId,
+          runtimeId: S.runtimeId,
+          meta: buildSyncProfileMeta(Array.isArray(tabs) ? tabs : []),
+        });
+        scheduleProfileState(500);
+      });
   } else {
-    // 冷启动首帧先同步发 provisional hello（保住启动即握手与旧版测试），微任务读完 local profileId 后
+    // 冷启动首帧先同步发 provisional hello（保住启动即握手与旧版测试），微任务读完 local profileId 与 tabs 后
     // 立刻补发完整 hello（带 profileId/runtimeId/meta），多配置 Bridge Owner 不会将 provisional 升格为 legacy。
     send({
       type: "hello",
@@ -284,7 +290,11 @@ function connect(hostName = HOST_NAME, { allowLegacyFallback = true } = {}) {
       provisional: true,
     });
     ensureProfileIdentity()
-      .then(() => {
+      .then(async () => {
+        if (S.port !== port || !S.profileId) return;
+        const tabs = await Promise.resolve()
+          .then(() => chrome.tabs?.query?.({}))
+          .catch(() => []);
         if (S.port !== port || !S.profileId) return;
         send({
           type: "hello",
@@ -293,7 +303,7 @@ function connect(hostName = HOST_NAME, { allowLegacyFallback = true } = {}) {
           bootedAt: SW_BOOTED_AT,
           profileId: S.profileId,
           runtimeId: S.runtimeId,
-          meta: buildSyncProfileMeta(),
+          meta: buildSyncProfileMeta(Array.isArray(tabs) ? tabs : []),
         });
         scheduleProfileState(500);
       })
@@ -341,11 +351,15 @@ async function onHostMessage(msg) {
     return;
   }
   if (msg.type === "profile-id-conflict") {
-    // 克隆 profile 目录并发打开导致 profileId 碰撞：立即轮换本机 aic-profile-id 并重发 hello
+    // 克隆 profile 目录并发打开导致 profileId 碰撞：校验建议 ID 合法后立即轮换本机 aic-profile-id 并重发 hello
     await ensureProfileIdentity();
-    const nextId = isValidProfileId(msg.suggestedId) ? msg.suggestedId : genProfileId();
-    await setProfileId(nextId);
+    if (!isValidProfileId(msg.suggestedId)) return;
+    await setProfileId(msg.suggestedId);
     if (S.port) {
+      const tabs = await Promise.resolve()
+        .then(() => chrome.tabs?.query?.({}))
+        .catch(() => []);
+      if (!S.port) return;
       send({
         type: "hello",
         role: "extension",
@@ -353,7 +367,7 @@ async function onHostMessage(msg) {
         bootedAt: SW_BOOTED_AT,
         profileId: S.profileId,
         runtimeId: S.runtimeId,
-        meta: buildSyncProfileMeta(),
+        meta: buildSyncProfileMeta(Array.isArray(tabs) ? tabs : []),
       });
       scheduleProfileState(0);
     }
