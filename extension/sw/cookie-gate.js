@@ -1,6 +1,6 @@
 // Cookie 按域凭据借出授权闸与导入前清理
 
-import { agentLabel, sessions } from "./state.js";
+import { SW_HOOKS, agentLabel, sessions } from "./state.js";
 import { cdp } from "./cdp-core.js";
 
 // ------------------------------------------------ 凭据借出闸（cookie 按域授权）
@@ -207,6 +207,8 @@ function isSensitiveCookieDomain(d) {
  * 老条目/坏条目的 `t` 取不到数就是 0，`now - 0` 必然超过任何 TTL，同样落到「过期」，
  * 也就是拒绝那一侧。
  */
+let cachedCookieAskCount = 0;
+
 async function cookieGateStore() {
   const all = await chrome.storage.local.get(null).catch(() => ({}));
   const now = Date.now();
@@ -224,7 +226,17 @@ async function cookieGateStore() {
         asks.set(k.slice(COOKIE_ASK_PREFIX.length), { t, n: Number(v && v.n) || 0, a: v?.a || null, l: v?.l || null });
     }
   }
+  cachedCookieAskCount = asks.size;
   return { grants, once, asks };
+}
+
+function cookiePendingAskCountCached() {
+  return cachedCookieAskCount;
+}
+
+async function cookiePendingAskCount() {
+  const { asks } = await cookieGateStore();
+  return asks.size;
 }
 
 /*
@@ -330,6 +342,8 @@ async function cookieLoanGate(cookies, sid) {
     }
     await chrome.storage.local.set(put).catch(() => {});
     await pruneCookieGate(); // 写完压一次上限：这张表不许只增不减
+    cachedCookieAskCount = Math.min(ASK_MAX, cachedCookieAskCount + missing.length);
+    if (SW_HOOKS.scheduleProfileState) SW_HOOKS.scheduleProfileState();
   }
   const shown = missing.slice(0, 20);
   const more = missing.length > shown.length ? ` 等 ${missing.length} 个域` : "";
@@ -419,6 +433,8 @@ export {
   cookieGateStore,
   cookieGrantCovers,
   cookieLoanGate,
+  cookiePendingAskCount,
+  cookiePendingAskCountCached,
   cookieSentToHost,
   isSensitiveCookieDomain,
   pruneCookieGate,

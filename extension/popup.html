@@ -82,6 +82,74 @@
   #summary:not(:empty)::before { content: "· "; }
   #version { flex: none; font-size: 11px; color: var(--mut); background: var(--sunk); border-radius: 99px; padding: 2px 8px; }
 
+  /* ---- 多配置文件状态条与抽屉：单配置时 [hidden]，零视觉占用 ---- */
+  .prof-strip {
+    margin: 10px 16px 0;
+    padding: 6px 10px;
+    min-height: 34px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    border-radius: 9px;
+    background: var(--sunk);
+    border: 1px solid var(--bd);
+    font-size: 12px;
+  }
+  .pdot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--pc, var(--acc)); }
+  .pname { flex: 1; min-width: 0; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pchip {
+    flex: none; font-size: 10px; font-weight: 600; border-radius: 99px; padding: 1px 6px;
+    color: var(--chipfg); background: var(--chipbg);
+  }
+  .pchip.cur { color: var(--mut); background: var(--sunk); }
+  .pchip.warn { color: var(--warn); background: var(--warn-bg); }
+  .prof-toggle {
+    flex: none; border: 0; background: transparent; color: var(--mut); cursor: pointer;
+    font: inherit; font-size: 11.5px; padding: 2px 5px; border-radius: 6px;
+  }
+  .prof-toggle:hover { background: var(--bd2); color: var(--fg); }
+
+  .prof-drawer { margin: 6px 16px 0; }
+  .prof-row { padding: 9px 11px; display: flex; flex-direction: column; gap: 3px; }
+  .prof-row + .prof-row { border-top: 1px solid var(--bd2); }
+  .prof-row.self { border-left: 3px solid var(--pc, var(--acc)); padding-left: 8px; }
+  .prof-row.offline { opacity: 0.72; }
+  .prof-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .prof-note {
+    font-size: 11px; line-height: 1.4; color: var(--mut); padding-left: 13px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .prof-meta {
+    font-size: 11px; line-height: 1.4; color: var(--mut); padding-left: 13px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .prof-acts { margin-left: auto; display: flex; align-items: center; gap: 5px; flex: none; }
+  .prof-btn {
+    flex: none; padding: 2px 7px; font: inherit; font-size: 11px; border-radius: 6px;
+    border: 1px solid var(--bd); background: transparent; color: var(--mut); cursor: pointer;
+  }
+  .prof-btn:hover { background: var(--sunk); color: var(--fg); }
+  .prof-btn.pri { border-color: var(--acc); color: var(--acc); font-weight: 600; }
+  .prof-btn.pri:hover { background: var(--chipbg); }
+  .prof-edit { display: flex; flex-direction: column; gap: 6px; margin-top: 5px; padding-left: 13px; }
+  .prof-input {
+    width: 100%; padding: 5px 8px; font: inherit; font-size: 12px; border-radius: 7px;
+    border: 1px solid var(--bd); background: var(--bg); color: var(--fg);
+  }
+  .prof-input::placeholder { color: var(--mut); }
+  .prof-input:focus { border-color: var(--acc); outline: 2px solid var(--ring); outline-offset: 0; }
+  .prof-edit-acts { display: flex; justify-content: flex-end; gap: 6px; }
+  .prof-other-note { margin-top: 6px; font-size: 11px; line-height: 1.45; color: var(--mut); }
+
+  /* ---- 偏好：当前配置文件 ---- */
+  .prof-prefs-row { padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; }
+  .prof-prefs-row + .opt { border-top: 1px solid var(--bd2); }
+  .prof-prefs-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .prof-prefs-title { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prof-prefs-form { display: flex; flex-direction: column; gap: 6px; }
+  .prof-prefs-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .prof-prefs-hint { font-size: 11px; color: var(--mut); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
   /* ---- 顶部分段：信息（接管中）和设置（偏好）分开，一屏不再上下滚一长条 ---- */
   .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; margin: 13px 16px 0; padding: 3px; background: var(--sunk); border-radius: 9px; }
   .seg button {
@@ -292,6 +360,9 @@
   <span id="version"></span>
 </header>
 
+<div id="prof-strip" class="prof-strip" hidden></div>
+<div id="prof-drawer" class="prof-drawer group" hidden></div>
+
 <div class="seg" role="tablist">
   <button id="tab-tasks" role="tab" aria-selected="true" aria-controls="pane-tasks">接管中 <span class="badge" id="tabcount"></span></button>
   <button id="tab-prefs" role="tab" aria-selected="false" aria-controls="pane-prefs">偏好</button>
@@ -348,6 +419,31 @@
     <div class="group" id="cgask" hidden></div>
     <div class="group" id="cggrants" hidden></div>
     <span id="cghint"></span>
+
+    <div class="sec-title">当前配置文件</div>
+    <div class="group" id="prof-prefs">
+      <div class="prof-prefs-row">
+        <div class="prof-prefs-head">
+          <span class="prof-prefs-title" id="prof-prefs-name">未命名</span>
+          <code class="path" id="prof-prefs-id"></code>
+        </div>
+        <div class="prof-prefs-form">
+          <input type="text" id="prof-prefs-label" class="prof-input" maxlength="40" placeholder="配置文件名称（如：工作 / 个人，建议 ≤24 字）" aria-label="配置文件名称" />
+          <input type="text" id="prof-prefs-note" class="prof-input" maxlength="120" placeholder="用途备注（如：公司内网、Jira、企业邮箱，建议 ≤80 字）" aria-label="用途备注" />
+          <div class="prof-prefs-foot">
+            <span id="prof-prefs-hint" class="prof-prefs-hint"></span>
+            <button type="button" id="prof-prefs-save" class="prof-btn pri">保存</button>
+          </div>
+        </div>
+      </div>
+      <label class="opt">
+        <span class="opt-text">
+          <span class="opt-name">多配置文件时提供已开域名线索</span>
+          <span class="hint">仅在同时连接 2 个及以上配置文件时，向 AI 提供各配置文件前 6 个已开页面的域名计数（不含路径、参数与页面标题），帮助分辨未命名的窗口。</span>
+        </span>
+        <span class="switch"><input type="checkbox" id="prof-share-hosts" checked /><span class="track"></span></span>
+      </label>
+    </div>
   </div>
 </main>
 

@@ -12,6 +12,10 @@ const S = {
   idleInjectMs: 3_000,
   fastSubframeCheckMs: 450,
   immediateInjectMs: 8_000,
+  profileId: null,
+  runtimeId: null,
+  profileMeta: { label: "", note: "" },
+  clusterState: null,
 };
 
 // 低层模块到高层生命周期函数的单向回调槽（打破循环依赖，由高层模块加载时同步挂载）
@@ -459,6 +463,7 @@ async function persist() {
     if (sig !== persistedSig) {
       await chrome.storage.session.set({ [STATE_KEY]: snap });
       persistedSig = sig;
+      if (SW_HOOKS.scheduleProfileState) SW_HOOKS.scheduleProfileState();
     }
   } catch {}
   // 工具栏图标跟着状态走。挂在 persist 上而不是逐个调用点上：状态一变就会 persist，
@@ -963,6 +968,166 @@ function waitForLoad(tabId, timeoutMs = 30000) {
 }
 
 
+// ------------------------------------------------ 多配置文件身份与客观元信息
+//
+// `aic-profile-id` 严禁落 storage.sync（同一 Google 账号同步到多机/多配置时会撞 ID），
+// 只落本配置独享的 chrome.storage.local；`aic-runtime-id` 落 storage.session（扛 30s SW 回收，
+// 浏览器重启或扩展重载时重发，用于区分同盘克隆目录并发打开的冲突）。
+const PROFILE_ID_KEY = "aic-profile-id";
+const RUNTIME_ID_KEY = "aic-runtime-id";
+const PROFILE_META_KEY = "aic-profile-meta";
+const PROFILE_ID_RE = /^[a-z][a-z0-9_-]{1,31}$/;
+
+function randomHex(len) {
+  try {
+    const u = globalThis.crypto?.randomUUID?.();
+    if (typeof u === "string") return u.replace(/-/g, "").slice(0, len);
+  } catch {}
+  let out = "";
+  while (out.length < len) out += Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, "0");
+  return out.slice(0, len);
+}
+
+function genProfileId() {
+  return "p_" + randomHex(8);
+}
+
+function genRuntimeId() {
+  try {
+    const u = globalThis.crypto?.randomUUID?.();
+    if (typeof u === "string") return u;
+  } catch {}
+  return "r_" + Date.now().toString(36) + "_" + randomHex(12);
+}
+
+function isValidProfileId(id) {
+  return typeof id === "string" && PROFILE_ID_RE.test(id);
+}
+
+function sanitizeProfileMeta(raw) {
+  const label = typeof raw?.label === "string" ? raw.label.trim().slice(0, 40) : "";
+  const note = typeof raw?.note === "string" ? raw.note.trim().slice(0, 120) : "";
+  return { label, note };
+}
+
+function detectBrowserName() {
+  try {
+    const brands = globalThis.navigator?.userAgentData?.brands;
+    if (Array.isArray(brands) && brands.length) {
+      const pick = (re, name) => {
+        const hit = brands.find((b) => typeof b?.brand === "string" && re.test(b.brand));
+        if (!hit) return null;
+        const ver = typeof hit.version === "string" && /^\d+/.test(hit.version) ? ` ${hit.version.split(".")[0]}` : "";
+        return `${name}${ver}`;
+      };
+      return (
+        pick(/brave/i, "Brave") ||
+        pick(/edge/i, "Edge") ||
+        pick(/google chrome/i, "Chrome") ||
+        pick(/chromium/i, "Chromium") ||
+        ""
+      );
+    }
+    const ua = String(globalThis.navigator?.userAgent || "");
+    const edg = /\bEdg\/(\d+)/.exec(ua);
+    if (edg) return `Edge ${edg[1]}`;
+    const chr = /\bChrome\/(\d+)/.exec(ua);
+    if (chr) return `Chrome ${chr[1]}`;
+    const crm = /\bChromium\/(\d+)/.exec(ua);
+    if (crm) return `Chromium ${crm[1]}`;
+  } catch {}
+  return "";
+}
+
+// 客观已开域名摘要：仅保留 http(s) 的 u.host（零路径/参数/用户信息/标题/内部页），按数量降序截前 6 个
+function collectOpenHosts(tabs) {
+  const counts = new Map();
+  for (const t of Array.isArray(tabs) ? tabs : []) {
+    const raw = typeof t?.url === "string" ? t.url : "";
+    if (!raw) continue;
+    let u;
+    try {
+      u = new URL(raw);
+    } catch {
+      continue;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+    const h = String(u.host || "").toLowerCase();
+    if (!h) continue;
+    counts.set(h, (counts.get(h) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, 6)
+    .map(([host, count]) => ({ host, count }));
+}
+
+function activeSessionCounts() {
+  let activeSessions = 0;
+  let heldTabCount = 0;
+  for (const [k, s] of sessions) {
+    if (s.dormantAt) continue;
+    let n = 0;
+    for (const t of tabsOf(s)) if (tabOwner.get(t.tabId) === k) n++;
+    if (n > 0) {
+      activeSessions++;
+      heldTabCount += n;
+    }
+  }
+  return { activeSessions, heldTabCount };
+}
+
+let profileIdentityPromise = null;
+function ensureProfileIdentity() {
+  if (!profileIdentityPromise) {
+    // 捕获启动时刻的 storage.session.set，避免冷启动异步写回 aic-runtime-id 污染后续业务 persist() 监控
+    const bootSessionSet = chrome.storage?.session?.set?.bind(chrome.storage.session);
+    profileIdentityPromise = (async () => {
+      const [idGot, metaGot, rtGot] = await Promise.all([
+        chrome.storage.local.get(PROFILE_ID_KEY).catch(() => ({})),
+        chrome.storage.local.get(PROFILE_META_KEY).catch(() => ({})),
+        chrome.storage.session.get(RUNTIME_ID_KEY).catch(() => ({})),
+      ]);
+      let pid = idGot?.[PROFILE_ID_KEY];
+      if (!isValidProfileId(pid)) {
+        pid = genProfileId();
+        await chrome.storage.local.set({ [PROFILE_ID_KEY]: pid }).catch(() => {});
+      }
+      let rid = typeof rtGot?.[RUNTIME_ID_KEY] === "string" && rtGot[RUNTIME_ID_KEY] ? rtGot[RUNTIME_ID_KEY] : null;
+      if (!rid) {
+        rid = S.runtimeId || genRuntimeId();
+        if (bootSessionSet) await bootSessionSet({ [RUNTIME_ID_KEY]: rid }).catch(() => {});
+      }
+      S.profileId = pid;
+      S.runtimeId = rid;
+      S.profileMeta = sanitizeProfileMeta(metaGot?.[PROFILE_META_KEY]);
+      return { profileId: pid, runtimeId: rid, meta: S.profileMeta };
+    })();
+  }
+  return profileIdentityPromise;
+}
+
+async function setProfileId(nextId) {
+  if (!isValidProfileId(nextId)) return false;
+  S.profileId = nextId;
+  await chrome.storage.local.set({ [PROFILE_ID_KEY]: nextId }).catch(() => {});
+  return true;
+}
+
+async function setProfileMeta(patch) {
+  const clean = sanitizeProfileMeta({
+    label: patch && "label" in patch ? patch.label : S.profileMeta.label,
+    note: patch && "note" in patch ? patch.note : S.profileMeta.note,
+  });
+  const changed = clean.label !== S.profileMeta.label || clean.note !== S.profileMeta.note;
+  S.profileMeta = clean;
+  if (changed) {
+    await chrome.storage.local.set({ [PROFILE_META_KEY]: clean }).catch(() => {});
+  }
+  return clean;
+}
+
+
 export {
   ACTION_NET_TYPES,
   DEBUGGER_DETACH_MS,
@@ -977,7 +1142,11 @@ export {
   HIT_BINDING,
   LOG_RING,
   ORPHAN_SWEEP_ALARM,
+  PROFILE_ID_KEY,
+  PROFILE_ID_RE,
+  PROFILE_META_KEY,
   RECLAIM_GRACE_MS,
+  RUNTIME_ID_KEY,
   S,
   SECRET_AC_RE_SRC,
   STATES,
@@ -985,6 +1154,7 @@ export {
   SW_BOOTED_AT,
   SW_HOOKS,
   WAIT_POLL_MS,
+  activeSessionCounts,
   agentBySid,
   agentLabel,
   attached,
@@ -992,14 +1162,19 @@ export {
   cancelledCalls,
   capped,
   clearSnapSigForSid,
+  collectOpenHosts,
   consoleRing,
   countInflightActionNet,
   deadline,
+  detectBrowserName,
   dialogPolicy,
   dialogSeen,
   emulated,
+  ensureProfileIdentity,
   ensureRestored,
   focusEmulated,
+  genProfileId,
+  genRuntimeId,
   getSnapSig,
   groupLedgerDrop,
   groupLedgerTouch,
@@ -1008,6 +1183,7 @@ export {
   humanHold,
   inflightNet,
   isOurGroup,
+  isValidProfileId,
   lastNav,
   lastNetDoneAt,
   lastSameDocNav,
@@ -1034,8 +1210,11 @@ export {
   pruneLedgers,
   rememberSnapSig,
   ringBreaks,
+  sanitizeProfileMeta,
   sess,
   sessions,
+  setProfileId,
+  setProfileMeta,
   snapshotSignature,
   tabDirty,
   tabOwner,

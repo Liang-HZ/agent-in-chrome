@@ -11,10 +11,10 @@
 const HOST_NAME = "dev.stagefinch.host";
 const LEGACY_HOST_NAME = "org.liangai.agent_in_chrome";
 
-import { DEFAULT_STATE, DORMANT_SWEEP_ALARM, ORPHAN_SWEEP_ALARM, S, SW_BOOTED_AT, SW_HOOKS, agentBySid, agentLabel, attached, cancelledCalls, ensureRestored, groupLedgerDrop, groupLedgerTouch, humanHold, noteAgent, noteCancelled, ourTabs, persist, prefGet, prefSet, sessions, tabOwner, tabsOf } from "./sw/state.js";
+import { DEFAULT_STATE, DORMANT_SWEEP_ALARM, ORPHAN_SWEEP_ALARM, S, SW_BOOTED_AT, SW_HOOKS, activeSessionCounts, agentBySid, agentLabel, attached, cancelledCalls, collectOpenHosts, detectBrowserName, ensureProfileIdentity, ensureRestored, genProfileId, genRuntimeId, groupLedgerDrop, groupLedgerTouch, humanHold, isValidProfileId, noteAgent, noteCancelled, ourTabs, persist, prefGet, prefSet, sessions, setProfileId, setProfileMeta, tabOwner, tabsOf } from "./sw/state.js";
 import { ensureAgentWindow, envelopePageFor, groupColor, handleDebuggerDetach, handleTabCreated, handleTabGroupRemoved, handleTabRemoved, handleTabUpdated, housekeeping, onSessionEnd, openAgentWindow, orphanGroups, reclaimForSid, releaseTab, sweepDormant, sweepOrphanGroups, syncGroupTitle, ungroupIfEmptying } from "./sw/tabs-and-groups.js";
 import { applyCursorPref, attach, collectAutoDismissed, collectFocusLosses, collectRecoveryReloads, detach, detachAll, ensureCursorPref, focusLossErrorSuffix, handleOverlayLeaseAlarm, handleStorageChanged, handleTabActivated, handleWindowFocusChanged } from "./sw/cdp-core.js";
-import { COOKIE_ASK_PREFIX, COOKIE_GRANT_PREFIX, COOKIE_ONCE_PREFIX, cookieDomainKey, cookieGateStore, cookieGrantCovers, isSensitiveCookieDomain, pruneCookieGate } from "./sw/cookie-gate.js";
+import { COOKIE_ASK_PREFIX, COOKIE_GRANT_PREFIX, COOKIE_ONCE_PREFIX, cookieDomainKey, cookieGateStore, cookieGrantCovers, cookiePendingAskCountCached, isSensitiveCookieDomain, pruneCookieGate } from "./sw/cookie-gate.js";
 import { tabTools } from "./sw/tools-tabs.js";
 import { readTools } from "./sw/tools-read.js";
 import { actTools } from "./sw/tools-act.js";
@@ -23,6 +23,7 @@ import { handleDebuggerEvent } from "./sw/network-and-redact.js";
 
 const VERSION = "0.64.0";
 S.version = VERSION;
+if (!S.runtimeId) S.runtimeId = genRuntimeId();
 
 const TOOLS = {
   ...tabTools,
@@ -31,17 +32,80 @@ const TOOLS = {
   ...debugTools,
 };
 
+function buildSyncProfileMeta(tabs = null) {
+  const { activeSessions, heldTabCount } = activeSessionCounts();
+  return {
+    browser: detectBrowserName(),
+    label: S.profileMeta.label || "",
+    note: S.profileMeta.note || "",
+    openTabCount: Array.isArray(tabs) ? tabs.length : 0,
+    activeSessions,
+    heldTabCount,
+    cookieAsks: cookiePendingAskCountCached(),
+    openHosts: Array.isArray(tabs) ? collectOpenHosts(tabs) : [],
+  };
+}
+
+let profileStateTimer = null;
+async function pushProfileStateNow() {
+  if (!S.port) return;
+  await ensureProfileIdentity();
+  if (!S.port || !S.profileId) return;
+  const tabs = await chrome.tabs.query({}).catch(() => []);
+  if (!S.port || !S.profileId) return;
+  send({
+    type: "profile-state",
+    profileId: S.profileId,
+    runtimeId: S.runtimeId,
+    meta: buildSyncProfileMeta(tabs),
+  });
+}
+
+function scheduleProfileState(delayMs = 500) {
+  if (!S.port) return;
+  if (delayMs <= 0) {
+    if (profileStateTimer) {
+      clearTimeout(profileStateTimer);
+      profileStateTimer = null;
+    }
+    pushProfileStateNow().catch(() => {});
+    return;
+  }
+  if (profileStateTimer) return;
+  profileStateTimer = setTimeout(() => {
+    profileStateTimer = null;
+    pushProfileStateNow().catch(() => {});
+  }, delayMs);
+  profileStateTimer.unref?.();
+}
+
+function onMultiProfileTabEvent(info) {
+  if ((S.clusterState?.profiles?.length || 0) < 2) return;
+  if (info && typeof info === "object" && !("url" in info) && info.status !== "complete") return;
+  scheduleProfileState(500);
+}
+
 SW_HOOKS.send = (...a) => send(...a);
+SW_HOOKS.scheduleProfileState = scheduleProfileState;
 
 // 顶层同步注册其余领域事件监听器（MV3 Service Worker 唤醒契约要求在模块首次同步求值阶段完成注册）
 chrome.debugger.onDetach.addListener(handleDebuggerDetach);
 chrome.debugger.onEvent.addListener(handleDebuggerEvent);
 chrome.tabs.onActivated.addListener(handleTabActivated);
 chrome.windows.onFocusChanged.addListener(handleWindowFocusChanged);
-chrome.tabs.onRemoved.addListener(handleTabRemoved);
+chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
+  handleTabRemoved(tabId, removeInfo);
+  onMultiProfileTabEvent();
+});
 chrome.tabGroups.onRemoved.addListener(handleTabGroupRemoved);
-chrome.tabs.onCreated.addListener(handleTabCreated);
-chrome.tabs.onUpdated.addListener(handleTabUpdated);
+chrome.tabs.onCreated.addListener((tab) => {
+  handleTabCreated(tab);
+  onMultiProfileTabEvent();
+});
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  handleTabUpdated(tabId, changeInfo, tab);
+  onMultiProfileTabEvent(changeInfo);
+});
 chrome.storage.onChanged?.addListener?.(handleStorageChanged);
 chrome.alarms.onAlarm.addListener(handleOverlayLeaseAlarm);
 
@@ -175,6 +239,11 @@ function connect(hostName = HOST_NAME, { allowLegacyFallback = true } = {}) {
     const raw = chrome.runtime.lastError?.message || "";
     const explained = explainDisconnect(raw);
     S.port = null;
+    S.clusterState = null;
+    if (profileStateTimer) {
+      clearTimeout(profileStateTimer);
+      profileStateTimer = null;
+    }
     // 兼容存量升级时差：若商店扩展已升级而用户本机尚未升级，主 host 名 dev.stagefinch.host
     // 会报 not-found；此时单次回落到旧名 org.liangai.agent_in_chrome，避免现有用户断链。
     if (allowLegacyFallback && hostName === HOST_NAME && !receivedHostMessage && explained.code === "not-found") {
@@ -192,12 +261,44 @@ function connect(hostName = HOST_NAME, { allowLegacyFallback = true } = {}) {
   });
   lastDisconnect = null;
   // bootedAt 是**这个 SW 实例**起来的时刻（= 磁盘上这份代码被读进来的时刻），browser_status 报它。
-  // bootedAt 是**这个 SW 实例**起来的时刻，不是扩展装上的时刻。解压加载的扩展改了
-  // 文件不会自动生效：Chrome 只在 SW 重启时才重读磁盘，而 host 每 20s 一次 ping 能把
-  // 一个 SW 顶着活一整天（日志里实测跨过 24 小时）。于是「代码改了、跑的还是上一版」
-  // 是这个项目最贵的一类假象——上一次它让一个刚做完的功能看起来完全失效。
-  // 报出来，让 browser_status 能一眼看出「这份工具层是什么时候加载的」。
-  send({ type: "hello", role: "extension", version: VERSION, bootedAt: SW_BOOTED_AT });
+  if (S.profileId) {
+    send({
+      type: "hello",
+      role: "extension",
+      version: VERSION,
+      bootedAt: SW_BOOTED_AT,
+      profileId: S.profileId,
+      runtimeId: S.runtimeId,
+      meta: buildSyncProfileMeta(),
+    });
+    scheduleProfileState(500);
+  } else {
+    // 冷启动首帧先同步发 provisional hello（保住启动即握手与旧版测试），微任务读完 local profileId 后
+    // 立刻补发完整 hello（带 profileId/runtimeId/meta），多配置 Bridge Owner 不会将 provisional 升格为 legacy。
+    send({
+      type: "hello",
+      role: "extension",
+      version: VERSION,
+      bootedAt: SW_BOOTED_AT,
+      runtimeId: S.runtimeId,
+      provisional: true,
+    });
+    ensureProfileIdentity()
+      .then(() => {
+        if (S.port !== port || !S.profileId) return;
+        send({
+          type: "hello",
+          role: "extension",
+          version: VERSION,
+          bootedAt: SW_BOOTED_AT,
+          profileId: S.profileId,
+          runtimeId: S.runtimeId,
+          meta: buildSyncProfileMeta(),
+        });
+        scheduleProfileState(500);
+      })
+      .catch(() => {});
+  }
 }
 
 /*
@@ -229,9 +330,62 @@ async function onHostMessage(msg) {
     send({ type: "pong", ts: Date.now() });
     return;
   }
+  if (msg.type === "host-ping") {
+    send({ type: "host-pong", id: msg.id });
+    return;
+  }
   if (msg.type === "agent-link") {
     // host 报「到 agent 的 socket 通了 / 断了」。只影响弹窗显示，不碰任何状态
     agentUp = msg.up !== false;
+    if (!agentUp) S.clusterState = null;
+    return;
+  }
+  if (msg.type === "profile-id-conflict") {
+    // 克隆 profile 目录并发打开导致 profileId 碰撞：立即轮换本机 aic-profile-id 并重发 hello
+    await ensureProfileIdentity();
+    const nextId = isValidProfileId(msg.suggestedId) ? msg.suggestedId : genProfileId();
+    await setProfileId(nextId);
+    if (S.port) {
+      send({
+        type: "hello",
+        role: "extension",
+        version: VERSION,
+        bootedAt: SW_BOOTED_AT,
+        profileId: S.profileId,
+        runtimeId: S.runtimeId,
+        meta: buildSyncProfileMeta(),
+      });
+      scheduleProfileState(0);
+    }
+    return;
+  }
+  if (msg.type === "cluster-state") {
+    const prevCount = S.clusterState?.profiles?.length || 0;
+    const nextCluster = {
+      ownerPid: msg.ownerPid ?? null,
+      ownerVersion: msg.ownerVersion ?? null,
+      defaultProfileId: msg.defaultProfileId ?? null,
+      defaultOnline: !!msg.defaultOnline,
+      offlineDefault: msg.offlineDefault || null,
+      shareHostHints: msg.shareHostHints !== false,
+      profiles: Array.isArray(msg.profiles) ? msg.profiles : [],
+    };
+    S.clusterState = nextCluster;
+    ensureProfileIdentity()
+      .then(() => {
+        if (!S.profileId) return;
+        const mine = nextCluster.profiles.find((p) => p && p.profileId === S.profileId);
+        if (mine && (typeof mine.label === "string" || typeof mine.note === "string")) {
+          setProfileMeta({
+            ...(typeof mine.label === "string" ? { label: mine.label } : {}),
+            ...(typeof mine.note === "string" ? { note: mine.note } : {}),
+          }).catch(() => {});
+        }
+      })
+      .catch(() => {});
+    if (nextCluster.profiles.length >= 2 && prevCount < 2) {
+      scheduleProfileState(50);
+    }
     return;
   }
   if (msg.type === "config-result") {
@@ -411,11 +565,50 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (_sender && _sender.id !== chrome.runtime.id) return;
   if (msg?.type === "popup-status") {
     // 会话是多份的、每个会话又可能同时占着好几个标签页，弹窗要一条条列出来
-    ensureRestored()
+    Promise.all([ensureRestored(), ensureProfileIdentity()])
       // 等家务跑完再算孤儿：能自动解散的这时已经解散了，剩下的才是真需要用户处置的
       .then(() => housekeeping())
       .then(() => orphanGroups())
-      .then((orphans) =>
+      .then((orphans) => {
+        const ownProfileId = S.profileId || null;
+        const cs = S.clusterState;
+        const selfFromCluster = cs?.profiles?.find((p) => p && p.profileId === ownProfileId) || null;
+        const selfLabel = typeof selfFromCluster?.label === "string" ? selfFromCluster.label : S.profileMeta.label || "";
+        const selfNote = typeof selfFromCluster?.note === "string" ? selfFromCluster.note : S.profileMeta.note || "";
+        const isDefault = !!(ownProfileId && cs?.defaultProfileId === ownProfileId);
+        const shareHostHints = cs ? cs.shareHostHints !== false : true;
+        const { activeSessions, heldTabCount } = activeSessionCounts();
+        const selfProfile = {
+          profileId: ownProfileId,
+          label: selfLabel,
+          note: selfNote,
+          browser: detectBrowserName(),
+          isDefault,
+          shareHostHints,
+        };
+        const cluster = cs || {
+          ownerPid: null,
+          ownerVersion: null,
+          defaultProfileId: null,
+          defaultOnline: false,
+          offlineDefault: null,
+          shareHostHints: true,
+          profiles: ownProfileId
+            ? [
+                {
+                  profileId: ownProfileId,
+                  label: selfLabel,
+                  note: selfNote,
+                  browser: selfProfile.browser,
+                  version: VERSION,
+                  isDefault: false,
+                  activeSessions,
+                  heldTabCount,
+                  openTabCount: 0,
+                },
+              ]
+            : [],
+        };
         reply({
           // 「连上了」= 本机组件这根管子在 **且** 它那头也连着 agent。
           // 只看 port 的话，Chrome 拉起了 host 而一个 agent 都没开时会显示「已连接」
@@ -427,6 +620,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
           lastDisconnect,
           attached: [...attached],
           orphans,
+          selfProfile,
+          cluster,
           // 专属窗口的去向。全屏时它是收在 Dock 里出生的，弹窗得给用户一条**他自己
           // 点**的路过去看——自动把它拿出来是不行的，那正是拽走用户的那个动作
           agentWindow: S.agentWindowId == null ? null : { id: S.agentWindowId },
@@ -459,8 +654,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
               ...t,
             }))
           ),
-        })
-      );
+        });
+      });
   } else if (msg?.type === "popup-close-group" || msg?.type === "popup-ungroup-group") {
     // 孤儿组的两个出口：关闭这组（页面没了）/ 解散分组（页面保留，只是移出组）
     const gid = Number(msg.groupId);
@@ -623,6 +818,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
           await chrome.storage.local.remove([COOKIE_GRANT_PREFIX + d, COOKIE_ONCE_PREFIX + d]).catch(() => {});
         }
         const { grants, once, asks } = await cookieGateStore();
+        if (msg.action) scheduleProfileState(500);
         return {
           ok: true,
           // 待授权按「最近的在前」：用户打开弹窗时最关心的是刚刚被拒的那次
@@ -637,6 +833,54 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       })
       .then(reply)
       .catch((e) => reply({ error: String(e?.message || e) }));
+  } else if (msg?.type === "popup-profile-save") {
+    ensureProfileIdentity()
+      .then(async () => {
+        const clean = await setProfileMeta({ label: msg.label, note: msg.note });
+        if (!S.profileId) return { ok: false, error: "配置文件 ID 未就绪", meta: clean };
+        const res = await hostConfig({
+          type: "config-set",
+          patch: { chromeProfiles: { profiles: { [S.profileId]: { label: clean.label, note: clean.note } } } },
+        });
+        if (S.clusterState && Array.isArray(S.clusterState.profiles)) {
+          const mine = S.clusterState.profiles.find((p) => p && p.profileId === S.profileId);
+          if (mine) {
+            mine.label = clean.label;
+            mine.note = clean.note;
+          }
+        }
+        scheduleProfileState(0);
+        return { ...res, profileId: S.profileId, meta: clean, savedLocalOnly: !res.ok };
+      })
+      .then(reply)
+      .catch((e) => reply({ ok: false, error: String(e?.message || e) }));
+  } else if (msg?.type === "popup-profile-set-default") {
+    const pid = msg.profileId === null || msg.profileId === undefined || msg.profileId === "" ? null : String(msg.profileId);
+    if (pid !== null && !isValidProfileId(pid)) {
+      reply({ ok: false, error: "无效的配置文件 ID" });
+    } else {
+      hostConfig({ type: "config-set", patch: { chromeProfiles: { defaultId: pid } } })
+        .then((res) => {
+          if (res?.ok && S.clusterState) {
+            S.clusterState.defaultProfileId = pid;
+            S.clusterState.defaultOnline = !!(pid && S.clusterState.profiles.some((p) => p && p.profileId === pid));
+            if (S.clusterState.defaultOnline || !pid) S.clusterState.offlineDefault = null;
+            for (const p of S.clusterState.profiles) {
+              if (p) p.isDefault = !!(pid && p.profileId === pid);
+            }
+          }
+          reply(res);
+        })
+        .catch((e) => reply({ ok: false, error: String(e?.message || e) }));
+    }
+  } else if (msg?.type === "popup-profile-share-hosts") {
+    const enabled = !!msg.enabled;
+    hostConfig({ type: "config-set", patch: { chromeProfiles: { shareHostHints: enabled } } })
+      .then((res) => {
+        if (res?.ok && S.clusterState) S.clusterState.shareHostHints = enabled;
+        reply(res);
+      })
+      .catch((e) => reply({ ok: false, error: String(e?.message || e) }));
   } else if (msg?.type === "popup-open-agent-window") {
     // 用户主动要看 agent 窗口。全屏时它是收在 Dock 里出生的，这是把它拿出来的**唯一**
     // 入口——自动拿出来正是那个会把用户从全屏空间拽走的动作，见 ensureAgentWindow。

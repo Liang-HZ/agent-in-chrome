@@ -1,6 +1,6 @@
 // 会话、标签页管理、标签组、Cookie 迁移与导航工具处理器
 
-import { DEFAULT_STATE, GROUP_TITLE, S, STATES, attached, capped, countInflightActionNet, groupLedgerWrite, humanHold, isOurGroup, ledgerRead, nap, ourTabs, persist, sess, sessions, tabOwner, tabsOf, throwIfHeld, waitForLoad } from "./state.js";
+import { DEFAULT_STATE, GROUP_TITLE, S, STATES, attached, capped, collectOpenHosts, countInflightActionNet, groupLedgerWrite, humanHold, isOurGroup, ledgerRead, nap, ourTabs, persist, sess, sessions, tabOwner, tabsOf, throwIfHeld, waitForLoad } from "./state.js";
 import { agentGroupCount, anchorUrl, assertNavigable, cdpNavigate, createAgentTab, dropTab, groupInto, groupTitle, heldTabs, holdTab, inMyGroup, lastDocStatus, listTabs, releaseBookkeeping, releaseTab, requireTarget, setState, syncGroupTitle, ungroupIfEmptying, withTarget } from "./tabs-and-groups.js";
 import { armActionSettle, parseSnapshotMode, settleAfterAction, stopActionSettle } from "./dialogs-and-settle.js";
 import { RELOAD_WAIT_MS, attach, cdp, detach, inAllFramesImmediate, takeFocusLoss, wakeTab } from "./cdp-core.js";
@@ -253,6 +253,8 @@ const tabTools = {
       state: s.state || DEFAULT_STATE,
       attachedTabs: [...attached],
       openTabCount: tabs.length,
+      ...(S.profileId ? { profileId: S.profileId } : {}),
+      openHosts: collectOpenHosts(tabs),
       // 其他会话在干什么，方便排查"我的标签页怎么被人动了"。
       //
       // 只列**手上真有标签页**的。MCP server 现在按调用方（主会话 / 每个 subagent）

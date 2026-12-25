@@ -124,6 +124,386 @@ function agentTag(t) {
 // 勾选放开模式：sessionKey -> Map(tabId -> 是否勾选)。放在 render 外面，
 // 1.5s 轮询重画整个列表时勾选状态不能跟着丢
 const selecting = new Map();
+// 多配置文件面板交互状态（放在 render 外面，1.5s 轮询重画时不冲掉展开与内联编辑态）
+const PROFILE_DOT_KEYS = ["blue", "green", "purple", "orange", "cyan", "pink"];
+let profDrawerOpen = false;
+let profDrawerEditing = false;
+let profDrawerDraft = { label: "", note: "" };
+let profPrefsDirty = false;
+let profPrefsSaving = false;
+let profConfigCache = null;
+
+function profileDotColor(profileId) {
+  const s = String(profileId || "");
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619) >>> 0;
+  return GROUP_CSS[PROFILE_DOT_KEYS[h % PROFILE_DOT_KEYS.length]];
+}
+
+function profileDisplayName(p) {
+  const label = typeof p?.label === "string" ? p.label.trim() : "";
+  if (label) return label;
+  return p?.profileId ? `未命名 · ${p.profileId}` : "未命名";
+}
+
+function profileActivityText(p) {
+  const active = Number(p?.activeSessions) || 0;
+  const held = Number(p?.heldTabCount);
+  const open = Number(p?.openTabCount) || 0;
+  if (active > 0) {
+    const pages = Number.isFinite(held) && held > 0 ? held : open;
+    return pages > 0 ? `${active} 任务 · ${pages} 页` : `${active} 任务`;
+  }
+  return "空闲";
+}
+
+function isInputFocused(el) {
+  return !!(el && typeof document !== "undefined" && document.activeElement === el);
+}
+
+function setDefaultProfile(profileId) {
+  chrome.runtime.sendMessage({ type: "popup-profile-set-default", profileId }, (r) => {
+    if (chrome.runtime.lastError || !r || !r.ok) {
+      toast(`设置默认失败：${r?.error || chrome.runtime.lastError?.message || "未知错误"}`);
+      setTimeout(() => toast(""), 4000);
+      return;
+    }
+    toast(profileId ? "已更新默认配置文件" : "已取消默认配置文件");
+    setTimeout(() => toast(""), 3000);
+    refresh();
+  });
+}
+
+function saveSelfProfile(label, note, onDone) {
+  profPrefsSaving = true;
+  chrome.runtime.sendMessage({ type: "popup-profile-save", label, note }, (r) => {
+    profPrefsSaving = false;
+    const hint = $("prof-prefs-hint");
+    if (chrome.runtime.lastError || !r) {
+      const msg = chrome.runtime.lastError?.message || "未知错误";
+      if (hint) hint.textContent = `保存失败：${msg}`;
+      toast(`保存失败：${msg}`);
+      setTimeout(() => toast(""), 4000);
+      if (onDone) onDone(false);
+      return;
+    }
+    profPrefsDirty = false;
+    if (r.ok) {
+      if (r.value?.chromeProfiles) profConfigCache = r.value.chromeProfiles;
+      if (hint) hint.textContent = "已保存";
+      toast("配置文件信息已保存");
+      setTimeout(() => {
+        if (hint && hint.textContent === "已保存") hint.textContent = "";
+        toast("");
+      }, 3000);
+      if (onDone) onDone(true);
+      refresh();
+    } else if (r.savedLocalOnly) {
+      if (hint) hint.textContent = "已暂存本机，连上后同步";
+      toast("已暂存本机（未连上本机组件，连上后自动同步）");
+      setTimeout(() => toast(""), 4000);
+      if (onDone) onDone(true);
+      refresh();
+    } else {
+      if (hint) hint.textContent = r.error || "保存失败";
+      toast(`保存失败：${r.error || "未知错误"}`);
+      setTimeout(() => toast(""), 4000);
+      if (onDone) onDone(false);
+    }
+  });
+}
+
+function renderProfiles(s) {
+  const strip = $("prof-strip");
+  const drawer = $("prof-drawer");
+  const selfProfile = s?.selfProfile || null;
+  const cluster = s?.cluster || null;
+  const online = Array.isArray(cluster?.profiles) ? cluster.profiles.filter(Boolean) : [];
+  const selfId = selfProfile?.profileId || null;
+  const selfInCluster = selfId ? online.find((p) => p.profileId === selfId) || null : null;
+  const cfgProf = selfId && profConfigCache?.profiles?.[selfId] ? profConfigCache.profiles[selfId] : null;
+  const liveCluster = !!(cluster && cluster.ownerPid != null);
+  const selfLabel = liveCluster
+    ? typeof selfInCluster?.label === "string"
+      ? selfInCluster.label
+      : typeof selfProfile?.label === "string"
+        ? selfProfile.label
+        : ""
+    : typeof selfProfile?.label === "string" && selfProfile.label
+      ? selfProfile.label
+      : typeof cfgProf?.label === "string"
+        ? cfgProf.label
+        : "";
+  const selfNote = liveCluster
+    ? typeof selfInCluster?.note === "string"
+      ? selfInCluster.note
+      : typeof selfProfile?.note === "string"
+        ? selfProfile.note
+        : ""
+    : typeof selfProfile?.note === "string" && selfProfile.note
+      ? selfProfile.note
+      : typeof cfgProf?.note === "string"
+        ? cfgProf.note
+        : "";
+  const shareHosts =
+    cluster && cluster.ownerPid != null
+      ? cluster.shareHostHints !== false
+      : profConfigCache
+        ? profConfigCache.shareHostHints !== false
+        : selfProfile
+          ? selfProfile.shareHostHints !== false
+          : true;
+
+  // 偏好页的「当前配置文件」区块（单配置下也可用，方便提前命名）
+  const prefsName = $("prof-prefs-name");
+  if (prefsName) prefsName.textContent = selfLabel || "未命名";
+  const prefsId = $("prof-prefs-id");
+  if (prefsId) prefsId.textContent = selfId || "";
+  const labelInput = $("prof-prefs-label");
+  if (labelInput && !profPrefsDirty && !profPrefsSaving && !isInputFocused(labelInput)) {
+    labelInput.value = selfLabel;
+  }
+  const noteInput = $("prof-prefs-note");
+  if (noteInput && !profPrefsDirty && !profPrefsSaving && !isInputFocused(noteInput)) {
+    noteInput.value = selfNote;
+  }
+  const shareEl = $("prof-share-hosts");
+  if (shareEl && !profPrefsSaving) shareEl.checked = !!shareHosts;
+
+  if (!strip || !drawer) return;
+  // 单配置在线：零视觉变化，保持 [hidden]
+  if (online.length < 2) {
+    profDrawerOpen = false;
+    profDrawerEditing = false;
+    strip.hidden = true;
+    strip.innerHTML = "";
+    drawer.hidden = true;
+    drawer.innerHTML = "";
+    return;
+  }
+
+  const defaultId = cluster?.defaultProfileId || null;
+  const selfObj = selfInCluster || selfProfile || online[0];
+  const selfIsDefault = !!(selfId && defaultId === selfId) || !!selfObj?.isDefault;
+
+  strip.hidden = false;
+  strip.innerHTML = "";
+  const dot = document.createElement("span");
+  dot.className = "pdot";
+  dot.style.setProperty("--pc", profileDotColor(selfObj?.profileId));
+  const pname = document.createElement("span");
+  pname.className = "pname";
+  pname.textContent = profileDisplayName(selfObj);
+  pname.title = [selfObj?.label || selfObj?.profileId || "", selfObj?.note || ""].filter(Boolean).join(" — ");
+  strip.append(dot, pname);
+  if (selfIsDefault) {
+    const defChip = document.createElement("span");
+    defChip.className = "pchip";
+    defChip.textContent = "默认";
+    strip.append(defChip);
+  }
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "prof-toggle";
+  toggle.setAttribute("aria-expanded", String(profDrawerOpen));
+  toggle.setAttribute("aria-controls", "prof-drawer");
+  toggle.textContent = `共 ${online.length} 个在线 ${profDrawerOpen ? "▴" : "▾"}`;
+  toggle.addEventListener("click", () => {
+    profDrawerOpen = !profDrawerOpen;
+    if (!profDrawerOpen) profDrawerEditing = false;
+    rerender();
+  });
+  strip.append(toggle);
+
+  drawer.hidden = !profDrawerOpen;
+  if (!profDrawerOpen) {
+    drawer.innerHTML = "";
+    return;
+  }
+  // 正在内联编辑时跳过重绘抽屉 DOM，避免 1.5s 轮询打断输入与焦点
+  if (profDrawerEditing && drawer.querySelector && drawer.querySelector(".prof-edit")) {
+    return;
+  }
+  drawer.innerHTML = "";
+
+  const ordered = [
+    ...(selfInCluster ? [selfInCluster] : []),
+    ...online.filter((p) => !selfInCluster || p.profileId !== selfInCluster.profileId),
+  ];
+  const selfVersion = s?.version || "";
+
+  for (const p of ordered) {
+    const isSelf = !!(selfId && p.profileId === selfId);
+    const isDef = !!(defaultId && p.profileId === defaultId) || !!p.isDefault;
+    const row = document.createElement("div");
+    row.className = "prof-row" + (isSelf ? " self" : "");
+    row.style.setProperty("--pc", profileDotColor(p.profileId));
+
+    const top = document.createElement("div");
+    top.className = "prof-top";
+    const rdot = document.createElement("span");
+    rdot.className = "pdot";
+    rdot.style.setProperty("--pc", profileDotColor(p.profileId));
+    const rname = document.createElement("span");
+    rname.className = "pname";
+    rname.textContent = profileDisplayName(p);
+    rname.title = p.profileId || "";
+    top.append(rdot, rname);
+
+    if (isSelf) {
+      const curChip = document.createElement("span");
+      curChip.className = "pchip cur";
+      curChip.textContent = "当前";
+      top.append(curChip);
+    } else if (p.version && selfVersion && p.version !== selfVersion) {
+      const warnChip = document.createElement("span");
+      warnChip.className = "pchip warn";
+      warnChip.textContent = `v${p.version}`;
+      warnChip.title = `该配置文件扩展版本为 v${p.version}，与当前 v${selfVersion} 不一致`;
+      top.append(warnChip);
+    }
+
+    const acts = document.createElement("div");
+    acts.className = "prof-acts";
+    if (isDef) {
+      const defChip = document.createElement("span");
+      defChip.className = "pchip";
+      defChip.textContent = "默认";
+      acts.append(defChip);
+    } else if (p.profileId) {
+      const defBtn = document.createElement("button");
+      defBtn.type = "button";
+      defBtn.className = "prof-btn";
+      defBtn.textContent = "设为默认";
+      defBtn.addEventListener("click", () => setDefaultProfile(p.profileId));
+      acts.append(defBtn);
+    }
+    if (isSelf) {
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "prof-btn";
+      editBtn.textContent = profDrawerEditing ? "取消" : "编辑";
+      editBtn.addEventListener("click", () => {
+        profDrawerEditing = !profDrawerEditing;
+        if (profDrawerEditing) {
+          profDrawerDraft = { label: p.label || "", note: p.note || "" };
+        }
+        drawer.innerHTML = "";
+        rerender();
+      });
+      acts.append(editBtn);
+    }
+    top.append(acts);
+    row.append(top);
+
+    if (isSelf && profDrawerEditing) {
+      const form = document.createElement("div");
+      form.className = "prof-edit";
+      const inLabel = document.createElement("input");
+      inLabel.type = "text";
+      inLabel.className = "prof-input";
+      inLabel.maxLength = 40;
+      inLabel.placeholder = "配置文件名称（建议 ≤24 字）";
+      inLabel.value = profDrawerDraft.label;
+      inLabel.addEventListener("input", () => {
+        profDrawerDraft.label = inLabel.value;
+      });
+      const inNote = document.createElement("input");
+      inNote.type = "text";
+      inNote.className = "prof-input";
+      inNote.maxLength = 120;
+      inNote.placeholder = "用途备注（建议 ≤80 字）";
+      inNote.value = profDrawerDraft.note;
+      inNote.addEventListener("input", () => {
+        profDrawerDraft.note = inNote.value;
+      });
+      const submitEdit = () => {
+        saveSelfProfile(inLabel.value, inNote.value, (ok) => {
+          if (ok) {
+            profDrawerEditing = false;
+            drawer.innerHTML = "";
+          }
+        });
+      };
+      const onKey = (ev) => {
+        if (ev.key === "Enter") submitEdit();
+        else if (ev.key === "Escape") {
+          profDrawerEditing = false;
+          drawer.innerHTML = "";
+          rerender();
+        }
+      };
+      inLabel.addEventListener("keydown", onKey);
+      inNote.addEventListener("keydown", onKey);
+
+      const editActs = document.createElement("div");
+      editActs.className = "prof-edit-acts";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "prof-btn";
+      cancelBtn.textContent = "取消";
+      cancelBtn.addEventListener("click", () => {
+        profDrawerEditing = false;
+        drawer.innerHTML = "";
+        rerender();
+      });
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "prof-btn pri";
+      saveBtn.textContent = "保存";
+      saveBtn.addEventListener("click", submitEdit);
+      editActs.append(cancelBtn, saveBtn);
+      form.append(inLabel, inNote, editActs);
+      row.append(form);
+    } else {
+      if (p.note) {
+        const noteEl = document.createElement("div");
+        noteEl.className = "prof-note";
+        noteEl.textContent = p.note;
+        noteEl.title = p.note;
+        row.append(noteEl);
+      }
+      const meta = document.createElement("div");
+      meta.className = "prof-meta";
+      const parts = [profileActivityText(p)];
+      if (p.browser) parts.push(p.browser);
+      if (Number(p.cookieAsks) > 0) parts.push(`${p.cookieAsks} 待授权`);
+      if (p.profileId) parts.push(p.profileId);
+      meta.textContent = parts.join(" · ");
+      row.append(meta);
+    }
+    drawer.append(row);
+  }
+
+  if (cluster?.offlineDefault) {
+    const od = cluster.offlineDefault;
+    const row = document.createElement("div");
+    row.className = "prof-row offline";
+    const top = document.createElement("div");
+    top.className = "prof-top";
+    const rdot = document.createElement("span");
+    rdot.className = "pdot";
+    rdot.style.setProperty("--pc", profileDotColor(od.profileId));
+    const rname = document.createElement("span");
+    rname.className = "pname";
+    rname.textContent = `${profileDisplayName(od)} · 当前离线`;
+    const defChip = document.createElement("span");
+    defChip.className = "pchip";
+    defChip.textContent = "默认";
+    const acts = document.createElement("div");
+    acts.className = "prof-acts";
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "prof-btn";
+    clearBtn.textContent = "取消默认";
+    clearBtn.addEventListener("click", () => setDefaultProfile(null));
+    acts.append(defChip, clearBtn);
+    top.append(rdot, rname, acts);
+    row.append(top);
+    drawer.append(row);
+  }
+}
+
 // 最近一次的状态，勾选交互要立刻重画，不等下一轮轮询
 let lastStatus = null;
 function rerender() {
@@ -141,6 +521,7 @@ function render(s) {
   $("reconnect").hidden = !!ok;
   // 版本号照实显示：重载完看它变没变，是确认「这次改动生效了没有」最直接的办法
   $("version").textContent = s && s.version ? `v${s.version}` : "";
+  renderProfiles(s);
   const target = $("target");
   target.innerHTML = "";
 
@@ -494,6 +875,20 @@ function render(s) {
     const d = document.createElement("div");
     d.className = "empty";
     d.textContent = "当前没有会话在操作标签页";
+    const online = Array.isArray(s?.cluster?.profiles) ? s.cluster.profiles.filter(Boolean) : [];
+    const selfId = s?.selfProfile?.profileId || null;
+    if (online.length >= 2) {
+      const otherActive = online
+        .filter((p) => !selfId || p.profileId !== selfId)
+        .reduce((sum, p) => sum + (Number(p.activeSessions) || 0), 0);
+      if (otherActive > 0) {
+        const note = document.createElement("div");
+        note.id = "prof-other-note";
+        note.className = "prof-other-note";
+        note.textContent = `当前配置文件空闲（其他在线配置文件正有 ${otherActive} 个活跃任务）`;
+        d.append(note);
+      }
+    }
     target.append(head, d);
   }
 
@@ -719,6 +1114,10 @@ function cfgShow(r, changed) {
     return;
   }
   tiers.classList.remove("off");
+  if (r.value?.chromeProfiles) {
+    profConfigCache = r.value.chromeProfiles;
+    if (lastStatus) renderProfiles(lastStatus);
+  }
   const cur = r.value?.tools?.profile || "full";
   for (const el of tiers.querySelectorAll("input")) el.checked = el.value === cur;
   const extras = (r.value?.tools?.disable || []).length;
@@ -737,6 +1136,37 @@ document.getElementById("profile").addEventListener("change", (e) => {
 chrome.runtime.sendMessage({ type: "popup-config" }, (r) => {
   if (!chrome.runtime.lastError) cfgShow(r, false);
 });
+
+if ($("prof-prefs-label")) {
+  $("prof-prefs-label").addEventListener("input", () => {
+    profPrefsDirty = true;
+  });
+}
+if ($("prof-prefs-note")) {
+  $("prof-prefs-note").addEventListener("input", () => {
+    profPrefsDirty = true;
+  });
+}
+if ($("prof-prefs-save")) {
+  $("prof-prefs-save").addEventListener("click", () => {
+    saveSelfProfile($("prof-prefs-label")?.value || "", $("prof-prefs-note")?.value || "");
+  });
+}
+if ($("prof-share-hosts")) {
+  $("prof-share-hosts").addEventListener("change", (e) => {
+    const want = !!e.target.checked;
+    chrome.runtime.sendMessage({ type: "popup-profile-share-hosts", enabled: want }, (r) => {
+      if (chrome.runtime.lastError || !r || !r.ok) {
+        e.target.checked = !want;
+        toast(`保存失败：${r?.error || chrome.runtime.lastError?.message || "未知错误"}`);
+        setTimeout(() => toast(""), 4000);
+        return;
+      }
+      if (r.value?.chromeProfiles) profConfigCache = r.value.chromeProfiles;
+      refresh();
+    });
+  });
+}
 
 // 凭据借出：cookie 导出的按域授权面板。真源是扩展自己的 storage.local（见 sw.js 的
 // cookieLoanGate），不经 host、不进 config.json——闸在扩展里执行，判据就得在扩展手边，
