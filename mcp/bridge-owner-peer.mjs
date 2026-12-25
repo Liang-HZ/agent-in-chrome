@@ -3053,9 +3053,34 @@ function createBridgeRuntime({
   const PROBE_MAX_TRIES = 4;
   const PROBE_GAP_MS = 50;
 
+  function recordSocketPathTooLong() {
+    const n = Buffer.byteLength(SOCK);
+    const maxBytes = process.platform === "darwin" ? 104 : 108;
+    socketPathError = { sockPath: SOCK, bytes: n, maxBytes };
+    logErr(
+      isZh()
+        ? `socket 路径过长（${n} 字节，上限 ${maxBytes}）：${SOCK}。` +
+            `用 STAGEFINCH_SOCK 指到一个短路径，例如 STAGEFINCH_SOCK=$HOME/.sf/s（别用 /tmp——令牌目录跟着 socket 走，不能放进世界可写的目录）`
+        : `Unix socket path too long (${n} bytes, limit ${maxBytes}): ${SOCK}. ` +
+            `Set STAGEFINCH_SOCK=$HOME/.sf/s (never /tmp — the auth token directory follows the socket)`
+    );
+    wakeRoleWaiters();
+    wakeHostWaiters();
+  }
+
   function startBridge() {
     if (role === "owner") return;
     bindTries = 0; // 每一轮竞争各自计数（主退出后从会重新回到这里）
+    // Unix domain socket 的 sockaddr_un.sun_path 有硬长度上限（macOS 104 字节、Linux 108 字节，含末尾 NUL）。
+    // Node 24（libuv 1.50+）走 uv_pipe_bind2 会报 EINVAL，但 Node 22（libuv 1.48）走 uv_pipe_bind
+    // 可能静默截断路径而不报 EINVAL；在 ensureDataDir / server.listen 前主动校验，确保各 Node 版本行为一致。
+    if (!ENDPOINT_IS_PIPE) {
+      const maxBytes = process.platform === "darwin" ? 104 : 108;
+      if (Buffer.byteLength(SOCK) >= maxBytes) {
+        recordSocketPathTooLong();
+        return;
+      }
+    }
     // 0700，而且老目录（0755）也会被收紧：同机器上的别的用户不该能进来 connect 这条 socket
     // （Windows 上这层由令牌承担，见 bridgeEndpoint 注释；令牌目录本身仍要建出来）
     ensureDataDir(dataDirFor(SOCK));
@@ -3079,18 +3104,7 @@ function createBridgeRuntime({
         // 不抛未捕获异常杀进程：降级成 socketPathError 状态，让 initialize / tools/list 正常响应，
         // 工具调用时再返回结构化、可操作的错误提示。
         if (e.code === "EINVAL" || (!ENDPOINT_IS_PIPE && e.code === "ENAMETOOLONG")) {
-          const n = Buffer.byteLength(SOCK);
-          const maxBytes = process.platform === "darwin" ? 104 : 108;
-          socketPathError = { sockPath: SOCK, bytes: n, maxBytes };
-          logErr(
-            isZh()
-              ? `socket 路径过长（${n} 字节，上限 ${maxBytes}）：${SOCK}。` +
-                  `用 STAGEFINCH_SOCK 指到一个短路径，例如 STAGEFINCH_SOCK=$HOME/.sf/s（别用 /tmp——令牌目录跟着 socket 走，不能放进世界可写的目录）`
-              : `Unix socket path too long (${n} bytes, limit ${maxBytes}): ${SOCK}. ` +
-                  `Set STAGEFINCH_SOCK=$HOME/.sf/s (never /tmp — the auth token directory follows the socket)`
-          );
-          wakeRoleWaiters();
-          wakeHostWaiters();
+          recordSocketPathTooLong();
           return;
         }
         // EADDRINUSE 和 EEXIST 是**同一件事的两种报法**：这条路径上已经有东西了。

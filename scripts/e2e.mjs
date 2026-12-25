@@ -286,6 +286,8 @@ check("MCP server 建立了 socket", await waitFor(() => sockUp(SOCK)));
 const fakeHost = net.connect(ep(SOCK));
 fakeHost.setEncoding("utf8");
 const hostSeen = [];
+/** 仅统计工具调用帧（过滤异步 cluster-state / host-ping 等控制帧，避免慢机 CI 下步数计数抖动） */
+const hostCalls = () => hostSeen.filter((m) => m.type === "call");
 /** eval_js / cdp_raw 的回包内容，由用例现场设定 */
 let evalReply = null;
 let cdpReply = null;
@@ -542,7 +544,7 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
   check("继承 tabId 的这一批照常成功", parse(inherited.text).ok === true);
 
   // 遇错即停：断了不接着跑，而且要说清跑到第几步
-  const before = hostSeen.length;
+  const before = hostCalls().length;
   const failed = await callBatch({
     steps: [
       { tool: "browser_scroll", args: { direction: "up" } },
@@ -554,12 +556,12 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
   check("batch 中途失败时整体报 ok:false", f.ok === false && f.failedAt === 2, failed.text.slice(0, 160));
   check("batch 报出断在哪个工具", f.failedTool === "browser_click" && /还没接管/.test(f.error || ""), f.error);
   check("batch 断了之后不再往下跑", f.ran === 2 && (f.results || []).length === 2, JSON.stringify((f.results || []).map((r) => r.tool)));
-  check("失败之后那一步没有下发到浏览器", !hostSeen.slice(before).some((m) => m.tool === "press_key"), JSON.stringify(hostSeen.slice(before).map((m) => m.tool)));
+  check("失败之后那一步没有下发到浏览器", !hostCalls().slice(before).some((m) => m.tool === "press_key"), JSON.stringify(hostCalls().slice(before).map((m) => m.tool)));
   check("batch 明说前面几步是真做过的", /不要整批重跑/.test(f.hint || ""), f.hint);
   check("失败的那一步也留在 results 里", f.results?.[1]?.ok === false, JSON.stringify(f.results?.[1]));
 
   // 参数不合法时**一步都不许跑**：第 5 步工具名写错却已经点掉前 4 步，最难收拾
-  const guard = hostSeen.length;
+  const guard = hostCalls().length;
   const nested = await callBatch({ steps: [{ tool: "browser_scroll", args: {} }, { tool: "browser_batch", args: { steps: [] } }] });
   check("batch 不许嵌套", nested.isError === true && /不能套 batch|不能放进 batch/.test(nested.text), nested.text.slice(0, 120));
   const destructive = await callBatch({ steps: [{ tool: "browser_close_all", args: {} }] });
@@ -572,7 +574,7 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
   check("batch 空数组报错并给出写法", empty.isError === true && /非空数组/.test(empty.text), empty.text.slice(0, 120));
   const tooMany = await callBatch({ steps: Array.from({ length: 21 }, () => ({ tool: "browser_scroll", args: {} })) });
   check("batch 步数上限", tooMany.isError === true && /最多 20 步/.test(tooMany.text), tooMany.text.slice(0, 120));
-  check("校验不通过时一步都没有下发", hostSeen.length === guard, `多下发了 ${hostSeen.length - guard} 条`);
+  check("校验不通过时一步都没有下发", hostCalls().length === guard, `多下发了 ${hostCalls().length - guard} 条`);
 
   // trace：batch 的价值全在「断在第几步」，几步合并成一条记录会把它废掉
   const tr = parse((await rpc("tools/call", { name: "browser_trace", arguments: { limit: 60 } })).result?.content?.[0]?.text || "{}");
@@ -654,7 +656,7 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
   check("报错说清数组实际多长", /数组（1 项）/.test(ob.error || "") && /\[5\]/.test(ob.error || ""), ob.error);
 
   // 引用还没执行的步骤 / 引用自己：开跑前就拦，一步都不下发
-  const fwdGuard = hostSeen.length;
+  const fwdGuard = hostCalls().length;
   const fwd = await callBatch({
     steps: [
       { tool: "browser_scroll", args: { tabId: "{{steps[1].tabs[0].tabId}}" } },
@@ -673,11 +675,11 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
     ],
   });
   check("占位符嵌在别的文字里按写错报", badSyntax.isError === true && /独占整个字符串/.test(badSyntax.text), badSyntax.text.slice(0, 160));
-  check("占位符校验失败时一步都没下发", hostSeen.length === fwdGuard, `多下发了 ${hostSeen.length - fwdGuard} 条`);
+  check("占位符校验失败时一步都没下发", hostCalls().length === fwdGuard, `多下发了 ${hostCalls().length - fwdGuard} 条`);
 
   // 和 steps 无关的花括号是普通文本，照常下发（比如往编辑器里敲模板代码）
   const literal = await callBatch({ steps: [{ tool: "browser_press_key", args: { key: "{{title}}" } }] });
-  const litKey = hostSeen.filter((m) => m.tool === "press_key").at(-1);
+  const litKey = hostCalls().filter((m) => m.tool === "press_key").at(-1);
   check("与 steps 无关的花括号当字面量下发", parse(literal.text).ok === true && litKey?.args?.key === "{{title}}", JSON.stringify(litKey?.args));
 
   // --- 安全开关不许由占位符供值
@@ -687,7 +689,7 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
   // 执行时才代入成**布尔 true**（上面「代入保持原始类型」那条已经证明类型是原样带过来的），
   // 于是观察档凭空拿到网络层原始 Cookie / Authorization，正是档位表点名要防的那件事。
   // 下面让第 0 步真回一个布尔 true，把那条链原样搭出来——它必须在开跑之前就被拒掉。
-  const switchGuard = hostSeen.length;
+  const switchGuard = hostCalls().length;
   evalReply = true;
   const smuggle = await callBatch({
     steps: [
@@ -697,7 +699,7 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
   });
   check("revealSecrets 不许由占位符供值", smuggle.isError === true && /不能用占位符/.test(smuggle.text), smuggle.text.slice(0, 200));
   check("拒的理由点明「校验时看到的和实际生效的不是同一个」", /校验时看到的/.test(smuggle.text), smuggle.text.slice(0, 240));
-  check("偷渡被拒时一步都没下发（连第 0 步的 eval 都没跑）", hostSeen.length === switchGuard, `多下发了 ${hostSeen.length - switchGuard} 条`);
+  check("偷渡被拒时一步都没下发（连第 0 步的 eval 都没跑）", hostCalls().length === switchGuard, `多下发了 ${hostCalls().length - switchGuard} 条`);
 
   // 同一条缝上的另外两个开关：敏感文件上传的放行、征用用户标签页的确认
   const smuggleUp = await callBatch({
@@ -724,12 +726,12 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
 
   // 别把正常用法弄坏：写死的字面量不受影响，照常放行到浏览器
   evalReply = null;
-  const beforeLiteralSwitch = hostSeen.length;
+  const beforeLiteralSwitch = hostCalls().length;
   const literalSwitch = await callBatch({
     steps: [{ tool: "browser_as_curl", args: { requestId: "r1", revealSecrets: true } }],
   });
   check("写死 revealSecrets:true 照常放行（不是一刀切禁用占位符）", !/不能用占位符/.test(literalSwitch.text), literalSwitch.text.slice(0, 160));
-  check("放行的那一批真的下发到了浏览器", hostSeen.length > beforeLiteralSwitch, `没有新下发`);
+  check("放行的那一批真的下发到了浏览器", hostCalls().length > beforeLiteralSwitch, `没有新下发`);
 }
 
 // --- 等待类工具的超时要按调用方给的 timeoutMs 放宽桥接超时
@@ -801,11 +803,11 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
   const jarFile = path.join(TMP, "cookie-jar.json");
   fs.writeFileSync(jarFile, JSON.stringify({ cookies: [{ name: "zc_sid", value: SECRET, domain: "example.com", path: "/" }] }));
 
-  const sent0 = hostSeen.length;
+  const sent0 = hostCalls().length;
   const viaFile = await rpc("tools/call", { name: "browser_cookies_import", arguments: { inFile: jarFile } });
   // 假 host 对 cookies_import 一律回「还没接管标签页」——这里验的不是种没种上，
   // 而是**发给扩展的帧**：inFile 已经解引用成 cookies，inFile 字段本身没过桥
-  const frame = hostSeen.slice(sent0).find((m) => m.tool === "cookies_import");
+  const frame = hostCalls().slice(sent0).find((m) => m.tool === "cookies_import");
   check("inFile 在 Node 侧展开成 cookies 再过桥", frame?.args?.cookies?.length === 1 && frame.args.cookies[0].value === SECRET, JSON.stringify(frame?.args).slice(0, 160));
   check("inFile 字段本身不发给扩展", !!frame && !("inFile" in frame.args), JSON.stringify(Object.keys(frame?.args || {})));
   check("展开后走的是正常工具管线（报的是接管问题，不是参数问题）", viaFile.result?.isError === true && /还没接管/.test(viaFile.result?.content?.[0]?.text || ""), viaFile.result?.content?.[0]?.text);
@@ -813,13 +815,13 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
   // 文件直接是个数组也认：手上有别处导出的 jar 时不必先包一层
   const bareFile = path.join(TMP, "cookie-bare.json");
   fs.writeFileSync(bareFile, JSON.stringify([{ name: "n", value: "v-123456789", domain: "example.com", path: "/" }]));
-  const sent1 = hostSeen.length;
+  const sent1 = hostCalls().length;
   await rpc("tools/call", { name: "browser_cookies_import", arguments: { inFile: bareFile } });
-  check("裸数组的文件也认", hostSeen.slice(sent1).find((m) => m.tool === "cookies_import")?.args?.cookies?.length === 1);
+  check("裸数组的文件也认", hostCalls().slice(sent1).find((m) => m.tool === "cookies_import")?.args?.cookies?.length === 1);
 
   // 错误路径：报错要可操作，且一帧都不许下发
   const text = (r) => r.result?.content?.[0]?.text || "";
-  const guard = hostSeen.length;
+  const guard = hostCalls().length;
   const both = await rpc("tools/call", { name: "browser_cookies_import", arguments: { inFile: jarFile, cookies: [{ name: "a", value: "b" }] } });
   check("cookies 和 inFile 一起给要报错", both.result?.isError === true && /只能给一个/.test(text(both)), text(both));
   const nofile = await rpc("tools/call", { name: "browser_cookies_import", arguments: { inFile: path.join(TMP, "没有这个.json") } });
@@ -852,7 +854,7 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
   fs.writeFileSync(emptyFile, JSON.stringify({ foo: 1 }));
   const nc = await rpc("tools/call", { name: "browser_cookies_import", arguments: { inFile: emptyFile } });
   check("没有 cookie 的文件报错说明期望的形状", nc.result?.isError === true && /没有 cookie/.test(text(nc)), text(nc));
-  check("错误路径一帧都没下发", !hostSeen.slice(guard).some((m) => m.tool === "cookies_import"), JSON.stringify(hostSeen.slice(guard).map((m) => m.tool)));
+  check("错误路径一帧都没下发", !hostCalls().slice(guard).some((m) => m.tool === "cookies_import"), JSON.stringify(hostCalls().slice(guard).map((m) => m.tool)));
 
   // 但**自家导出目录**必须放行：它整个在 SENSITIVE_PATTERNS 里（`.agent-in-chrome/`），
   // 而它正是 export 的默认落点——照搬那份名单会把 cookie 搬运的默认用法自己堵死。
@@ -860,11 +862,11 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
   const ourJar = path.join(COOKIE_DIR, "exported.json");
   fs.mkdirSync(COOKIE_DIR, { recursive: true });
   fs.writeFileSync(ourJar, JSON.stringify({ cookies: [{ name: "ok", value: "v-123456789", domain: "a.test", path: "/" }] }));
-  const sentOur = hostSeen.length;
+  const sentOur = hostCalls().length;
   const our = await rpc("tools/call", { name: "browser_cookies_import", arguments: { inFile: ourJar } });
   check(
     "export 自己那个目录里的文件照常读得动（默认用法没被堵死）",
-    hostSeen.slice(sentOur).some((m) => m.tool === "cookies_import"),
+    hostCalls().slice(sentOur).some((m) => m.tool === "cookies_import"),
     text(our)
   );
 
