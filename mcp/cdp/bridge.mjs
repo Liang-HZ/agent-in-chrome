@@ -16,17 +16,18 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { ensureBrowser, stopBrowser, markAdoptable, HEADLESS, KEEP_BROWSER, log } from "./browser-launch.mjs";
 import { Browser } from "./client.mjs";
 import { createChromeShim } from "./chrome-shim.mjs";
+import { readEnv } from "../env.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 /*
  * 找 extension/ 目录。
- * 安装后运行时目录是 ~/.agent-in-chrome/agent-in-chrome/（本文件在它的 cdp/ 子目录里），
+ * 安装后运行时目录是 ~/.stagefinch/runtime/（本文件在它的 cdp/ 子目录里），
  * 源码目录下则是仓库根的 extension/。
  */
 export function extensionDir() {
   const cands = [
-    process.env.AGENT_IN_CHROME_EXT_DIR,
+    readEnv("EXT_DIR"),
     path.join(HERE, "..", "extension"), // 安装后：<runtime>/extension
     path.join(HERE, "..", "..", "extension"), // 源码：<repo>/extension
   ];
@@ -308,7 +309,7 @@ function makeHandle({ info, browser, manifest, shim, headless, deps }) {
         if (peersLeft > 0)
           log(
             `还有 ${peersLeft} 个从会话在用，但当前是管道传输——浏览器跟本进程一起走。` +
-              "要让浏览器活过主会话，用 AGENT_IN_CHROME_KEEP=1 改走端口模式（见 docs/CLI.md）。"
+              "要让浏览器活过主会话，用 STAGEFINCH_KEEP=1 改走端口模式（见 docs/CLI.md）。"
           );
         deps.stopBrowser();
         return;
@@ -322,7 +323,7 @@ function makeHandle({ info, browser, manifest, shim, headless, deps }) {
         // 就是「主人已死的孤儿」，下一个进程启动时会把它收掉——KEEP 省下的冷启动、
         // 从会话接管要保住的标签页，全没了。见 markAdoptable 的注释。
         deps.markAdoptable();
-        log(`不收浏览器：${keep ? "AGENT_IN_CHROME_KEEP=1" : `还有 ${peersLeft} 个从会话在用`}`);
+        log(`不收浏览器：${keep ? "STAGEFINCH_KEEP=1" : `还有 ${peersLeft} 个从会话在用`}`);
       }
     },
   };

@@ -27,8 +27,8 @@ import { provenanceReport } from "./launcher-provenance.mjs";
 import { defaultMcpLauncher, spawnMcpLauncher } from "./launcher-spawn.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const CUSTOM_LAUNCHER = !!process.env.AGENT_IN_CHROME_E2E_LAUNCHER;
-const LAUNCHER = process.env.AGENT_IN_CHROME_E2E_LAUNCHER || defaultMcpLauncher();
+const CUSTOM_LAUNCHER = !!(process.env.STAGEFINCH_E2E_LAUNCHER || process.env.AGENT_IN_CHROME_E2E_LAUNCHER);
+const LAUNCHER = process.env.STAGEFINCH_E2E_LAUNCHER || process.env.AGENT_IN_CHROME_E2E_LAUNCHER || defaultMcpLauncher();
 
 // 第一件事：说清这一轮跑的是哪一份 server，并挡住「改了 mcp/ 却没装、于是白跑」。
 // 放在最前面（起浏览器、起测试站之前）：不一致时什么都还没脏，退出干净。
@@ -37,7 +37,7 @@ const LAUNCHER = process.env.AGENT_IN_CHROME_E2E_LAUNCHER || defaultMcpLauncher(
     launcher: LAUNCHER,
     custom: CUSTOM_LAUNCHER,
     workspaceMcpDir: path.join(ROOT, "mcp"),
-    runtimeDir: path.join(os.homedir(), ".agent-in-chrome", "agent-in-chrome"),
+    runtimeDir: path.join(os.homedir(), ".stagefinch", "runtime"),
   });
   console.log(prov.line);
   if (prov.fatal) {
@@ -59,7 +59,7 @@ const check = (name, cond, extra = "") => {
   }
 };
 /**
- * 只跑到某一节为止：`AGENT_IN_CHROME_E2E_UNTIL=10i npm run e2e:browser`。
+ * 只跑到某一节为止：`STAGEFINCH_E2E_UNTIL=10i npm run e2e:browser`。
  *
  * 调查一节的偶发红时要反复跑它，而整轮要好几分钟。前缀匹配节标题（"10i"、"13k"），
  * 跑完那一节就收工——照常打汇总、退出码照常按红绿。
@@ -70,11 +70,11 @@ const check = (name, cond, extra = "") => {
  * 主人已退出才收）。一个调试开关不值得把 `close_all scope:"all"` 搬过来——那一下会连
  * **别的 agent 会话**正在用的页一起关掉。
  */
-const UNTIL = process.env.AGENT_IN_CHROME_E2E_UNTIL || "";
+const UNTIL = process.env.STAGEFINCH_E2E_UNTIL || process.env.AGENT_IN_CHROME_E2E_UNTIL || "";
 let untilHit = false;
 class StopEarly extends Error {
   constructor() {
-    super("AGENT_IN_CHROME_E2E_UNTIL：目标节已跑完，提前收工");
+    super("STAGEFINCH_E2E_UNTIL：目标节已跑完，提前收工");
   }
 }
 const section = (s) => {
@@ -271,9 +271,9 @@ function client(name, adoptId = null) {
   if (!adoptId) noteSession(sessionId); // 冒充来的不算本轮的会话，别记进自己的登记
   const p = spawnMcpLauncher(LAUNCHER, {
     stdio: ["pipe", "pipe", "pipe"],
-    // AGENT_IN_CHROME_DEV=1：第 13 节要调 browser_reload_extension，而它是开发者工具，
+    // STAGEFINCH_DEV=1：第 13 节要调 browser_reload_extension，而它是开发者工具，
     // 默认不进 tools/list（见 mcp/server.mjs 的 DEV_TOOLS）。这里我们就是在开发扩展本身
-    env: { ...process.env, AGENT_IN_CHROME_SESSION_ID: sessionId, AGENT_IN_CHROME_TRACE_DIR: TRACE_DIR, AGENT_IN_CHROME_SHOT_DIR: SHOT_DIR, AGENT_IN_CHROME_DEV: "1" },
+    env: { ...process.env, STAGEFINCH_SESSION_ID: sessionId, STAGEFINCH_TRACE_DIR: TRACE_DIR, STAGEFINCH_SHOT_DIR: SHOT_DIR, STAGEFINCH_DEV: "1" },
   });
   let buf = ""; const w = new Map(); let n = 0;
   // **stderr 必须有人读**，两个理由，都是踩出来的：
@@ -376,9 +376,9 @@ const RUN_ID = `${process.pid}-${Date.now().toString(36)}`;
 // 登记表放数据目录，和令牌/trace 同一个口径（跟着 socket 走，改了 SOCK 的测试
 // 不会去污染用户真实的那份）
 const RUN_REGISTRY = path.join(
-  process.env.AGENT_IN_CHROME_SOCK
-    ? path.dirname(path.resolve(process.env.AGENT_IN_CHROME_SOCK))
-    : path.join(os.homedir(), ".agent-in-chrome"),
+  (process.env.STAGEFINCH_SOCK || process.env.AGENT_IN_CHROME_SOCK)
+    ? path.dirname(path.resolve(process.env.STAGEFINCH_SOCK || process.env.AGENT_IN_CHROME_SOCK))
+    : path.join(os.homedir(), ".stagefinch"),
   "e2e-runs.json"
 );
 
@@ -542,7 +542,7 @@ async function bail(why, err) {
 async function finishEarly() {
   if (bailing) return;
   bailing = true;
-  console.log(`\n\x1b[33m提前收工\x1b[0m（AGENT_IN_CHROME_E2E_UNTIL=${UNTIL}）：只跑到「${UNTIL}」那一节，后面的节没跑。`);
+  console.log(`\n\x1b[33m提前收工\x1b[0m（STAGEFINCH_E2E_UNTIL=${UNTIL}）：只跑到「${UNTIL}」那一节，后面的节没跑。`);
   for (const c of LIVE_CLIENTS) {
     if (!c.alive) continue;
     try { await c.call("browser_close_all", { scope: "session" }); } catch {}
@@ -1137,8 +1137,8 @@ section("10d. 跨帧寻址：身份靠握手确认，不靠 URL 猜");
 // 渲染过，Page.captureScreenshot 对**后台标签页**会一直挂着不返回（实测 60s 超时，
 // 主干分支同样如此，跟本次改动无关）。给它一个显式开关，好让别的场景照常跑完；
 // 默认仍然跑，谁也别想靠它偷偷跳过截图断言。
-const SKIP_SHOT = process.env.AGENT_IN_CHROME_E2E_SKIP_SCREENSHOT === "1";
-section("10e. 截图与 read_page 的坐标是同一套" + (SKIP_SHOT ? "（本轮按 AGENT_IN_CHROME_E2E_SKIP_SCREENSHOT=1 跳过）" : ""));
+const SKIP_SHOT = (process.env.STAGEFINCH_E2E_SKIP_SCREENSHOT ?? process.env.AGENT_IN_CHROME_E2E_SKIP_SCREENSHOT) === "1";
+section("10e. 截图与 read_page 的坐标是同一套" + (SKIP_SHOT ? "（本轮按 STAGEFINCH_E2E_SKIP_SCREENSHOT=1 跳过）" : ""));
 if (SKIP_SHOT) {
   console.log("  \x1b[33m!\x1b[0m 跳过 3 项截图断言：当前浏览器截不了后台标签页");
 } else {
@@ -3459,7 +3459,7 @@ section("13. 扩展重载后自愈");
 // CLI/headless 模式（AGENT_IN_CHROME_LAUNCH=1）里没有扩展这一层：工具层是 MCP server
 // 进程里 import 的模块，「重载扩展」这件事不存在，所以这一节跳过。
 // 明说成跳过，不许伪装成通过——这是模式差异，不是通过的断言。
-if (process.env.AGENT_IN_CHROME_E2E_NO_EXTENSION === "1") {
+if ((process.env.STAGEFINCH_E2E_NO_EXTENSION ?? process.env.AGENT_IN_CHROME_E2E_NO_EXTENSION) === "1") {
   console.log("  \x1b[33m略\x1b[0m 这一节只对桌面模式成立（CLI 模式没有扩展可重载）");
 } else {
   await A.call("browser_reload_extension");
@@ -3523,7 +3523,7 @@ section("13b. 操作留痕：多步跑完之后回看");
   check("A 的 trace 记满了这一路", t.totalSteps > 40, `${t.totalSteps} 步`);
   // 这一条的判据里有「trace 里应当有那次 reload_extension」，而 CLI 模式没有扩展、
   // 第 13 节整节跳过，所以它在那个模式下无从成立。明说成跳过，不许当通过。
-  if (process.env.AGENT_IN_CHROME_E2E_NO_EXTENSION === "1")
+  if ((process.env.STAGEFINCH_E2E_NO_EXTENSION ?? process.env.AGENT_IN_CHROME_E2E_NO_EXTENSION) === "1")
     console.log(`  \x1b[33m略\x1b[0m 「重载之后 trace 没被清空」只对桌面模式成立（这一轮没有重载这一步，共 ${t.totalSteps} 步）`);
   else
     check("扩展重载之后 trace 没被清空", t.totalSteps > (t.steps || []).length || (t.steps || []).some((s) => s.tool === "browser_reload_extension"), `${t.totalSteps}`);
@@ -3801,12 +3801,12 @@ section("13e. cookie 导出的按域授权闸（桌面模式）");
 // profile 是 agent 自己的隔离实例），所以「未授权必须被拒」这组断言在 CLI 模式下
 // 断言的是设计上不存在的行为。明说成跳过，不许伪装成通过；CLI 模式的明文往返
 // 由 e2e-concurrency.mjs 的迁移一节钉着（见本节上方的长注释）。
-if (process.env.AGENT_IN_CHROME_E2E_NO_EXTENSION === "1") {
+if ((process.env.STAGEFINCH_E2E_NO_EXTENSION ?? process.env.AGENT_IN_CHROME_E2E_NO_EXTENSION) === "1") {
   console.log("  \x1b[33m略\x1b[0m 这一节只对桌面模式成立（CLI 模式的闸按设计放行，覆盖在 e2e-concurrency 的迁移一节）");
 } else {
   const C = client("cookiegate");
   await C.init();
-  const cookieDir = path.join(os.homedir(), ".agent-in-chrome", "cookies");
+  const cookieDir = path.join(os.homedir(), ".stagefinch", "cookies");
   const listing = () => { try { return fs.readdirSync(cookieDir); } catch { return []; } };
   const before = listing();
   try {
@@ -3979,13 +3979,13 @@ section("13h. CLI 模式：浏览器中途死掉，server 自己把它拉回来"
 // 这一节用 `kill -9` 打死浏览器——走不到任何 exit 处理器，和真崩一模一样——
 // 然后看下一次工具调用能不能照常跑通。两种传输各来一遍：管道模式浏览器绑着
 // server 的 fd，端口模式（KEEP=1）浏览器是 detached 的，恢复路径不同。
-if (process.env.AGENT_IN_CHROME_E2E_NO_EXTENSION !== "1") {
+if ((process.env.STAGEFINCH_E2E_NO_EXTENSION ?? process.env.AGENT_IN_CHROME_E2E_NO_EXTENSION) !== "1") {
   console.log("  \x1b[33m略\x1b[0m 这一节只对 CLI 模式成立（桌面模式的浏览器是用户开的，不归 server 管）");
 } else {
   const { readProfileRecord } = await import("../mcp/cdp/browser-launch.mjs");
   const RECOVER_TMP = fs.mkdtempSync(path.join(os.tmpdir(), "aic-e2e-recover-"));
   // unix socket 路径上限 104 字节，/var/folders/... 那种临时目录拼不下
-  const sockDir = path.join(os.homedir(), ".agent-in-chrome");
+  const sockDir = path.join(os.homedir(), ".stagefinch");
   fs.mkdirSync(sockDir, { recursive: true });
 
   /** 起一个 CLI 模式的 MCP server 子进程，说 JSON-RPC */
@@ -4063,19 +4063,19 @@ if (process.env.AGENT_IN_CHROME_E2E_NO_EXTENSION !== "1") {
   };
 
   for (const [what, extra] of [
-    ["管道传输（默认）", { AGENT_IN_CHROME_CDP_TRANSPORT: "pipe" }],
-    ["端口传输 + AGENT_IN_CHROME_KEEP=1", { AGENT_IN_CHROME_CDP_TRANSPORT: "port", AGENT_IN_CHROME_KEEP: "1" }],
+    ["管道传输（默认）", { STAGEFINCH_CDP_TRANSPORT: "pipe" }],
+    ["端口传输 + STAGEFINCH_KEEP=1", { STAGEFINCH_CDP_TRANSPORT: "port", STAGEFINCH_KEEP: "1" }],
   ]) {
     const tag = Math.random().toString(36).slice(2, 8);
     const profile = path.join(RECOVER_TMP, `p-${tag}`);
     const sock = path.join(sockDir, `e2e-rec-${tag}.sock`);
     const S = startCliServer({
-      AGENT_IN_CHROME_LAUNCH: "1",
-      AGENT_IN_CHROME_HEADLESS: "1",
-      AGENT_IN_CHROME_EXT_DIR: path.join(ROOT, "extension"),
-      AGENT_IN_CHROME_PROFILE: profile,
-      AGENT_IN_CHROME_SOCK: sock,
-      AGENT_IN_CHROME_SESSION_ID: `e2e-recover-${tag}`,
+      STAGEFINCH_LAUNCH: "1",
+      STAGEFINCH_HEADLESS: "1",
+      STAGEFINCH_EXT_DIR: path.join(ROOT, "extension"),
+      STAGEFINCH_PROFILE: profile,
+      STAGEFINCH_SOCK: sock,
+      STAGEFINCH_SESSION_ID: `e2e-recover-${tag}`,
       ...extra,
     });
     let lastPid = 0;
@@ -4268,7 +4268,7 @@ section("13k. 不抢用户前台：用户在别的 app 时，自开的新页抢�
 // 只在桌面模式跑：CLI/headless 模式下浏览器是我们自己起的、也没有扩展这一层，
 // 「用户在别的 app」这个前提不存在。**不按「有没有 GUI 会话」跳过**——桌面模式本身
 // 就意味着有一台真的桌面；拿不到前台（比如锁屏）算失败，不算跳过。
-if (process.env.AGENT_IN_CHROME_E2E_NO_EXTENSION === "1") {
+if ((process.env.STAGEFINCH_E2E_NO_EXTENSION ?? process.env.AGENT_IN_CHROME_E2E_NO_EXTENSION) === "1") {
   console.log("  \x1b[33m略\x1b[0m 这一节只对桌面模式成立（CLI 模式没有「用户在别的 app」这个前提）");
 } else if (process.platform !== "darwin") {
   console.log("  \x1b[33m略\x1b[0m 本机侧前台归还目前只实现了 macOS（见 mcp/foreground-guard.mjs）");
@@ -4311,7 +4311,7 @@ if (process.env.AGENT_IN_CHROME_E2E_NO_EXTENSION === "1") {
   // **扩展所在的那个浏览器**亲自 spawn 出来的，它的父进程就是我们要的那一个进程。
   const psOut = (pid, fmt) => String(spawnSync("/bin/ps", ["-o", fmt, "-p", String(pid)], { encoding: "utf8" }).stdout || "").trim();
   function findBrowserPidByHost(browserBin) {
-    const pids = String(spawnSync("/usr/bin/pgrep", ["-f", "agent-in-chrome/host.mjs"], { encoding: "utf8" }).stdout || "")
+    const pids = String(spawnSync("/usr/bin/pgrep", ["-f", "stagefinch/runtime/host.mjs"], { encoding: "utf8" }).stdout || "")
       .trim().split(/\s+/).filter(Boolean).map(Number).filter((n) => n > 0);
     const parents = [...new Set(pids.map((p) => Number(psOut(p, "ppid=")) || 0).filter((n) => n > 1))];
     const browsers = parents.filter((p) => browserBin && psOut(p, "command=").includes(browserBin));

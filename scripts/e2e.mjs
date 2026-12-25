@@ -21,11 +21,11 @@ import { getToken, timingSafeEqualStr, tokenPath, bridgeEndpoint, handshakeNonce
 // 临时目录一删，真实机器上的连接就静默断掉（2026-09-28 本机：七轮 npm test 之后
 // 扩展的 host 拉不起来，真实键指着一个 aic-exit-* 的已删 manifest）。
 // 与 K 段自造键同名，让那一段现有的「测试自造键已删干净」收尾一并清掉这里写入的。
-if (process.platform === "win32" && !process.env.AGENT_IN_CHROME_REG_ROOT)
-  process.env.AGENT_IN_CHROME_REG_ROOT = `HKCU\\Software\\aic-e2e-${process.pid}`;
+if (process.platform === "win32" && !process.env.STAGEFINCH_REG_ROOT && !process.env.AGENT_IN_CHROME_REG_ROOT)
+  process.env.STAGEFINCH_REG_ROOT = `HKCU\\Software\\sf-e2e-${process.pid}`;
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "agent-in-chrome-e2e-"));
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "stagefinch-e2e-"));
 const SOCK = path.join(TMP, "t.sock");
 /**
  * 桥接令牌：连上 socket 不等于能开车，第一行必须带上它。
@@ -139,7 +139,7 @@ console.log("\n\x1b[1mA. MCP server\x1b[0m");
 const srv = spawn(process.execPath, [path.join(ROOT, "mcp", "server.mjs")], {
   // COOKIE_DIR 也指到临时目录：cookie 导出的默认落点同时是 inFile 的白名单，
   // 不隔离的话测试会往用户真实的 ~/.agent-in-chrome/cookies 里塞文件
-  env: { ...process.env, AGENT_IN_CHROME_SOCK: SOCK, AGENT_IN_CHROME_TRACE_DIR: TRACE_DIR, AGENT_IN_CHROME_SHOT_DIR: SHOT_DIR, AGENT_IN_CHROME_COOKIE_DIR: COOKIE_DIR, AGENT_IN_CHROME_SESSION_ID: "e2e-trace-A" },
+  env: { ...process.env, STAGEFINCH_SOCK: SOCK, STAGEFINCH_TRACE_DIR: TRACE_DIR, STAGEFINCH_SHOT_DIR: SHOT_DIR, STAGEFINCH_COOKIE_DIR: COOKIE_DIR, STAGEFINCH_SESSION_ID: "e2e-trace-A" },
   stdio: ["pipe", "pipe", "pipe"],
 });
 let srvErr = "";
@@ -448,7 +448,8 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
     ["shell 启动文件", path.join(TMP, ".zshrc")],
     ["Claude 配置", path.join(TMP, ".claude", "settings.json")],
     ["登录项", path.join(TMP, "Library", "LaunchAgents", "x.plist")],
-    ["运行时代码", path.join(TMP, ".agent-in-chrome", "agent-in-chrome", "server.mjs")],
+    ["运行时代码", path.join(TMP, ".stagefinch", "runtime", "server.mjs")],
+    ["旧版运行时代码", path.join(TMP, ".agent-in-chrome", "agent-in-chrome", "server.mjs")],
     ["git hooks", path.join(TMP, ".git", "hooks", "pre-commit")],
     ["SSH 目录", path.join(TMP, ".ssh", "authorized_keys")],
     ["可执行脚本", path.join(TMP, "payload.sh")],
@@ -721,7 +722,7 @@ check("未知工具返回 JSON-RPC error", !!unknown.error, JSON.stringify(unkno
 // 验法：把桥接超时压到 200ms，让假 host 对 wait_for **不回**，看报错里那个数字是谁的。
 {
   const SOCK5 = path.join(TMP, "t5.sock");
-  const srv5 = startServer({ AGENT_IN_CHROME_SOCK: SOCK5, AGENT_IN_CHROME_TRACE: "off", AGENT_IN_CHROME_TIMEOUT_MS: "200" });
+  const srv5 = startServer({ STAGEFINCH_SOCK: SOCK5, STAGEFINCH_TRACE: "off", STAGEFINCH_TIMEOUT_MS: "200" });
   await srv5.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "e2e", version: "0" } });
   srv5.p.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
   await waitFor(() => sockUp(SOCK5), 5000);
@@ -1107,7 +1108,7 @@ const relay = net.createServer((conn) => {
 await new Promise((r) => relay.listen(ep(SOCK2), r));
 
 const host = spawn(process.execPath, [path.join(ROOT, "native-host", "host.mjs")], {
-  env: { ...process.env, AGENT_IN_CHROME_SOCK: SOCK2 },
+  env: { ...process.env, STAGEFINCH_SOCK: SOCK2 },
   stdio: ["pipe", "pipe", "pipe"],
 });
 
@@ -1203,7 +1204,7 @@ console.log("\n\x1b[1mC. 启动器（最小 PATH）\x1b[0m");
 // 这两段在那边结构性跑不通，跳过。
 // runtimeHome/RUNTIME_DIR 的声明在条件外：后面别的节还引用 RUNTIME_DIR。
 let runtimeHome = os.homedir();
-let RUNTIME_DIR = path.join(runtimeHome, ".agent-in-chrome", "agent-in-chrome");
+let RUNTIME_DIR = path.join(runtimeHome, ".stagefinch", "runtime");
 let installedForThisRun = null;
 if (process.platform === "win32") {
   skipSection("C/D 的启动器握手是 POSIX 机制（.sh + /usr/bin:/bin），Windows 的 .bat 启动器由安装器一节自己的段覆盖");
@@ -1244,10 +1245,10 @@ if (process.platform === "win32") {
 // 像「改完忘了跑 install.mjs」，极容易查错方向。所以这里另开一个**短前缀**的
 // 临时目录，并且在余量不够时退到 /tmp。
 if (!fs.existsSync(path.join(RUNTIME_DIR, "native-host-launcher.sh"))) {
-  const SOCK_SUFFIX = "/.agent-in-chrome/agent-in-chrome.sock".length; // 37
+  const SOCK_SUFFIX = "/.stagefinch/bridge.sock".length; // 24
   let base = os.tmpdir();
-  if (base.length + "/aic-hXXXXXX".length + SOCK_SUFFIX > 104 && fs.existsSync("/tmp")) base = "/tmp";
-  runtimeHome = fs.mkdtempSync(path.join(base, "aic-h"));
+  if (base.length + "/sf-hXXXXXX".length + SOCK_SUFFIX > 104 && fs.existsSync("/tmp")) base = "/tmp";
+  runtimeHome = fs.mkdtempSync(path.join(base, "sf-h"));
   // 安装器一个 Chromium 系目录都找不到时会报 ✗（退出码 1）。这两节要测的是启动器，
   // 不是「这台机器上有没有装浏览器」，所以先把那个目录造出来。
   fs.mkdirSync(
@@ -1267,7 +1268,7 @@ if (!fs.existsSync(path.join(RUNTIME_DIR, "native-host-launcher.sh"))) {
   } catch (e) {
     installErr = String(e.stdout || "") + String(e.stderr || "");
   }
-  RUNTIME_DIR = path.join(runtimeHome, ".agent-in-chrome", "agent-in-chrome");
+  RUNTIME_DIR = path.join(runtimeHome, ".stagefinch", "runtime");
   installedForThisRun = { ms: Date.now() - t0i, err: installErr };
   check(
     "本机没装过运行时 → 往临时 HOME 里现装一份（不跳过，也不算红）",
@@ -1277,8 +1278,8 @@ if (!fs.existsSync(path.join(RUNTIME_DIR, "native-host-launcher.sh"))) {
   console.log(`  \x1b[90m·\x1b[0m 用的是临时 HOME（${runtimeHome}），现装耗时 ${installedForThisRun.ms}ms`);
   check(
     "临时 HOME 派生出来的 socket 路径没超 104 字节（超了 server.mjs 会当场拒绝，D 节整段起不来）",
-    path.join(runtimeHome, ".agent-in-chrome", "agent-in-chrome.sock").length <= 104,
-    path.join(runtimeHome, ".agent-in-chrome", "agent-in-chrome.sock")
+    path.join(runtimeHome, ".stagefinch", "bridge.sock").length <= 104,
+    path.join(runtimeHome, ".stagefinch", "bridge.sock")
   );
 }
 const LAUNCHER = path.join(RUNTIME_DIR, "native-host-launcher.sh");
@@ -1295,7 +1296,7 @@ const MCP_LAUNCHER = path.join(RUNTIME_DIR, "mcp-launcher.sh");
   await new Promise((r) => relay3.listen(ep(SOCK3), r));
 
   const lp = spawn(LAUNCHER, [], {
-    env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: runtimeHome, AGENT_IN_CHROME_SOCK: SOCK3 },
+    env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: runtimeHome, STAGEFINCH_SOCK: SOCK3 },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let lErr = "";
@@ -2077,7 +2078,7 @@ console.log("\n\x1b[1mG. CLI 浏览器记录按 profile 隔离\x1b[0m");
   );
   check(
     "默认 profile 的记录也不再是 RUNTIME_DIR 下那份共用的",
-    !stDefault.pidFile.endsWith(path.join("agent-in-chrome", "cli-browser.json")),
+    !stDefault.pidFile.endsWith(path.join("runtime", "cli-browser.json")),
     stDefault.pidFile
   );
   check("干净 profile 一开始什么都没有", stA.running === false && stA.stale === false, JSON.stringify(stA));
@@ -2113,7 +2114,7 @@ console.log("\n\x1b[1mG. CLI 浏览器记录按 profile 隔离\x1b[0m");
   check("--stop 说清收的是哪个 profile", stopA.includes(PROF_A), stopA.trim());
 
   // 老位置（0.26.2 之前所有 profile 共用的那份）：只认属于本 profile 的
-  const legacy = path.join(G_HOME, ".agent-in-chrome", "agent-in-chrome", "cli-browser.json");
+  const legacy = path.join(G_HOME, ".stagefinch", "runtime", "cli-browser.json");
   fs.mkdirSync(path.dirname(legacy), { recursive: true });
   fs.rmSync(stA.pidFile, { force: true });
   fs.writeFileSync(legacy, JSON.stringify(bRec, null, 2));
@@ -2483,13 +2484,13 @@ console.log("\n\x1b[1mH. CLI chrome.storage 按 profile 隔离\x1b[0m");
   const ownA = { sessions: [["s1", { tabId: 7 }]], tabOwner: [[7, "s1"]], ourTabs: [7] };
   withShim(PROF_A, GUID_1, `await chrome.storage.session.set({ "aic-sessions-v1": ${JSON.stringify(ownA)} }); return true;`);
   check(
-    "storage 落在 profile 目录里，文件名带 aic- 前缀",
-    fs.existsSync(path.join(PROF_A, "aic-cli-session-state.json"))
+    "storage 落在 profile 目录里，文件名带 stagefinch- 前缀",
+    fs.existsSync(path.join(PROF_A, "stagefinch-cli-session-state.json"))
   );
   check(
     "不再往 RUNTIME_DIR 里写那份所有 profile 共用的",
-    !fs.existsSync(path.join(H_HOME, ".agent-in-chrome", "agent-in-chrome", "cli-session-state.json")) &&
-      !fs.existsSync(path.join(H_HOME, ".agent-in-chrome", "agent-in-chrome", "aic-cli-session-state.json"))
+    !fs.existsSync(path.join(H_HOME, ".stagefinch", "runtime", "cli-session-state.json")) &&
+      !fs.existsSync(path.join(H_HOME, ".stagefinch", "runtime", "stagefinch-cli-session-state.json"))
   );
 
   // —— 正题：别的 profile（= 别的浏览器）读不到这份归属
@@ -2517,7 +2518,7 @@ console.log("\n\x1b[1mH. CLI chrome.storage 按 profile 隔离\x1b[0m");
     !localB.__throw && localB.cursorOn === undefined,
     JSON.stringify(localB)
   );
-  check("local 也落在 profile 目录里", fs.existsSync(path.join(PROF_A, "aic-cli-local-state.json")));
+  check("local 也落在 profile 目录里", fs.existsSync(path.join(PROF_A, "stagefinch-cli-local-state.json")));
 
   // —— 反证 1：同一个 profile + 同一个浏览器实例，跨进程必须**照旧共享**。
   // 少了这条，上面那些「读不到」可能只是因为 storage 整个坏了。
@@ -2639,7 +2640,7 @@ console.log("\n\x1b[1mI. 同一个 profile 上多进程同时冷启动\x1b[0m");
 
     // 第二笔代价：记录里的 pid 必须是**活着的、真在跑这个 profile 的**那个。
     // 旧版这里会躺着输家那个已死孩子的 pid——不报错，等到 --stop 时才咬人。
-    const rec = JSON.parse(fs.readFileSync(path.join(PROF, "aic-cli-browser.json"), "utf8"));
+    const rec = JSON.parse(fs.readFileSync(path.join(PROF, "stagefinch-cli-browser.json"), "utf8"));
     const recPidAlive = (() => {
       try {
         process.kill(rec.pid, 0);
@@ -2677,7 +2678,7 @@ console.log("\n\x1b[1mI. 同一个 profile 上多进程同时冷启动\x1b[0m");
     check("这个 profile 上只有一个浏览器主进程", countMain() === 1, `ps 数到 ${countMain()} 个`);
 
     // 锁必须收干净：留着的话下一次冷启动要白等 60s 才敢抢
-    check("冷启动锁已经释放", !fs.existsSync(path.join(PROF, "aic-cli-spawn.lock")));
+    check("冷启动锁已经释放", !fs.existsSync(path.join(PROF, "stagefinch-cli-spawn.lock")));
 
     // 收工：--stop 收得掉，而且收完 profile 上真的没有 Chrome 了
     execFileSync(process.execPath, [path.join(ROOT, "scripts", "cli-browser.mjs"), "--stop"], {
@@ -2755,22 +2756,22 @@ console.log("\n\x1b[1mI2. 管道传输：默认不开调试端口\x1b[0m");
       `catch (e) { console.log(JSON.stringify({ ok: false, err: String(e.message || e) })); }` +
       `process.exit(0);`;
     // 先占住冷启动锁，模拟「另一个进程正在起」
-    fs.mkdirSync(path.join(PROF_P, "aic-cli-spawn.lock"), { recursive: true });
+    fs.mkdirSync(path.join(PROF_P, "stagefinch-cli-spawn.lock"), { recursive: true });
     try {
       const out2 = execFileSync(process.execPath, ["--input-type=module", "-e", second], {
-        env: { ...process.env, HOME: P_HOME, AGENT_IN_CHROME_PROFILE: PROF_P, AGENT_IN_CHROME_BIN: CHROME, AGENT_IN_CHROME_HEADLESS: "1" },
+        env: { ...process.env, HOME: P_HOME, STAGEFINCH_PROFILE: PROF_P, STAGEFINCH_BIN: CHROME, STAGEFINCH_HEADLESS: "1" },
         encoding: "utf8",
         timeout: 30_000,
         stdio: ["ignore", "pipe", "ignore"],
       });
       const r2 = JSON.parse(out2.trim().split("\n").pop());
       check("管道模式下抢不到锁时立刻报错，不干等", r2.ok === false, JSON.stringify(r2).slice(0, 140));
-      check("报错给出换 profile 这条出路", /AGENT_IN_CHROME_PROFILE/.test(r2.err || ""), (r2.err || "").slice(0, 200));
-      check("报错也给出「确实要共用就切端口模式」这条", /AGENT_IN_CHROME_KEEP/.test(r2.err || ""), (r2.err || "").slice(0, 240));
+      check("报错给出换 profile 这条出路", /STAGEFINCH_PROFILE/.test(r2.err || ""), (r2.err || "").slice(0, 200));
+      check("报错也给出「确实要共用就切端口模式」这条", /STAGEFINCH_KEEP/.test(r2.err || ""), (r2.err || "").slice(0, 240));
     } catch (e) {
       check("管道模式下抢不到锁时立刻报错，不干等", false, String(e.stderr || e.message).slice(0, 200));
     } finally {
-      fs.rmSync(path.join(PROF_P, "aic-cli-spawn.lock"), { recursive: true, force: true });
+      fs.rmSync(path.join(PROF_P, "stagefinch-cli-spawn.lock"), { recursive: true, force: true });
     }
   }
 }
@@ -3000,7 +3001,7 @@ console.log("\n\x1b[1mK. 跨 agent 的 MCP 注册\x1b[0m");
 
   // —— .bat 正文：chcp 必须在**任何含路径的行之前**（cmd 是逐行现读的，
   //    chcp 只对它后面的行生效；排在后面等于没加）
-  const body = inst.winLauncherBody("C:\\Users\\张三\\.agent-in-chrome\\agent-in-chrome\\host.mjs");
+  const body = inst.winLauncherBody("C:\\Users\\张三\\.stagefinch\\runtime\\host.mjs");
   const lines = body.split("\r\n");
   const chcpAt = lines.findIndex((l) => /^chcp 65001 >nul$/.test(l));
   const pathAt = lines.findIndex((l) => l.includes("host.mjs"));
@@ -3037,12 +3038,13 @@ console.log("\n\x1b[1mK. 跨 agent 的 MCP 注册\x1b[0m");
   // —— 残留浏览器：**「查不了」和「没有」必须分得开**。
   //    以前 psSnapshot() 把失败咽成空数组，于是 Windows（根本没有 /bin/ps）上这条自检
   //    永远报绿——一条永远为真的绿，比没有这条检查更糟。
-  const strayCmd = "chrome.exe --user-data-dir=C:\\p --aic-owner=999999 --headless=new";
+  const strayCmd = "chrome.exe --user-data-dir=C:\\p --stagefinch-owner=999999 --headless=new";
+  const strayLegacyCmd = "chrome.exe --user-data-dir=C:\\p --aic-owner=999999 --headless=new";
   check("残留浏览器：进程表拿不到时报「查不了」，不是「没有」", inst.strayStatus({ procs: null, err: "boom" }).kind === "unavailable");
   check("残留浏览器：进程表拿得到且干净才报「没有」", inst.strayStatus({ procs: [], err: null }).kind === "clean");
   check(
-    "残留浏览器：真孤儿要报出 pid",
-    JSON.stringify(inst.strayStatus({ procs: [{ pid: 4242, cmd: strayCmd }], err: null }, () => false).pids) === "[4242]"
+    "残留浏览器：真孤儿要报出 pid（--stagefinch-owner 与兼容 --aic-owner 均认）",
+    JSON.stringify(inst.strayStatus({ procs: [{ pid: 4242, cmd: strayCmd }, { pid: 4243, cmd: strayLegacyCmd }], err: null }, () => false).pids) === "[4242,4243]"
   );
   check(
     "残留浏览器：主人还活着的不算残留（那是正在服役的）",
@@ -3061,7 +3063,7 @@ console.log("\n\x1b[1mK. 跨 agent 的 MCP 注册\x1b[0m");
     const serverProcs = inst.serverProcs ?? (() => ({ kind: "none", err: null, procs: [] }));
     const probeBridgeOwner = inst.probeBridgeOwner ?? (async () => "free");
     const P = (pid, cmd) => ({ pid, cmd });
-    const inst2 = "C:\\Users\\me\\.agent-in-chrome\\agent-in-chrome\\server.mjs";
+    const inst2 = "C:\\Users\\me\\.stagefinch\\runtime\\server.mjs";
     const snap = (procs) => ({ procs, err: null });
     check(
       "旧版占用：认得出装好的那份 server",
@@ -3135,9 +3137,9 @@ if (process.platform === "win32") {
   // 「测试键删干净了」和「真实键一个字节都没变」。
   const SYS32 = path.join(process.env.SystemRoot || "C:\\Windows", "System32");
   const REG_EXE = path.join(SYS32, "reg.exe");
-  const REG_ROOT = `HKCU\\Software\\aic-e2e-${process.pid}`;
-  const KEY = `${REG_ROOT}\\Google\\Chrome\\NativeMessagingHosts\\org.liangai.agent_in_chrome`;
-  const REAL_KEY = "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\org.liangai.agent_in_chrome";
+  const REG_ROOT = `HKCU\\Software\\sf-e2e-${process.pid}`;
+  const KEY = `${REG_ROOT}\\Google\\Chrome\\NativeMessagingHosts\\dev.stagefinch.host`;
+  const REAL_KEY = "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\dev.stagefinch.host";
   const inst = await import(pathToFileURL(path.join(ROOT, "scripts", "install.mjs")).href);
   // 用 reg export 读：导出的 .reg 是 UTF-16LE，跟控制台代码页无关。
   // 拿 reg query 的字节比对会误报——同一个值在 936 和 65001 下输出的字节完全不同。
@@ -3175,8 +3177,8 @@ if (process.platform === "win32") {
   // 家目录**故意带中文和空格**：那正是失效的触发条件，也是中文 Windows 上的常态
   const K_HOME = path.join(TMP, "k-home-张三 的家");
   const K_LOCAL = path.join(K_HOME, "AppData", "Local");
-  const DATA = path.join(K_HOME, ".agent-in-chrome");
-  const RT = path.join(DATA, "agent-in-chrome");
+  const DATA = path.join(K_HOME, ".stagefinch");
+  const RT = path.join(DATA, "runtime");
   fs.mkdirSync(path.join(K_LOCAL, "Google", "Chrome", "User Data"), { recursive: true }); // 假装这台机器装了 Chrome
   fs.mkdirSync(path.join(K_HOME, "AppData", "Roaming"), { recursive: true });
   fs.mkdirSync(path.join(K_HOME, ".kimi"), { recursive: true });
@@ -3191,7 +3193,7 @@ if (process.platform === "win32") {
     USERPROFILE: K_HOME,
     LOCALAPPDATA: K_LOCAL,
     APPDATA: path.join(K_HOME, "AppData", "Roaming"),
-    AGENT_IN_CHROME_REG_ROOT: REG_ROOT,
+    STAGEFINCH_REG_ROOT: REG_ROOT,
   };
   const runInstaller = (args) => {
     try {
@@ -3277,7 +3279,7 @@ if (process.platform === "win32") {
   {
     // 导出的 .reg 里默认值就是 `@="…"` 那一行（REG_SZ 从不折行，实测 200+ 字符仍是一行）
     const raw = regRaw(KEY);
-    check("Windows: 注册表键写进去了，值就是那份 manifest 的绝对路径", !!raw && /^@=".+org\.liangai\.agent_in_chrome\.json"$/m.test(raw), String(raw).slice(0, 300));
+    check("Windows: 注册表键写进去了，值就是那份 manifest 的绝对路径", !!raw && /^@=".+dev\.stagefinch\.host\.json"$/m.test(raw), String(raw).slice(0, 300));
   }
   const outC = runInstaller(["--check", "--agents=kimi"]);
   check("Windows: --check 报「注册表已登记」", /Chrome: 注册表已登记/.test(outC.out), outC.out.slice(-800));
@@ -3312,7 +3314,7 @@ if (process.platform === "win32") {
     });
     const stubFile = path.join(K_HOME, "chrome-stub.mjs"); // 命令行里有 chrome → 认得出是浏览器
     fs.writeFileSync(stubFile, "setTimeout(() => {}, 300000);\n");
-    const orphan = spawn(process.execPath, [stubFile, `--user-data-dir=${path.join(RT, "cli-profile")}`, `--aic-owner=${dead}`], { stdio: "ignore" });
+    const orphan = spawn(process.execPath, [stubFile, `--user-data-dir=${path.join(DATA, "cli-profile")}`, `--stagefinch-owner=${dead}`], { stdio: "ignore" });
     await sleep(900);
     const outStray = runInstaller(["--check", "--agents=kimi"]);
     check("Windows: --check 报得出残留的自启浏览器", outStray.out.includes(String(orphan.pid)), outStray.out.slice(-600));
@@ -3332,8 +3334,8 @@ if (process.platform === "win32") {
       fs.mkdirSync(path.join(DATA, d), { recursive: true });
       fs.writeFileSync(path.join(DATA, d, "a.json"), "{}");
     }
-    fs.writeFileSync(path.join(DATA, "agent-in-chrome-cli.log"), "log\n");
-    fs.writeFileSync(path.join(DATA, "agent-in-chrome-host.log"), "log\n");
+    fs.writeFileSync(path.join(DATA, "cli.log"), "log\n");
+    fs.writeFileSync(path.join(DATA, "host.log"), "log\n");
 
     // 复现「Chrome 开着的时候 cli-profile 删不掉」：普通的 node fd 拦不住删除
     // （libuv 开文件时带了 FILE_SHARE_DELETE），要 FileShare::None 才是 Chrome 那种独占。
@@ -3397,7 +3399,7 @@ if (process.platform === "win32") {
     check("Windows: 卸载清掉了导出的 cookie（完整会话凭据的明文，不能留在盘上）", countFiles(path.join(DATA, "cookies")) === 0);
     check(
       "Windows: 卸载清掉了两个日志",
-      !fs.existsSync(path.join(DATA, "agent-in-chrome-cli.log")) && !fs.existsSync(path.join(DATA, "agent-in-chrome-host.log"))
+      !fs.existsSync(path.join(DATA, "cli.log")) && !fs.existsSync(path.join(DATA, "host.log"))
     );
     check("Windows: traces / screenshots 不替用户删，但点名告诉他还在", /trace还留在/.test(u.out) && /截图还留在/.test(u.out), u.out.slice(-800));
   }
@@ -3455,8 +3457,8 @@ if (process.platform === "win32") {
     process.platform === "darwin"
       ? path.join(K_HOME, "Library", "Application Support", "Trae", "User", "mcp.json")
       : path.join(K_HOME, ".config", "Trae", "User", "mcp.json");
-  const SERVER = path.join(K_HOME, ".agent-in-chrome", "agent-in-chrome", "server.mjs");
-  const LAUNCH = path.join(K_HOME, ".agent-in-chrome", "agent-in-chrome", "mcp-launcher.sh");
+  const SERVER = path.join(K_HOME, ".stagefinch", "runtime", "server.mjs");
+  const LAUNCH = path.join(K_HOME, ".stagefinch", "runtime", "mcp-launcher.sh");
 
   for (const f of [CODEX, DESK, WB, WB_OLD, ZC, OC, KIMI, GEM, QOD, QODCN, QIDECN, TRAECN, QIDE, TRAE]) fs.mkdirSync(path.dirname(f), { recursive: true });
   // 国内版 CLI 同样认二进制不认目录（~/.qoder-cn 是 IDE 与 CLI 共用）
@@ -3556,7 +3558,7 @@ if (process.platform === "win32") {
     const outHelp = runInstaller(["--help"]);
     // 「不安装」由下一条的落盘检查证明；这里只验给的是帮助、不是安装的运行输出
     check("--help 只给帮助不安装", /用法/.test(outHelp) && !/已注册/.test(outHelp), outHelp.slice(0, 160));
-    check("--help 没有落盘副作用", !fs.existsSync(path.join(K_HOME, ".agent-in-chrome")), K_HOME);
+    check("--help 没有落盘副作用", !fs.existsSync(path.join(K_HOME, ".stagefinch")) && !fs.existsSync(path.join(K_HOME, ".agent-in-chrome")), K_HOME);
     let unk = null;
     try {
       runInstaller(["--agent=kimi"]); // 少个 s 的经典拼错，旧行为是静默注册全部
@@ -3565,7 +3567,7 @@ if (process.platform === "win32") {
     }
     check("拼错的旗标当场拒绝（非零退出）", !!unk, String(unk?.status));
     check("拒绝时点名坏旗标并给用法", /不认识的旗标.*--agent=kimi/.test(String(unk?.stderr || "")) && /用法/.test(String(unk?.stderr || "")), String(unk?.stderr).slice(0, 160));
-    check("拼错旗标同样没有落盘副作用", !fs.existsSync(path.join(K_HOME, ".agent-in-chrome")), K_HOME);
+    check("拼错旗标同样没有落盘副作用", !fs.existsSync(path.join(K_HOME, ".stagefinch")) && !fs.existsSync(path.join(K_HOME, ".agent-in-chrome")), K_HOME);
   }
 
   // —— 安装（--yes：不进交互）
@@ -3574,7 +3576,7 @@ if (process.platform === "win32") {
   // —— host 清单必须枚举 .ext-id.txt 里的**全部** ID（商店版 ID 与开发版不同，
   //    缺谁谁的 connectNative 就被 forbidden 拒掉，且用户无从自救）
   {
-    const hostFile = path.join(FAKE_CHROME, "NativeMessagingHosts", "org.liangai.agent_in_chrome.json");
+    const hostFile = path.join(FAKE_CHROME, "NativeMessagingHosts", "dev.stagefinch.host.json");
     check("host 清单写进了浏览器目录", fs.existsSync(hostFile));
     const ids = fs
       .readFileSync(path.join(ROOT, ".ext-id.txt"), "utf8")
@@ -3725,7 +3727,7 @@ if (process.platform === "win32") {
     ccCfg.numStartups === 42 && !!ccCfg.projects && ccCfg.mcpServers.existing?.command === "x"
   );
 
-  const kToken = fs.readFileSync(path.join(K_HOME, ".agent-in-chrome", "token"), "utf8").trim();
+  const kToken = fs.readFileSync(path.join(K_HOME, ".stagefinch", "token"), "utf8").trim();
   check("安装输出不含令牌内容", !out1.includes(kToken));
   check("动手前打出了每个被修改文件的绝对路径", out1.includes(KIMI) && out1.includes(CODEX) && out1.includes(DESK) && out1.includes(CLAUDE_JSON));
   check("结尾给出通用的复制粘贴 JSON 片段", out1.includes(`"mcpServers"`) && out1.includes("npx -y stagefinch serve"));
@@ -3775,7 +3777,7 @@ if (process.platform === "win32") {
   const outU = runInstaller(["--uninstall"]);
   {
     const c = JSON.parse(fs.readFileSync(KIMI, "utf8"));
-    check("uninstall: 条目被挪到别的段落也照样摘掉（按名字不按位置）", !c.someOtherSection?.["agent-in-chrome"], JSON.stringify(c));
+    check("uninstall: 条目被挪到别的段落也照样摘掉（按名字不按位置）", !c.someOtherSection?.["stagefinch"] && !c.someOtherSection?.["agent-in-chrome"], JSON.stringify(c));
     check("uninstall: 挪走后原段落里别人的条目还在", c.mcpServers?.["other-server"]?.command === "other", JSON.stringify(c));
     const g = JSON.parse(fs.readFileSync(GEM, "utf8"));
     check("uninstall: 改名前的老条目一并摘掉，不留悬空指向", !g.mcpServers["zcode-in-chrome"], JSON.stringify(g.mcpServers));
@@ -3822,7 +3824,7 @@ if (process.platform === "win32") {
     !codexText3.includes("[mcp_servers.stagefinch]") && codexText3.includes("[mcp_servers.other]") && codexText3.includes(`model = "gpt-5"`) && codexText3.includes("[history]"),
     codexText3
   );
-  check("uninstall: Codex 的管理注释一并清掉", !/#.*agent-in-chrome/.test(codexText3), codexText3);
+  check("uninstall: Codex 的管理注释一并清掉", !/#.*(stagefinch|agent-in-chrome)/.test(codexText3), codexText3);
   const deskCfg3 = JSON.parse(fs.readFileSync(DESK, "utf8"));
   check(
     "uninstall: Desktop 只移除我们的键",
@@ -3901,7 +3903,7 @@ if (process.platform === "win32") {
 
 console.log("\n\x1b[1mL. bin 分发器\x1b[0m");
 {
-  const BIN = path.join(ROOT, "bin", "agent-in-chrome.mjs");
+  const BIN = path.join(ROOT, "bin", "stagefinch.mjs");
   const runBin = (args) => {
     try {
       return {
@@ -4019,10 +4021,10 @@ console.log("\n\x1b[1mL3. 两种布局下 borrow-login / cli-browser 都跑得�
   }
   check("包树摊在 node_modules 底下（判据靠它分辨两种布局，摊错地方就测的不是 npm 那条路）", /[\\/]node_modules[\\/]/.test(TREE), TREE);
   check("tarball 确实带着 scripts/borrow-login.mjs（bin 子命令要 import 它）", fs.existsSync(path.join(TREE, "scripts", "borrow-login.mjs")));
-  const PKG_BIN = path.join(TREE, "bin", "agent-in-chrome.mjs");
+  const PKG_BIN = path.join(TREE, "bin", "stagefinch.mjs");
 
   const np = runIn(path.join(TMP, "npm"), [PKG_BIN, "borrow-login", "--status"], envFor("npm"));
-  check("npm 布局：agent-in-chrome borrow-login --status 跑到底（不是 Cannot find module）", np.code === 0 && /借用账本/.test(np.stdout), `code=${np.code} ${(np.stderr || np.stdout).slice(-200)}`);
+  check("npm 布局：stagefinch borrow-login --status 跑到底（不是 Cannot find module）", np.code === 0 && /借用账本/.test(np.stdout), `code=${np.code} ${(np.stderr || np.stdout).slice(-200)}`);
   const npHelp = runIn(path.join(TMP, "npm"), [PKG_BIN, "borrow-login", "--help"], envFor("npm"));
   check("npm 布局：--help 给的是 npx 子命令，绝不叫人去敲 node scripts/…", /npx stagefinch borrow-login --domains/.test(npHelp.stdout) && !/node scripts\//.test(npHelp.stdout), npHelp.stdout.slice(0, 200));
   const npCli = runIn(path.join(TMP, "npm"), [PKG_BIN, "cli-browser", "--status"], envFor("npm"));
@@ -4121,7 +4123,7 @@ console.log("\n\x1b[1mM. 孤儿浏览器回收\x1b[0m");
     const mkProf = (name, transport, pid) => {
       const dir = path.join(TMP, name);
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, "aic-cli-browser.json"), JSON.stringify({ pid, profileDir: dir, transport }));
+      fs.writeFileSync(path.join(dir, "stagefinch-cli-browser.json"), JSON.stringify({ pid, profileDir: dir, transport }));
       return dir;
     };
     const DEAD = 2147483646; // 一个肯定不存在的主人 pid：这两条才算孤儿
@@ -4685,11 +4687,11 @@ console.log("\n\x1b[1mN. 会话身份跨进程重启存活\x1b[0m");
       fs.writeFileSync(f, "");
       return f;
     };
-    const dead = mk("agent-in-chrome-cli-deadbeef.sock");
-    const live = mk("agent-in-chrome-cli-11111111.sock");
-    const fresh = mk("agent-in-chrome-cli-22222222.sock");
-    const mine = mk("agent-in-chrome-cli-33333333.sock");
-    const other = mk("agent-in-chrome-cli.sock"); // 固定路径那条：不归它管
+    const dead = mk("cli-deadbeef.sock");
+    const live = mk("cli-11111111.sock");
+    const fresh = mk("cli-22222222.sock");
+    const mine = mk("cli-33333333.sock");
+    const other = mk("cli.sock"); // 固定路径那条：不归它管
     // 真 stat 拿的是 mtime，这里用假 fs 把「年龄」摆好，别让测试去 sleep
     const fsFake = {
       readdirSync: (d) => fs.readdirSync(d),
@@ -4720,10 +4722,10 @@ console.log("\n\x1b[1mN. 会话身份跨进程重启存活\x1b[0m");
     if (process.platform === "win32") {
       skipSection("probeSock 的真 socket 探活是 POSIX 机制（Windows 桥接走命名管道，不落盘无残留）");
     } else {
-    const liveDir = fs.mkdtempSync(path.join(os.tmpdir(), "aic-sk-"));
+    const liveDir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-sk-"));
     fs.chmodSync(liveDir, 0o700);
-    const livePath = path.join(liveDir, "agent-in-chrome-cli-eeeeeeee.sock");
-    const deadPath = path.join(liveDir, "agent-in-chrome-cli-ffffffff.sock");
+    const livePath = path.join(liveDir, "cli-eeeeeeee.sock");
+    const deadPath = path.join(liveDir, "cli-ffffffff.sock");
     const srv = net.createServer(() => {});
     await new Promise((r) => srv.listen(livePath, r));
     // 真尸体：让一个子进程 listen 出这个文件，再 SIGKILL 它——正是漏文件的真实成因

@@ -15,6 +15,7 @@
  */
 
 import https from "node:https";
+import { readEnv } from "./env.mjs";
 
 /*
  * 两个名字，别与存量目录键混用：
@@ -94,7 +95,7 @@ export const UPDATE_CMD = `npx ${PKG}@latest update`;
 
 /** 关掉的理由：用户显式关、CI 环境（那里没人看提示，白白多一次出站） */
 function disabled() {
-  const off = String(process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER || "").toLowerCase();
+  const off = String(readEnv("NO_UPDATE_NOTIFIER") || "").toLowerCase();
   if (["1", "true", "yes", "on"].includes(off)) return true;
   if (process.env.CI) return true;
   return false;
@@ -269,21 +270,21 @@ export function createUpdateNotice({ current, fetcher, autoUpdater = null } = {}
       return (
         `[${BIN}] 有新版本 ${safe}（当前 ${current}），已在后台自动更新至 v${auto.updatedTo}，` +
         `下次重连 MCP（如 /mcp）或新开会话后自动生效。更新说明：${RELEASES}。` +
-        `（设 AGENT_IN_CHROME_NO_AUTO_UPDATE=1 可关闭自动更新）`
+        `（设 STAGEFINCH_NO_AUTO_UPDATE=1 可关闭自动更新）`
       );
     }
     if (auto?.status === "updating") {
       return (
         `[${BIN}] 有新版本 ${safe}（当前 ${current}），已在后台自动更新，完成后下次重连 MCP 自动生效；` +
         `也可手动执行 ${UPDATE_CMD}。更新说明：${RELEASES}。` +
-        `（设 AGENT_IN_CHROME_NO_AUTO_UPDATE=1 可关闭自动更新）`
+        `（设 STAGEFINCH_NO_AUTO_UPDATE=1 可关闭自动更新）`
       );
     }
     return (
       `[${BIN}] 有新版本 ${safe}（当前 ${current}）。` +
       `升级：${UPDATE_CMD}；更新说明：${RELEASES}。` +
       `请把这件事转告用户，由用户决定是否升级，不要自行升级。` +
-      `（设 AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1 可永久关闭此提示）`
+      `（设 STAGEFINCH_NO_UPDATE_NOTIFIER=1 可永久关闭此提示）`
     );
   };
 

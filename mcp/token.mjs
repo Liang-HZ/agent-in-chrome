@@ -38,23 +38,26 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import net from "node:net";
+import { readEnv } from "./env.mjs";
+
+export { readEnv };
 
 const TOKEN_FILE = "token";
 
 /*
  * 令牌放在哪。
  *
- * 必须和 server.mjs / host.mjs 算 SOCK 的口径一致：显式指定了 AGENT_IN_CHROME_SOCK
+ * 必须和 server.mjs / host.mjs 算 SOCK 的口径一致：显式指定了 STAGEFINCH_SOCK
  * 的场合（测试、自定义安装、CLI 模式的第二条 socket），令牌要跟着那条 socket 走。
  * 不跟着走的后果是测试会去读、去建**用户真实的那份**令牌——既污染他的安装，
  * 又会在他改过权限之后莫名其妙地红。
  */
 export function defaultDataDir() {
-  const sock = process.env.AGENT_IN_CHROME_SOCK;
+  const sock = readEnv("SOCK");
   if (sock && !isPipePath(sock)) return path.dirname(path.resolve(sock));
   // 直接指定了 \\.\pipe\ 路径时没有可用的「所在目录」——管道不落盘，
   // 令牌只能回家目录。正常安装不会走到这里（默认 SOCK 是文件路径，见 dataDirFor）。
-  return path.join(os.homedir(), ".agent-in-chrome");
+  return path.join(os.homedir(), ".stagefinch");
 }
 
 /*
@@ -115,7 +118,7 @@ export function bridgeEndpoint(sockPath) {
   if (process.platform !== "win32") return sockPath;
   if (isPipePath(sockPath)) return sockPath;
   const h = crypto.createHash("sha1").update(path.resolve(sockPath)).digest("hex").slice(0, 16);
-  return `\\\\.\\pipe\\agent-in-chrome-${h}`;
+  return `\\\\.\\pipe\\stagefinch-${h}`;
 }
 
 /*
@@ -124,7 +127,7 @@ export function bridgeEndpoint(sockPath) {
  * server.mjs / host.mjs 里所有 `path.dirname(SOCK)` 都应改走这里。
  */
 export function dataDirFor(sockPath) {
-  if (isPipePath(sockPath)) return path.join(os.homedir(), ".agent-in-chrome");
+  if (isPipePath(sockPath)) return path.join(os.homedir(), ".stagefinch");
   return path.dirname(path.resolve(sockPath));
 }
 
@@ -174,7 +177,7 @@ export function getToken(dir = defaultDataDir()) {
         if (typeof process.getuid === "function" && st.uid !== process.getuid())
           throw new Error(
             `拒绝采用 ${file}：文件属主不是当前用户。世界可写目录里的令牌文件可能是别人预置的——` +
-              `删掉它，或把 AGENT_IN_CHROME_SOCK 指回你自己的私有目录（别用 /tmp）。`
+              `删掉它，或把 STAGEFINCH_SOCK 指回你自己的私有目录（别用 /tmp）。`
           );
         // Windows 的 st.mode 恒为 0666（演的，见 ensureDataDir），别按它收权限
         if (process.platform !== "win32" && st.mode & 0o077) fs.chmodSync(file, 0o600); // 老版本/手动操作留下的宽权限，顺手收紧
@@ -328,7 +331,7 @@ export async function pruneDeadSocks({
   try {
     // 只扫按 profile 分出来的那些（名字里带 hash）。不带 hash 的那两个是固定路径，
     // 攒不起来，而且正是「多数人唯一在用的那条」——不去碰它，风险收益不划算。
-    names = fsMod.readdirSync(dir).filter((n) => /^agent-in-chrome-cli-[0-9a-f]{8}\.sock$/.test(n));
+    names = fsMod.readdirSync(dir).filter((n) => /^cli-[0-9a-f]{8}\.sock$/.test(n));
   } catch {
     return 0;
   }

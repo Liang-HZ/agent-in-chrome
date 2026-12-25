@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 用 ext-key.pem 把 extension/ 打成签名的 CRX3。
-//   node scripts/pack-crx.mjs   →  dist/agent-in-chrome.crx
+//   node scripts/pack-crx.mjs   →  dist/stagefinch.crx
 //
 // 私钥查找顺序：
 //   1. 环境变量 STAGEFINCH_EXT_KEY
@@ -26,7 +26,7 @@ import { zipDir } from "./zip.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXT_DIR = path.join(ROOT, "extension");
 const OUT_DIR = path.join(ROOT, "dist");
-const OUT = path.join(OUT_DIR, "agent-in-chrome.crx");
+const OUT = path.join(OUT_DIR, "stagefinch.crx");
 
 export function extKeyCandidates({ env = process.env, home = os.homedir(), root = ROOT } = {}) {
   const list = [];

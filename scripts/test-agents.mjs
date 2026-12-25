@@ -29,10 +29,10 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // HKCU 写入指到自造的键，就会把真实用户生效中的 Chrome 注册键改写到本文件的临时
 // HOME 里，临时 HOME 一删，真实机器上的连接就静默断掉（2026-09-28 本机事故）。
 // 退出时把自造键整棵删掉，测试不留下注册表残渣。
-const TEST_REG_ROOT = `HKCU\\Software\\aic-reg-test-${process.pid}`;
+const TEST_REG_ROOT = `HKCU\\Software\\sf-reg-test-${process.pid}`;
 if (process.platform === "win32") {
-  if (process.env.AGENT_IN_CHROME_REG_ROOT) throw new Error("AGENT_IN_CHROME_REG_ROOT 已被外部设置，测试的隔离前提不成立");
-  process.env.AGENT_IN_CHROME_REG_ROOT = TEST_REG_ROOT;
+  if (process.env.STAGEFINCH_REG_ROOT || process.env.AGENT_IN_CHROME_REG_ROOT) throw new Error("STAGEFINCH_REG_ROOT 已被外部设置，测试的隔离前提不成立");
+  process.env.STAGEFINCH_REG_ROOT = TEST_REG_ROOT;
   process.on("exit", () => {
     try {
       execFileSync("reg", ["delete", TEST_REG_ROOT, "/f"], { stdio: "pipe" });
@@ -161,7 +161,7 @@ const opts = (home) => ({
   home,
   platform: "linux", // 固定平台：Claude Desktop 的路径在 darwin/linux 不同，测试不该跟着跑测机器变
   serverPath: SERVER_PATH,
-  mcpLauncher: path.join(ROOT, "bin", "agent-in-chrome.mjs"),
+  mcpLauncher: path.join(ROOT, "bin", "stagefinch.mjs"),
   yes: true, // 非交互：走「默认全装」那条路，正是 agent 代跑时的路径
 });
 
@@ -524,7 +524,7 @@ console.log("\n\x1b[1mDeepSeek Harness：cordis.patch.yml 的整块手术\x1b[0m
   const MARKER = "# 由 stagefinch 安装器管理（卸载：npx stagefinch uninstall）";
   const REL = ".dsh/profiles/web/cordis.patch.yml";
   const PROFILE_PKG = [".dsh/profiles/web/package.json", JSON.stringify({ name: "dsh-profile-web", private: true, dsh: { profile: { bundles: ["@deepseek-ai/dsh-base"] } } })];
-  const LAUNCHER = path.join(ROOT, "bin", "agent-in-chrome.mjs");
+  const LAUNCHER = path.join(ROOT, "bin", "stagefinch.mjs");
   const ourBlock = [
     MARKER,
     "- insert:",
@@ -626,7 +626,7 @@ console.log("\n\x1b[1mAntigravity：空配置文件 + 和 Gemini CLI 共用 ~/.g
   check("0 字节的配置文件按 {} 算，照样注册得上", !!written.mcpServers?.["stagefinch"], JSON.stringify(written));
   check(
     "GUI 应用走 launcher（拿不到终端 PATH），同 Claude Desktop / Trae",
-    written.mcpServers["stagefinch"].command === path.join(ROOT, "bin", "agent-in-chrome.mjs"),
+    written.mcpServers["stagefinch"].command === path.join(ROOT, "bin", "stagefinch.mjs"),
     JSON.stringify(written.mcpServers["stagefinch"])
   );
   check("装的是 antigravity 这一家", ins.value.installed.includes("antigravity"), JSON.stringify(ins.value));
@@ -678,31 +678,31 @@ console.log("\n\x1b[1mAntigravity：空配置文件 + 和 Gemini CLI 共用 ~/.g
 
 console.log("\n\x1b[1m--check 的 socket 权限体检：按 defaultSockName 的规则枚举\x1b[0m");
 //
-// CLI 模式的 sock 名是**按 profile 派生**的（mcp/server.mjs 的 defaultSockName：
-// 默认 profile 用不带 hash 的老名字，其余是 agent-in-chrome-cli-<sha1 前 8 位>.sock）。
-// --check 原来只认写死的那两条，于是任何设过 AGENT_IN_CHROME_PROFILE 的人，
+// CLI 模式的 sock 名是**按 profile 派生**的（mcp/bridge-owner-peer.mjs 的 defaultSockName：
+// 默认 profile 用 cli.sock，其余是 cli-<sha1 前 8 位>.sock）。
+// --check 原来只认写死的那两条，于是任何设过 STAGEFINCH_PROFILE 的人，
 // 自己那条 sock 的权限根本没被体检——而这一项检查的正是「它是不是 600」。
 {
   const { listSocks } = await import("./install.mjs");
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aic-socks-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-socks-"));
   for (const n of [
-    "agent-in-chrome.sock",
-    "agent-in-chrome-cli.sock",
-    "agent-in-chrome-cli-1a2b3c4d.sock", // 换过 profile 的那条
+    "bridge.sock",
+    "cli.sock",
+    "cli-1a2b3c4d.sock", // 换过 profile 的那条
     "token", // 同目录里的别的东西不许被当成 sock
-    "agent-in-chrome.log",
+    "host.log",
   ])
     fs.writeFileSync(path.join(dir, n), "");
   const found = listSocks(dir).map(([, p]) => path.basename(p));
   check(
     "派生名的 sock 也在体检范围里",
-    found.includes("agent-in-chrome-cli-1a2b3c4d.sock"),
+    found.includes("cli-1a2b3c4d.sock"),
     JSON.stringify(found)
   );
   check("三条 sock 都枚举到了", found.length === 3, JSON.stringify(found));
   check("同目录的非 sock 文件不进来", !found.some((n) => n === "token" || n.endsWith(".log")), JSON.stringify(found));
   // 按文件名认，不按「/ 前缀」认：Windows 的路径分隔符是 \，endsWith("/…") 永远不中
-  check("桌面那条的标签仍然是「桌面」", listSocks(dir).find(([, p]) => path.basename(p) === "agent-in-chrome.sock")?.[0] === "桌面");
+  check("桌面那条的标签仍然是「桌面」", listSocks(dir).find(([, p]) => path.basename(p) === "bridge.sock")?.[0] === "桌面");
   check("目录不存在时返回空数组，不抛", JSON.stringify(listSocks(path.join(dir, "没有这个目录"))) === "[]");
   fs.rmSync(dir, { recursive: true, force: true });
 }
@@ -846,7 +846,7 @@ function nextJsonLine(stream) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "aic-runtime-"));
   SANDBOX_HOMES.push(home);
   fakeBrowserDir(home);
-  const RT = path.join(home, ".agent-in-chrome", "agent-in-chrome");
+  const RT = path.join(home, ".stagefinch", "runtime");
   const serverRt = path.join(RT, "server.mjs");
 
   const first = runInstaller(["--yes", "--no-agents"], home);
@@ -985,7 +985,7 @@ console.log("\n\x1b[1m退出码：--check 报了红就得非零退出\x1b[0m");
   SANDBOX_HOMES.push(bare);
   const pos = runInstaller(["check"], bare);
   check("裸位置参数被拒", pos.status === 2 && /不认识的旗标/.test(pos.out), `status=${pos.status}\n${pos.out.slice(0, 200)}`);
-  check("被拒的那次没有落盘副作用", !fs.existsSync(path.join(bare, ".agent-in-chrome")), fs.readdirSync(bare).join(","));
+  check("被拒的那次没有落盘副作用", !fs.existsSync(path.join(bare, ".stagefinch")) && !fs.existsSync(path.join(bare, ".agent-in-chrome")), fs.readdirSync(bare).join(","));
   const spaced = runInstaller(["--agents", "kimi"], bare);
   check("`--agents kimi`（该用等号）也被拒，不会静默变成注册全部", spaced.status === 2 && /kimi/.test(spaced.out), `status=${spaced.status}\n${spaced.out.slice(0, 200)}`);
 
@@ -1001,7 +1001,7 @@ console.log("\n\x1b[1m退出码：--check 报了红就得非零退出\x1b[0m");
 
 console.log("\n\x1b[1mWindows 的 GUI 条目形状：cmd /c\x1b[0m");
 {
-  const WIN_LAUNCHER = "C:\\Users\\me\\.agent-in-chrome\\agent-in-chrome\\mcp-launcher.bat";
+  const WIN_LAUNCHER = "C:\\Users\\me\\.stagefinch\\runtime\\mcp-launcher.bat";
   const winAgents = buildAgents({ home: "/nonexistent-home", platform: "win32", serverPath: "C:\\rt\\server.mjs", mcpLauncher: WIN_LAUNCHER });
   const darwinAgents = buildAgents({ home: "/nonexistent-home", platform: "darwin", serverPath: "/rt/server.mjs", mcpLauncher: "/rt/mcp-launcher.sh" });
   const entryOf = (list, id) => {
@@ -1180,7 +1180,7 @@ console.log("\n\x1b[1mWorkBuddy AI：与国内版互不串写\x1b[0m");
   // 三条都要焊住——国际版从 0.55.2 起才收录，正是没人替它守过的那一段。
   const cnRel = ".workbuddy/mcp.json";
   const aiRel = ".workbuddy-ai/mcp.json";
-  const launcher = path.join(ROOT, "bin", "agent-in-chrome.mjs");
+  const launcher = path.join(ROOT, "bin", "stagefinch.mjs");
   const home = makeHome([
     [cnRel, canonicalJson({ mcpServers: { keepme: { command: "keep" } } })],
     // 只要这个目录在，国际版就算装着（判据同 Trae / Qoder：认用户数据目录，不认 app bundle）
@@ -1226,39 +1226,46 @@ console.log("\n\x1b[1mWorkBuddy AI：与国内版互不串写\x1b[0m");
   check("卸载没碰国内版那条", cnAfter.mcpServers?.["stagefinch"]?.command === launcher, JSON.stringify(cnAfter));
 }
 
-// --------------------------------------------------------------- P1-5: ~/.local/bin/agent-in-chrome 受管 CLI 包装器
+// --------------------------------------------------------------- P1-5: ~/.local/bin/stagefinch 受管 CLI 包装器
 if (process.platform !== "win32") {
-  console.log("\n\x1b[1mP1-5: ~/.local/bin/agent-in-chrome 包装器安装与卸载\x1b[0m");
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "aic-cli-wrap-"));
+  console.log("\n\x1b[1mP1-5: ~/.local/bin/stagefinch 包装器安装、旧名清理与卸载\x1b[0m");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "sf-cli-wrap-"));
   SANDBOX_HOMES.push(home);
   fakeBrowserDir(home);
   const localBin = path.join(home, ".local", "bin");
   fs.mkdirSync(localBin, { recursive: true });
-  const wrapPath = path.join(localBin, "agent-in-chrome");
+  const legacyWrapPath = path.join(localBin, "agent-in-chrome");
   const sfWrapPath = path.join(localBin, "stagefinch");
 
   const r1 = runInstaller(["--yes", "--no-agents"], home);
-  check("P1-5: ~/.local/bin 存在时自动写入受管包装器（agent-in-chrome + stagefinch）", r1.status === 0 && fs.existsSync(wrapPath) && fs.existsSync(sfWrapPath), r1.out.slice(-240));
-  const content = fs.existsSync(wrapPath) ? fs.readFileSync(wrapPath, "utf8") : "";
-  check("P1-5: 包装器含受管标记与可执行权限", content.includes("# agent-in-chrome-managed-cli") && ((fs.statSync(wrapPath).mode & 0o111) !== 0), content);
+  check("P1-5: 全新安装只写入 ~/.local/bin/stagefinch（不写 agent-in-chrome）", r1.status === 0 && fs.existsSync(sfWrapPath) && !fs.existsSync(legacyWrapPath), r1.out.slice(-240));
+  const content = fs.existsSync(sfWrapPath) ? fs.readFileSync(sfWrapPath, "utf8") : "";
+  check("P1-5: 包装器含 # stagefinch-managed-cli 受管标记与可执行权限", content.includes("# stagefinch-managed-cli") && !content.includes("agent-in-chrome") && ((fs.statSync(sfWrapPath).mode & 0o111) !== 0), content);
 
   const chk = runInstaller(["--check"], home);
-  check("P1-5: --check 检出受管 CLI 入口就绪", chk.out.includes(`CLI 入口: ${wrapPath}`), chk.out.slice(0, 400));
+  check("P1-5: --check 检出受管 CLI 入口就绪", chk.out.includes(`CLI 入口: ${sfWrapPath}`), chk.out.slice(0, 400));
 
-  fs.chmodSync(wrapPath, 0o644);
+  fs.chmodSync(sfWrapPath, 0o644);
   const chkNoExec = runInstaller(["--check"], home);
   check("P1-5: --check 检出缺少可执行位", chkNoExec.out.includes("CLI 入口没有可执行位"), chkNoExec.out.slice(0, 400));
-  fs.chmodSync(wrapPath, 0o755);
+  fs.chmodSync(sfWrapPath, 0o755);
+
+  // 升级清理：旧安装器写的受管 agent-in-chrome 包装器自动移除
+  fs.writeFileSync(legacyWrapPath, "#!/bin/sh\n# agent-in-chrome-managed-cli\nexec node /old/bin.mjs \"$@\"\n");
+  fs.chmodSync(legacyWrapPath, 0o755);
+  const r2 = runInstaller(["--yes", "--no-agents"], home);
+  check("P1-5: 升级安装自动清理旧版受管 ~/.local/bin/agent-in-chrome", r2.status === 0 && !fs.existsSync(legacyWrapPath) && fs.existsSync(sfWrapPath), r2.out.slice(-240));
 
   const un = runInstaller(["--uninstall"], home);
-  check("P1-5: --uninstall 只清带受管标记的包装器", un.status === 0 && !fs.existsSync(wrapPath) && !fs.existsSync(sfWrapPath), un.out.slice(-240));
+  check("P1-5: --uninstall 移除受管 stagefinch 包装器", un.status === 0 && !fs.existsSync(sfWrapPath), un.out.slice(-240));
 
   // 非受管文件（无标记）绝不覆盖也不删除
-  fs.writeFileSync(wrapPath, "#!/bin/sh\necho custom\n");
+  fs.writeFileSync(sfWrapPath, "#!/bin/sh\necho custom-sf\n");
+  fs.writeFileSync(legacyWrapPath, "#!/bin/sh\necho custom-legacy\n");
   runInstaller(["--yes", "--no-agents"], home);
-  check("P1-5: 已存在用户自定义文件时不覆盖", fs.readFileSync(wrapPath, "utf8").includes("echo custom"));
+  check("P1-5: 已存在用户自定义文件时不覆盖也不删旧名自定义脚本", fs.readFileSync(sfWrapPath, "utf8").includes("echo custom-sf") && fs.readFileSync(legacyWrapPath, "utf8").includes("echo custom-legacy"));
   runInstaller(["--uninstall"], home);
-  check("P1-5: --uninstall 不删非受管文件", fs.existsSync(wrapPath));
+  check("P1-5: --uninstall 不删非受管文件", fs.existsSync(sfWrapPath) && fs.existsSync(legacyWrapPath));
 
   fs.rmSync(home, { recursive: true, force: true });
 }
@@ -1270,7 +1277,7 @@ if (process.platform !== "win32") {
     [".cursor/mcp.json", canonicalJson({ mcpServers: { other: { command: "echo", args: ["ok"] } } })],
     [".codeium/windsurf/mcp_config.json", canonicalJson({ mcpServers: { keep: { command: "echo", args: ["ok"] } } })],
   ]);
-  const launcher = path.join(home, ".agent-in-chrome", "agent-in-chrome", "mcp-launcher.sh");
+  const launcher = path.join(home, ".stagefinch", "runtime", "mcp-launcher.sh");
   fs.mkdirSync(path.dirname(launcher), { recursive: true });
   fs.writeFileSync(launcher, "#!/bin/sh\n");
   fs.chmodSync(launcher, 0o755);
@@ -1374,7 +1381,7 @@ console.log("\n\x1b[1mS3: 干净 HOME 安装器递归同步 extension/sw/* 与 m
       ? path.join(home, "Library", "Application Support", "Google", "Chrome")
       : path.join(home, ".config", "google-chrome");
   fs.mkdirSync(chromeBase, { recursive: true });
-  const rt = path.join(home, ".agent-in-chrome", "agent-in-chrome");
+  const rt = path.join(home, ".stagefinch", "runtime");
   const inst = runInstaller(["--yes", "--no-agents"], home);
   check("S3: 干净 HOME 安装退出码 0", inst.status === 0, inst.out.slice(-400));
 
@@ -1382,7 +1389,7 @@ console.log("\n\x1b[1mS3: 干净 HOME 安装器递归同步 extension/sw/* 与 m
   const swMods = fs.readdirSync(path.join(ROOT, "extension", "sw")).filter((f) => f.endsWith(".js")).sort();
   const missingSw = swMods.filter((f) => !fs.existsSync(path.join(rt, "extension", "sw", f)));
   check("S3: 运行时完整同步全部 extension/sw/*.js 子模块", swMods.length >= 10 && missingSw.length === 0, missingSw.join(", "));
-  const mcpMods = ["server.mjs", "bridge-owner-peer.mjs", "file-guards.mjs", "secret-gates.mjs", "batch.mjs", "tools-schema.mjs", "token.mjs", "config.mjs"];
+  const mcpMods = ["server.mjs", "bridge-owner-peer.mjs", "file-guards.mjs", "secret-gates.mjs", "batch.mjs", "tools-schema.mjs", "token.mjs", "config.mjs", "env.mjs"];
   const missingMcp = mcpMods.filter((f) => !fs.existsSync(path.join(rt, f)));
   check("S3: 运行时完整同步全部拆分后的 mcp/*.mjs 子模块", missingMcp.length === 0, missingMcp.join(", "));
 
@@ -1416,7 +1423,7 @@ console.log("\n\x1b[1mS3: 干净 HOME 安装器递归同步 extension/sw/* 与 m
     swProbe.stderr.slice(0, 300)
   );
 
-  // 3. 双模式 MCP stdio 冒烟：桌面模式与 AGENT_IN_CHROME_LAUNCH=1 CLI 模式均能完成 initialize + tools/list
+  // 3. 双模式 MCP stdio 冒烟：桌面模式与 STAGEFINCH_LAUNCH=1 CLI 模式均能完成 initialize + tools/list
   const smokeMcp = (extraEnv) => {
     const req =
       JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "s3-smoke", version: "1" } } }) +
@@ -1427,19 +1434,256 @@ console.log("\n\x1b[1mS3: 干净 HOME 安装器递归同步 extension/sw/* 与 m
       input: req,
       encoding: "utf8",
       timeout: 8000,
-      env: { ...process.env, HOME: home, USERPROFILE: home, AGENT_IN_CHROME_NO_UPDATE_CHECK: "1", AGENT_IN_CHROME_TRACE: "off", ...extraEnv },
+      env: { ...process.env, HOME: home, USERPROFILE: home, STAGEFINCH_NO_UPDATE_NOTIFIER: "1", STAGEFINCH_TRACE: "off", ...extraEnv },
     });
     const frames = String(r.stdout || "").trim().split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
     const init = frames.find((f) => f.id === 1);
     const list = frames.find((f) => f.id === 2);
     return { initOk: init?.result?.serverInfo?.name === "stagefinch", toolCount: (list?.result?.tools || []).length, stderr: String(r.stderr || "").slice(0, 200) };
   };
-  const desk = smokeMcp({ AGENT_IN_CHROME_SOCK: path.join(home, "desk.sock") });
-  const cli = smokeMcp({ AGENT_IN_CHROME_LAUNCH: "1", AGENT_IN_CHROME_SOCK: path.join(home, "cli.sock") });
+  const desk = smokeMcp({ STAGEFINCH_SOCK: path.join(home, "desk.sock") });
+  const cli = smokeMcp({ STAGEFINCH_LAUNCH: "1", STAGEFINCH_SOCK: path.join(home, "cli.sock") });
   check("S3: 干净 HOME 运行时桌面模式 MCP initialize + tools/list 冒烟通过", desk.initOk && desk.toolCount >= 35, JSON.stringify(desk));
   check("S3: 干净 HOME 运行时 CLI(LAUNCH=1) 模式 MCP initialize + tools/list 冒烟通过", cli.initOk && cli.toolCount === desk.toolCount, JSON.stringify(cli));
 
   fs.rmSync(home, { recursive: true, force: true });
+}
+
+// --------------------------------------------- S4: 全新干净 HOME 零旧品牌残留审计 + 完整迁移矩阵（D1/D2/D3）
+if (process.platform !== "win32") {
+  const LEGACY_RE = /agent-in-chrome|agent_in_chrome|org\.liangai|aic-fg|aic-cli|aic-borrowed/i;
+  const walkAll = (rootDir) => {
+    const out = [];
+    const walk = (d) => {
+      let ents;
+      try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+      for (const e of ents) {
+        const p = path.join(d, e.name);
+        const rel = path.relative(rootDir, p).split(path.sep).join("/");
+        out.push({ abs: p, rel, isLink: e.isSymbolicLink(), isDir: e.isDirectory(), isFile: e.isFile() });
+        if (e.isDirectory() && !e.isSymbolicLink()) walk(p);
+      }
+    };
+    walk(rootDir);
+    return out;
+  };
+  const nmhDirOf = (home) =>
+    process.platform === "darwin"
+      ? path.join(home, "Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts")
+      : path.join(home, ".config", "google-chrome", "NativeMessagingHosts");
+  const chromeBaseOf = (home) =>
+    process.platform === "darwin"
+      ? path.join(home, "Library", "Application Support", "Google", "Chrome")
+      : path.join(home, ".config", "google-chrome");
+
+  console.log("\n\x1b[1mS4a: 全新干净 HOME 安装零字节旧品牌残留审计\x1b[0m");
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "sf-fresh-audit-"));
+    SANDBOX_HOMES.push(home);
+    fakeBrowserDir(home);
+    // 模拟已安装 Chrome 应用商店版扩展，让 --check 能走完 100% 全绿路径（退出码 0）
+    const freshExtDir = path.join(chromeBaseOf(home), "Default", "Extensions", "menddiogpdbejmgoeikokenecambioml", "0.63.0_0");
+    fs.mkdirSync(freshExtDir, { recursive: true });
+    fs.writeFileSync(path.join(chromeBaseOf(home), "Default", "Preferences"), "{}");
+    fs.mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".cursor"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cursor", "mcp.json"), "{}\n");
+    fs.writeFileSync(path.join(home, ".codex", "config.toml"), "");
+
+    const inst = runInstaller(["--yes"], home);
+    check("S4a: 全新 HOME 安装退出码 0", inst.status === 0, inst.out.slice(-400));
+    const chk = runInstaller(["--check"], home);
+    check("S4a: 全新 HOME --check 退出码 0", chk.status === 0, chk.out);
+    for (const fmt of ["json", "toml", "claude-cli"]) {
+      const pc = runInstaller(["--check", `--print-config=${fmt}`], home);
+      check(`S4a: --print-config=${fmt} 零旧品牌串`, pc.status === 0 && !LEGACY_RE.test(pc.out), pc.out.slice(0, 200));
+    }
+
+    const nmhDir = nmhDirOf(home);
+    check("S4a: NativeMessagingHosts 只写 dev.stagefinch.host.json，绝不写 org.liangai.agent_in_chrome.json", fs.existsSync(path.join(nmhDir, "dev.stagefinch.host.json")) && !fs.existsSync(path.join(nmhDir, "org.liangai.agent_in_chrome.json")), fs.readdirSync(nmhDir).join(", "));
+    check("S4a: ~/.agent-in-chrome 不存在", !fs.existsSync(path.join(home, ".agent-in-chrome")));
+    check("S4a: ~/.local/bin 只写 stagefinch，不写 agent-in-chrome", fs.existsSync(path.join(home, ".local", "bin", "stagefinch")) && !fs.existsSync(path.join(home, ".local", "bin", "agent-in-chrome")));
+
+    const entries = walkAll(home);
+    const badNames = entries.filter((e) => LEGACY_RE.test(e.rel)).map((e) => e.rel);
+    check("S4a: 整个 HOME 树下 0 个文件名/目录名含旧品牌词", badNames.length === 0, badNames.join(", "));
+
+    // 扫描所有生成态配置/清单/启动器/包装器/数据文件的内容（排除运行时源码 .mjs/.js 与 skill 文档）
+    const isGeneratedArtifact = (rel) => {
+      if (rel.startsWith(".stagefinch/runtime/")) {
+        return rel.endsWith(".sh") || rel.endsWith(".bat") || rel.endsWith(".json");
+      }
+      if (rel.startsWith(".stagefinch/extension/") || rel.startsWith(".stagefinch/skills/") || rel.startsWith(".stagefinch/commands/")) return false;
+      return true;
+    };
+    const badContents = [];
+    for (const e of entries) {
+      if (!e.isFile || e.isLink || !isGeneratedArtifact(e.rel)) continue;
+      const text = fs.readFileSync(e.abs, "utf8");
+      if (LEGACY_RE.test(text)) badContents.push(`${e.rel}: ${text.match(LEGACY_RE)?.[0]}`);
+    }
+    check("S4a: 所有生成态配置/NMH 清单/启动器/包装器/客户端配置内容 0 字节旧品牌残留", badContents.length === 0, badContents.join(" | "));
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+
+  console.log("\n\x1b[1mS4b: 存量用户完整升级迁移矩阵（D1/D2/D3/幂等/卸载）\x1b[0m");
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "sf-legacy-mig-"));
+    SANDBOX_HOMES.push(home);
+    fakeBrowserDir(home);
+    const legacyDir = path.join(home, ".agent-in-chrome");
+    const legacyRt = path.join(legacyDir, "agent-in-chrome");
+    const legacyProfile = path.join(legacyRt, "cli-profile");
+    fs.mkdirSync(path.join(legacyDir, "cookies"), { recursive: true });
+    fs.mkdirSync(path.join(legacyDir, "screenshots"), { recursive: true });
+    fs.mkdirSync(path.join(legacyDir, "traces"), { recursive: true });
+    fs.mkdirSync(path.join(legacyDir, "skills", "stagefinch"), { recursive: true });
+    fs.mkdirSync(path.join(legacyDir, "skills", "agent-in-chrome"), { recursive: true });
+    fs.mkdirSync(path.join(legacyDir, "backups"), { recursive: true });
+    fs.mkdirSync(path.join(legacyProfile, "Default"), { recursive: true });
+
+    const TOKEN_VAL = "a".repeat(64);
+    const CFG_VAL = JSON.stringify({ disabledTools: ["browser_eval"] }, null, 2) + "\n";
+    fs.writeFileSync(path.join(legacyDir, "token"), TOKEN_VAL, { mode: 0o600 });
+    fs.writeFileSync(path.join(legacyDir, "config.json"), CFG_VAL, { mode: 0o600 });
+    fs.writeFileSync(path.join(legacyDir, "cookies", "site.json"), '{"ok":1}');
+    fs.writeFileSync(path.join(legacyDir, "screenshots", "shot.png"), "PNGDATA");
+    fs.writeFileSync(path.join(legacyDir, "traces", "s1.jsonl"), '{"t":1}\n');
+    fs.writeFileSync(path.join(legacyDir, "backups", "user-note.txt"), "用户自建文件绝不能删");
+    fs.writeFileSync(path.join(legacyRt, "server.mjs"), 'const VERSION = "0.62.0";\n');
+    fs.writeFileSync(path.join(legacyRt, "mcp-launcher.sh"), "#!/bin/sh\n");
+    fs.writeFileSync(path.join(legacyProfile, "Default", "Cookies"), "SQLITE_COOKIES");
+    fs.writeFileSync(path.join(legacyProfile, "aic-cli-browser.json"), JSON.stringify({ pid: 999999, profileDir: legacyProfile }));
+    fs.writeFileSync(path.join(legacyProfile, "aic-cli-session-state.json"), '{"s":1}');
+    fs.writeFileSync(path.join(legacyProfile, "aic-borrowed-cookies.json"), '[{"name":"sid"}]');
+
+    // 旧 NMH 清单 + 模拟旧版扩展（sw.js 尚未含 dev.stagefinch.host）
+    const nmhDir = nmhDirOf(home);
+    fs.mkdirSync(nmhDir, { recursive: true });
+    const oldNmh = path.join(nmhDir, "org.liangai.agent_in_chrome.json");
+    const newNmh = path.join(nmhDir, "dev.stagefinch.host.json");
+    fs.writeFileSync(oldNmh, JSON.stringify({ name: "org.liangai.agent_in_chrome", path: path.join(legacyRt, "native-host-launcher.sh"), type: "stdio", allowed_origins: [] }));
+    const extVerDir = path.join(chromeBaseOf(home), "Default", "Extensions", "menddiogpdbejmgoeikokenecambioml", "0.62.0_0");
+    fs.mkdirSync(extVerDir, { recursive: true });
+    fs.writeFileSync(path.join(chromeBaseOf(home), "Default", "Preferences"), "{}");
+    fs.writeFileSync(path.join(extVerDir, "sw.js"), 'const HOST_NAME = "org.liangai.agent_in_chrome";\n');
+
+    // 旧受管 CLI 包装器
+    fs.mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".local", "bin", "agent-in-chrome"), "#!/bin/sh\n# agent-in-chrome-managed-cli\nexec node /old\n");
+    fs.writeFileSync(path.join(home, ".local", "bin", "stagefinch"), "#!/bin/sh\n# agent-in-chrome-managed-cli\nexec node /old\n");
+
+    // 旧 skill 软链（指向 ~/.agent-in-chrome/skills/*）
+    fs.mkdirSync(path.join(home, ".claude", "skills"), { recursive: true });
+    fs.symlinkSync(path.join(legacyDir, "skills", "stagefinch"), path.join(home, ".claude", "skills", "stagefinch"), "dir");
+    fs.symlinkSync(path.join(legacyDir, "skills", "agent-in-chrome"), path.join(home, ".claude", "skills", "agent-in-chrome"), "dir");
+
+    // 旧客户端 MCP 配置（指向 ~/.agent-in-chrome/agent-in-chrome/...）
+    fs.mkdirSync(path.join(home, ".cursor"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cursor", "mcp.json"), canonicalJson({ mcpServers: { stagefinch: { command: path.join(legacyRt, "mcp-launcher.sh"), args: [] } } }));
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".codex", "config.toml"), `# 由 stagefinch 安装器管理\n[mcp_servers.stagefinch]\ncommand = "node"\nargs = ["${path.join(legacyRt, "server.mjs")}"]\n`);
+
+    const r1 = runInstaller(["--yes"], home);
+    const newDir = path.join(home, ".stagefinch");
+    const newRt = path.join(newDir, "runtime");
+    const newProfile = path.join(newDir, "cli-profile");
+
+    check("S4b: 存量迁移安装退出码 0", r1.status === 0, r1.out.slice(-500));
+    check("S4b: token 原样迁移且 0600 权限保留", fs.readFileSync(path.join(newDir, "token"), "utf8") === TOKEN_VAL && (fs.statSync(path.join(newDir, "token")).mode & 0o777) === 0o600);
+    check("S4b: config.json / cookies / screenshots / traces 全部迁入 ~/.stagefinch", fs.readFileSync(path.join(newDir, "config.json"), "utf8") === CFG_VAL && fs.existsSync(path.join(newDir, "cookies", "site.json")) && fs.existsSync(path.join(newDir, "screenshots", "shot.png")) && fs.existsSync(path.join(newDir, "traces", "s1.jsonl")));
+    const migratedRec = JSON.parse(fs.readFileSync(path.join(newProfile, "stagefinch-cli-browser.json"), "utf8"));
+    check("S4b: cli-profile 迁至 ~/.stagefinch/cli-profile，状态文件改名且 profileDir 已重写", fs.existsSync(path.join(newProfile, "Default", "Cookies")) && migratedRec.profileDir === newProfile && fs.existsSync(path.join(newProfile, "stagefinch-cli-session-state.json")) && fs.existsSync(path.join(newProfile, "stagefinch-borrowed-cookies.json")), JSON.stringify(migratedRec));
+    check("S4b: D3 非受管用户文件 ~/.agent-in-chrome/backups/user-note.txt 完整保留且输出提醒", fs.readFileSync(path.join(legacyDir, "backups", "user-note.txt"), "utf8") === "用户自建文件绝不能删" && r1.out.includes("非 Stagefinch 托管"), r1.out.slice(-400));
+    check("S4b: D3 已知托管旧文件（token/agent-in-chrome/skills）已从 ~/.agent-in-chrome 清理", !fs.existsSync(path.join(legacyDir, "token")) && !fs.existsSync(legacyRt) && !fs.existsSync(path.join(legacyDir, "skills")));
+    check("S4b: ~/.claude/skills/stagefinch 从旧 ~/.agent-in-chrome 软链自动重指至 ~/.stagefinch/skills/stagefinch", fs.readlinkSync(path.join(home, ".claude", "skills", "stagefinch")) === path.join(newDir, "skills", "stagefinch") && !fs.existsSync(path.join(home, ".claude", "skills", "agent-in-chrome")));
+    check("S4b: ~/.local/bin/agent-in-chrome 已清理，stagefinch 已升级为新标记", !fs.existsSync(path.join(home, ".local", "bin", "agent-in-chrome")) && fs.readFileSync(path.join(home, ".local", "bin", "stagefinch"), "utf8").includes("# stagefinch-managed-cli"));
+
+    // D1 校验：旧扩展尚未更新 → 保留并更新 org.liangai.agent_in_chrome.json 指向 ~/.stagefinch/runtime
+    const oldNmhObj = JSON.parse(fs.readFileSync(oldNmh, "utf8"));
+    const newNmhObj = JSON.parse(fs.readFileSync(newNmh, "utf8"));
+    check("S4b: D1 旧版扩展未升级时保留并更新 org.liangai.agent_in_chrome.json 指向新 runtime，与 dev.stagefinch.host.json 并存", newNmhObj.name === "dev.stagefinch.host" && newNmhObj.path === path.join(newRt, "native-host-launcher.sh") && oldNmhObj.name === "org.liangai.agent_in_chrome" && oldNmhObj.path === path.join(newRt, "native-host-launcher.sh"), JSON.stringify({ oldNmhObj, newNmhObj }));
+
+    // D1 校验：扩展更新到含 dev.stagefinch.host 后再跑安装 → 自动清除 org.liangai.agent_in_chrome.json
+    fs.writeFileSync(path.join(extVerDir, "sw.js"), 'const HOST_NAME = "dev.stagefinch.host";\n');
+    const r2 = runInstaller(["--yes", "--no-agents"], home);
+    check("S4b: D1 扩展已升级支持 dev.stagefinch.host 后，重装自动清理旧 org.liangai.agent_in_chrome.json", r2.status === 0 && fs.existsSync(newNmh) && !fs.existsSync(oldNmh), fs.readdirSync(nmhDir).join(", "));
+
+    // --uninstall 同时移除新旧两份 NMH 清单
+    fs.writeFileSync(oldNmh, JSON.stringify(oldNmhObj));
+    const un = runInstaller(["--uninstall"], home);
+    check("S4b: --uninstall 同时移除 dev.stagefinch.host.json 与旧 org.liangai.agent_in_chrome.json", un.status === 0 && !fs.existsSync(newNmh) && !fs.existsSync(oldNmh), fs.readdirSync(nmhDir).join(", "));
+
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+
+  console.log("\n\x1b[1mS4c: D2 --no-agents 仅重指旧路径客户端 + 幂等/部分迁移不覆盖\x1b[0m");
+  {
+    // D2：--no-agents 下，已注册旧路径的 Cursor/Codex 必须被重指，但未注册的 Kimi 绝不新增
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "sf-d2-noagents-"));
+    SANDBOX_HOMES.push(home);
+    fakeBrowserDir(home);
+    const legacyDir = path.join(home, ".agent-in-chrome");
+    const legacyRt = path.join(legacyDir, "agent-in-chrome");
+    fs.mkdirSync(legacyRt, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, "token"), "b".repeat(64), { mode: 0o600 });
+    fs.writeFileSync(path.join(legacyRt, "server.mjs"), 'const VERSION = "0.62.0";\n');
+
+    fs.mkdirSync(path.join(home, ".cursor"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cursor", "mcp.json"), canonicalJson({ mcpServers: { stagefinch: { command: path.join(legacyRt, "mcp-launcher.sh"), args: [] }, other: { command: "echo" } } }));
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".codex", "config.toml"), `[mcp_servers.stagefinch]\ncommand = "node"\nargs = ["${path.join(legacyRt, "server.mjs")}"]\n`);
+    fs.mkdirSync(path.join(home, ".kimi"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".kimi", "mcp.json"), canonicalJson({ mcpServers: { unrelated: { command: "echo" } } }));
+
+    const r = runInstaller(["--yes", "--no-agents"], home);
+    const newRt = path.join(home, ".stagefinch", "runtime");
+    const cur = JSON.parse(fs.readFileSync(path.join(home, ".cursor", "mcp.json"), "utf8"));
+    const codex = fs.readFileSync(path.join(home, ".codex", "config.toml"), "utf8");
+    const kimi = JSON.parse(fs.readFileSync(path.join(home, ".kimi", "mcp.json"), "utf8"));
+    check("S4c: D2 --no-agents 迁移退出码 0", r.status === 0, r.out.slice(-400));
+    check("S4c: D2 已指向旧路径的 Cursor 被原地重指到 ~/.stagefinch/runtime", cur.mcpServers?.stagefinch?.command === path.join(newRt, "mcp-launcher.sh") && !!cur.mcpServers?.other, JSON.stringify(cur));
+    check("S4c: D2 已指向旧路径的 Codex 被原地重指到 ~/.stagefinch/runtime", codex.includes(path.join(newRt, "server.mjs")) && !codex.includes(".agent-in-chrome"), codex);
+    check("S4c: D2 未注册的 Kimi 在 --no-agents 下绝不被新增注册", !kimi.mcpServers?.stagefinch && !!kimi.mcpServers?.unrelated, JSON.stringify(kimi));
+    check("S4c: 纯受管旧目录迁空后 ~/.agent-in-chrome 自动 rmdir 干净", !fs.existsSync(legacyDir));
+
+    // 部分迁移幂等：新旧并存时，已有 ~/.stagefinch/token 绝不被旧 token 覆盖
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, "token"), "old-token-must-not-overwrite", { mode: 0o600 });
+    fs.writeFileSync(path.join(home, ".stagefinch", "token"), "new-token-keep-me", { mode: 0o600 });
+    const r2 = runInstaller(["--yes", "--no-agents"], home);
+    check("S4c: 新旧并存重跑幂等：保留已有 ~/.stagefinch/token 不覆盖，且空旧目录清净", r2.status === 0 && fs.readFileSync(path.join(home, ".stagefinch", "token"), "utf8") === "new-token-keep-me" && !fs.existsSync(legacyDir), r2.out.slice(-300));
+
+    // P1 回归守卫：serverProcs 回退匹配带前导点的 .stagefinch/runtime/server.mjs（符号链接 HOME 场景）
+    const sp = install.serverProcs(
+      {
+        procs: [
+          { pid: 101, cmd: "node /private/var/folders/x/.stagefinch/runtime/server.mjs" },
+          { pid: 102, cmd: "node /Users/u/.agent-in-chrome/agent-in-chrome/server.mjs" },
+          { pid: 103, cmd: "node /opt/weixinpay/dist/mcp-server.mjs" },
+        ],
+        err: null,
+      },
+      "/var/folders/x/.stagefinch/runtime/server.mjs"
+    );
+    check(
+      "S4c: serverProcs 命中带前导点的 /.stagefinch/runtime/server.mjs（即使 serverPath 与实路径不同）且不误伤第三方",
+      sp.kind === "found" && JSON.stringify(sp.procs.map((p) => p.pid)) === "[101,102]",
+      JSON.stringify(sp)
+    );
+
+    // P1 回归守卫：package.json files 显式排除编译产物 stagefinch-fg 与 launcher.sh，绝不打进 npm tarball
+    const pkgFiles = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).files || [];
+    check(
+      "S4c: package.json files 排除 native-host/mac-foreground/stagefinch-fg 与 native-host/launcher.sh",
+      pkgFiles.includes("!native-host/mac-foreground/stagefinch-fg") && pkgFiles.includes("!native-host/launcher.sh"),
+      JSON.stringify(pkgFiles.filter((f) => f.includes("native-host")))
+    );
+
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 }
 
 // --------------------------------------------------------------- 收尾

@@ -10,12 +10,12 @@
 //   --status   查
 //   --stop     收
 //
-// 平时不用手动跑：MCP server 带 AGENT_IN_CHROME_LAUNCH=1 起来时会自己保证浏览器在。
+// 平时不用手动跑：MCP server 带 STAGEFINCH_LAUNCH=1 起来时会自己保证浏览器在。
 // 这个脚本的用处是 ① 先把浏览器烘热，省掉每个会话的冷启动 ② 排查连不上
 // ③ 跑 e2e——浏览器要在几轮测试之间一直活着。
 //
-// 起 / 收 / 查都只作用于 `AGENT_IN_CHROME_PROFILE` 指的那一个 profile（默认
-// ~/.agent-in-chrome/agent-in-chrome/cli-profile）：记录是按 profile 分开放的，所以 --stop
+// 起 / 收 / 查都只作用于 `STAGEFINCH_PROFILE` 指的那一个 profile（默认
+// ~/.stagefinch/cli-profile）：记录是按 profile 分开放的，所以 --stop
 // 收不到、也绝不会误收别的会话给别的 profile 起的浏览器。
 
 import http from "node:http";
@@ -29,9 +29,12 @@ import http from "node:http";
 // 是 null，下面的 `Browser.connect(info.wsUrl)` 当场抛错退出，浏览器随 fd 关闭一起没了
 // ——docs/CLI.md 让人裸跑这个脚本，撞上的就是这一条。
 //
-// `??=`：用户自己在环境里指定过就听他的（想看管道模式的行为也是合法需求）。
+// 仅当新旧前缀都未显式指定时才设默认 KEEP=1（用户通过 STAGEFINCH_KEEP 或旧变量
+// AGENT_IN_CHROME_KEEP 显式指定的值一律优先）。
 // 因为 ESM 的 import 会被提到所有语句之前执行，只能改成动态 import 才排得到这一句前面。
-process.env.AGENT_IN_CHROME_KEEP ??= "1";
+if (process.env.STAGEFINCH_KEEP === undefined && process.env.AGENT_IN_CHROME_KEEP === undefined) {
+  process.env.STAGEFINCH_KEEP ??= "1";
+}
 
 const {
   ensureBrowser,
@@ -98,7 +101,7 @@ console.log(`端点    ${info.wsUrl || `管道（fd3/fd4，pid=${info.pid} 一�
 console.log(`profile ${info.profileDir}`);
 if (USE_PIPE)
   console.log(
-    "注意    这次是管道传输（AGENT_IN_CHROME_CDP_TRANSPORT=pipe 压过了默认值）：\n" +
+    "注意    这次是管道传输（STAGEFINCH_CDP_TRANSPORT=pipe 压过了默认值）：\n" +
       "        浏览器绑在本进程上，脚本一退它就退——烘热不会留下任何东西，e2e 也接不上。"
   );
 

@@ -21,8 +21,10 @@ import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 
 import { isNewer, cleanVersion, UPDATE_CMD, BIN, PKG, REGISTRY, createUpdateNotice } from "../mcp/update-notice.mjs";
+import { readEnv, hasEnv } from "../mcp/env.mjs";
 import {
-  DATA_DIR_SUBDIR,
+  DATA_DIR_NAME,
+  RUNTIME_SUBDIR,
   runUpdate,
   execArgs,
   passthroughFlags,
@@ -116,7 +118,7 @@ console.log("\n\x1b[1m包名 / bin 名 / registry 端点\x1b[0m");
   const bins = Object.keys(pkgJson.bin || {});
   check("package.json 只有一个 bin（npx 单入口硬约束）", bins.length === 1, JSON.stringify(bins));
   check("那个 bin 就是 BIN，且与包名一致不带 scope", bins[0] === BIN && BIN === PKG && !BIN.includes("/"), `${bins[0]} vs ${BIN}`);
-  check("数据目录子路径保持存量兼容（agent-in-chrome）", DATA_DIR_SUBDIR === "agent-in-chrome", DATA_DIR_SUBDIR);
+  check("数据目录与运行时子目录使用纯 Stagefinch 路径（~/.stagefinch/runtime）", DATA_DIR_NAME === ".stagefinch" && RUNTIME_SUBDIR === "runtime", `${DATA_DIR_NAME}/${RUNTIME_SUBDIR}`);
 
   // registry 端点：`/<包名>/latest`，且**不带**精简 packument 的 accept 头。
   // 2026-09-09 实测：该头在 scoped 包的 /latest 上一律 406（@vscode/vsce 20/20，
@@ -220,7 +222,7 @@ console.log("\n\x1b[1mupdate：有新版\x1b[0m");
   check("核对那一次问的是 --version 且捕获 stdout", exec.calls[1].args.includes("--version") && exec.calls[1].capture === true);
   check("核对也钉在同一个精确版本上", exec.calls[1].args.includes("--package=stagefinch@0.56.0"));
   check("提示了扩展侧要做什么", /chrome:\/\/extensions/.test(log.text()) && /商店/.test(log.text()), log.text());
-  check("扩展路径不重复打印（安装器已经打过）", !/\.agent-in-chrome\/extension/.test(log.text()));
+  check("扩展路径不重复打印（安装器已经打过）", !/\.stagefinch\/extension/.test(log.text()) && !/\.agent-in-chrome\/extension/.test(log.text()));
 }
 {
   const exec = spyExec((o, n) => (n === 1 ? { code: 0 } : { code: 0, stdout: "0.56.0\n" }));
@@ -298,21 +300,27 @@ for (const [label, fetcher] of [
 console.log("\n\x1b[1mbrowser_status.update 的数据源\x1b[0m");
 {
   // 关掉时（CI 就是这一支）：一个请求都不发，字段还是齐的
-  const prev = process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
-  process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = "1";
+  const prevNew = process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
+  const prevOld = process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+  delete process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+  process.env.STAGEFINCH_NO_UPDATE_NOTIFIER = "1";
   let hits = 0;
   const n = createUpdateNotice({ current: "0.55.0", fetcher: async () => { hits++; return "0.56.0"; } });
   n.start();
   await new Promise((r) => setImmediate(r));
   const s = n.snapshot();
-  check("关掉时不发请求", hits === 0);
+  check("关掉时不发请求（STAGEFINCH_NO_UPDATE_NOTIFIER=1）", hits === 0);
   check("关掉时字段仍齐全，latest 为 null", s.current === "0.55.0" && s.latest === null && s.hasUpdate === false, JSON.stringify(s));
-  if (prev === undefined) delete process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
-  else process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prev;
+  if (prevNew === undefined) delete process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
+  else process.env.STAGEFINCH_NO_UPDATE_NOTIFIER = prevNew;
+  if (prevOld === undefined) delete process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+  else process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prevOld;
 }
 {
-  const prev = process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+  const prevNew = process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
+  const prevOld = process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
   const prevCI = process.env.CI;
+  delete process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
   delete process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
   delete process.env.CI;
 
@@ -343,23 +351,38 @@ console.log("\n\x1b[1mbrowser_status.update 的数据源\x1b[0m");
   await new Promise((r) => setTimeout(r, 5));
   check("完全解析不出来时 latest 保持 null", junk.snapshot().latest === null && junk.take() === null);
 
-  if (prev !== undefined) process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prev;
+  if (prevNew !== undefined) process.env.STAGEFINCH_NO_UPDATE_NOTIFIER = prevNew;
+  if (prevOld !== undefined) process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prevOld;
   if (prevCI !== undefined) process.env.CI = prevCI;
+}
+
+// ------------------------------------------------------------ 环境变量新旧前缀优先级（mcp/env.mjs）
+
+console.log("\n\x1b[1m环境变量新旧前缀优先级（STAGEFINCH_* > AGENT_IN_CHROME_*）\x1b[0m");
+{
+  check("只有 STAGEFINCH_* 时读主前缀", readEnv("SOCK", { STAGEFINCH_SOCK: "/tmp/a.sock" }) === "/tmp/a.sock");
+  check("只有旧前缀 AGENT_IN_CHROME_* 时静默回落", readEnv("SOCK", { AGENT_IN_CHROME_SOCK: "/tmp/b.sock" }) === "/tmp/b.sock");
+  check("两前缀并存时 STAGEFINCH_* 优先", readEnv("SOCK", { STAGEFINCH_SOCK: "/tmp/a.sock", AGENT_IN_CHROME_SOCK: "/tmp/b.sock" }) === "/tmp/a.sock");
+  check("STAGEFINCH_X=\"\" 显式空串压过旧前缀 AGENT_IN_CHROME_X=\"1\"（按 !== undefined 判）", readEnv("KEEP", { STAGEFINCH_KEEP: "", AGENT_IN_CHROME_KEEP: "1" }) === "");
+  check("aliases 支持 AIC_TEST_FORWARD_TTL_MS 静默回落", readEnv("TEST_FORWARD_TTL_MS", { AIC_TEST_FORWARD_TTL_MS: "250" }, { aliases: ["AIC_TEST_FORWARD_TTL_MS"] }) === "250");
+  check("STAGEFINCH_* 同样压过 aliases", readEnv("TEST_FORWARD_TTL_MS", { STAGEFINCH_TEST_FORWARD_TTL_MS: "100", AIC_TEST_FORWARD_TTL_MS: "250" }, { aliases: ["AIC_TEST_FORWARD_TTL_MS"] }) === "100");
+  check("两前缀都未定义返回 undefined", readEnv("SOCK", {}) === undefined);
+  check("hasEnv 识别任意前缀显式设置（含空串）", hasEnv("KEEP", { STAGEFINCH_KEEP: "" }) === true && hasEnv("KEEP", { AGENT_IN_CHROME_KEEP: "0" }) === true && hasEnv("KEEP", {}) === false);
 }
 
 // ------------------------------------------------------------ 运行时真实版本读取（npx @latest update 回归守卫）
 
 console.log("\n\x1b[1m已装运行时版本读取（防 npx @latest update 误判已是最新）\x1b[0m");
 {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aic-upd-ver-"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sf-upd-ver-"));
   try {
     check("未安装运行时目录时返回 null", readInstalledRuntimeVersion({ dataDir: tmp }) === null);
     check(
       "未安装时回退到 pkgVersion",
       resolveCurrentVersion({ pkgVersion: "0.58.0", dataDir: tmp, isGitCheckout: false }) === "0.58.0"
     );
-    fs.mkdirSync(path.join(tmp, DATA_DIR_SUBDIR), { recursive: true });
-    fs.writeFileSync(path.join(tmp, DATA_DIR_SUBDIR, "server.mjs"), 'const NAME = "agent-in-chrome";\nconst VERSION = "0.57.1";\n');
+    fs.mkdirSync(path.join(tmp, RUNTIME_SUBDIR), { recursive: true });
+    fs.writeFileSync(path.join(tmp, RUNTIME_SUBDIR, "server.mjs"), 'const NAME = "stagefinch";\nconst VERSION = "0.57.1";\n');
     check("读出已装运行时的真实版本 0.57.1", readInstalledRuntimeVersion({ dataDir: tmp }) === "0.57.1");
     check(
       "npx @latest 拉到 0.58.0 时，resolveCurrentVersion 仍返回磁盘已装的 0.57.1",
@@ -372,6 +395,22 @@ console.log("\n\x1b[1m已装运行时版本读取（防 npx @latest update 误�
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+  // 存量未迁移机器（仅存在 ~/.agent-in-chrome/agent-in-chrome/server.mjs）也能读出真实已装版本
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "sf-upd-legacy-"));
+  const fakeEnv = { HOME: fakeHome, USERPROFILE: fakeHome };
+  try {
+    const legacyRt = path.join(fakeHome, ".agent-in-chrome", "agent-in-chrome");
+    fs.mkdirSync(legacyRt, { recursive: true });
+    fs.writeFileSync(path.join(legacyRt, "server.mjs"), 'const NAME = "stagefinch";\nconst VERSION = "0.62.0";\n');
+    check("未迁移机器回看 ~/.agent-in-chrome/agent-in-chrome/server.mjs", readInstalledRuntimeVersion({ env: fakeEnv }) === "0.62.0");
+    // 一旦 ~/.stagefinch/runtime 落盘，优先读新路径
+    const newRt = path.join(fakeHome, ".stagefinch", "runtime");
+    fs.mkdirSync(newRt, { recursive: true });
+    fs.writeFileSync(path.join(newRt, "server.mjs"), 'const NAME = "stagefinch";\nconst VERSION = "0.63.0";\n');
+    check("迁移完成后优先读 ~/.stagefinch/runtime/server.mjs", readInstalledRuntimeVersion({ env: fakeEnv }) === "0.63.0");
+  } finally {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
 }
 
 // ------------------------------------------------------------ 后台静默自动更新
@@ -380,8 +419,11 @@ console.log("\n\x1b[1m后台自动更新引擎（mcp/auto-update.mjs）\x1b[0m")
 {
   check("跨主版本判定：0.57.2 → 1.0.0 为 major 跃迁", isMajorJump("1.0.0", "0.57.2") === true);
   check("同主版本判定：0.57.2 → 0.58.0 不是 major 跃迁", isMajorJump("0.58.0", "0.57.2") === false);
-  check("开关判定：NO_AUTO_UPDATE=1 关闭", autoUpdateDisabled({ AGENT_IN_CHROME_NO_AUTO_UPDATE: "1" }) === true);
-  check("开关判定：NO_UPDATE_NOTIFIER=1 连带关闭", autoUpdateDisabled({ AGENT_IN_CHROME_NO_UPDATE_NOTIFIER: "1" }) === true);
+  check("开关判定：STAGEFINCH_NO_AUTO_UPDATE=1 关闭", autoUpdateDisabled({ STAGEFINCH_NO_AUTO_UPDATE: "1" }) === true);
+  check("开关判定：旧前缀 AGENT_IN_CHROME_NO_AUTO_UPDATE=1 兼容关闭", autoUpdateDisabled({ AGENT_IN_CHROME_NO_AUTO_UPDATE: "1" }) === true);
+  check("开关判定：STAGEFINCH_NO_AUTO_UPDATE=\"\" 显式压过旧前缀 1", autoUpdateDisabled({ STAGEFINCH_NO_AUTO_UPDATE: "", AGENT_IN_CHROME_NO_AUTO_UPDATE: "1" }) === false);
+  check("开关判定：STAGEFINCH_NO_UPDATE_NOTIFIER=1 连带关闭", autoUpdateDisabled({ STAGEFINCH_NO_UPDATE_NOTIFIER: "1" }) === true);
+  check("开关判定：旧前缀 AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1 连带关闭", autoUpdateDisabled({ AGENT_IN_CHROME_NO_UPDATE_NOTIFIER: "1" }) === true);
   check("开关判定：CI 环境关闭", autoUpdateDisabled({ CI: "true" }) === true);
   check("开关判定：默认开启", autoUpdateDisabled({}) === false);
 
@@ -439,9 +481,9 @@ console.log("\n\x1b[1m后台自动更新引擎（mcp/auto-update.mjs）\x1b[0m")
       const rGit = uGit.maybeTrigger({ latest: "0.58.0" });
       check("本地 git 检出跳过自动更新", !rGit.started && rGit.reason === "git-checkout" && spawns === 0, JSON.stringify(rGit));
 
-      const uOff = createAutoUpdater({ current: "0.57.2", dataDir: dir, isGitCheckout: false, env: { AGENT_IN_CHROME_NO_AUTO_UPDATE: "1" }, readRuntimeVersion: () => "0.57.2", spawnUpdater: countSpawn });
+      const uOff = createAutoUpdater({ current: "0.57.2", dataDir: dir, isGitCheckout: false, env: { STAGEFINCH_NO_AUTO_UPDATE: "1" }, readRuntimeVersion: () => "0.57.2", spawnUpdater: countSpawn });
       const rOff = uOff.maybeTrigger({ latest: "0.58.0" });
-      check("NO_AUTO_UPDATE=1 跳过自动更新", !rOff.started && rOff.status === "disabled" && spawns === 0, JSON.stringify(rOff));
+      check("STAGEFINCH_NO_AUTO_UPDATE=1 跳过自动更新", !rOff.started && rOff.status === "disabled" && spawns === 0, JSON.stringify(rOff));
 
       const uStaged = createAutoUpdater({ current: "0.57.2", dataDir: dir, isGitCheckout: false, env: {}, readRuntimeVersion: () => "0.58.0", spawnUpdater: countSpawn });
       const rStaged = uStaged.maybeTrigger({ latest: "0.58.0" });
@@ -507,8 +549,10 @@ console.log("\n\x1b[1m后台自动更新引擎（mcp/auto-update.mjs）\x1b[0m")
 
   // 4. update-notice 与 autoUpdater 联动（onExtensionVersion + take 文案 + snapshot 字段）
   {
-    const prev = process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
+    const prevNew = process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
+    const prevOld = process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
     const prevCI = process.env.CI;
+    delete process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
     delete process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
     delete process.env.CI;
     const dir = mkTmp();
@@ -535,7 +579,8 @@ console.log("\n\x1b[1m后台自动更新引擎（mcp/auto-update.mjs）\x1b[0m")
       check("take 提示语如实告知已在后台自动更新待下次重连生效", /有新版本 0\.58\.0/.test(msg || "") && /已在后台自动更新至 v0\.58\.0/.test(msg || ""), String(msg));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
-      if (prev !== undefined) process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prev;
+      if (prevNew !== undefined) process.env.STAGEFINCH_NO_UPDATE_NOTIFIER = prevNew;
+      if (prevOld !== undefined) process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER = prevOld;
       if (prevCI !== undefined) process.env.CI = prevCI;
     }
   }
@@ -545,7 +590,7 @@ console.log("\n\x1b[1m后台自动更新引擎（mcp/auto-update.mjs）\x1b[0m")
 
 console.log("\n\x1b[1mUSAGE\x1b[0m");
 {
-  const src = await import("node:fs").then((fs) => fs.readFileSync(path.join(ROOT, "bin", "agent-in-chrome.mjs"), "utf8"));
+  const src = await import("node:fs").then((fs) => fs.readFileSync(path.join(ROOT, "bin", "stagefinch.mjs"), "utf8"));
   check("USAGE 里有 update", /^\s{2}update\s/m.test(src), "子命令加了却不写进帮助 = 没人会用");
   check("USAGE 里写了 check --print-config", /--print-config\[=json\|toml\|claude-cli\]/.test(src));
   check("USAGE 里写了 check 会打版本行", /npm 最新/.test(src));

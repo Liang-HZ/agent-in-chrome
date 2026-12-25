@@ -41,5 +41,5 @@ server 按每次调用的 `_meta.session_id` 派生会话身份,主会话与各 
 
 同一个浏览器上的多个会话共享登录态,不需要搬。只有**真的另起一个实例**才需要:Chrome 不许两实例共用 profile,新实例没有任何登录态。
 
-- 新实例给一个 `AGENT_IN_CHROME_PROFILE`(0.39.0 起 socket 自动错开;更早版本还要手配不同的 `AGENT_IN_CHROME_SOCK`,漏配则第二实例静默变成第一个的从会话)。批量部署见仓库 `docs/CLI.md`。
+- 新实例给一个 `STAGEFINCH_PROFILE`(0.39.0 起 socket 自动错开;更早版本还要手配不同的 `STAGEFINCH_SOCK`,漏配则第二实例静默变成第一个的从会话)。批量部署见仓库 `docs/CLI.md`。
 - `browser_cookies_export` 的产物等价于完整会话凭据:只让 0600 文件的路径过手,别读进上下文、别贴聊天、别提交仓库。`cookies` 数组参数只留给"数组本来就在上下文里"的少数场合。

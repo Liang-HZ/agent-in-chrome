@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 打商店上传包：复制 extension/ → 删掉 manifest.json 的 key 字段 → zip。
 //
-//   node scripts/pack-store.mjs   →  dist/agent-in-chrome-store.zip
+//   node scripts/pack-store.mjs   →  dist/stagefinch-store.zip
 //
 // 为什么必须走脚本而不是手打 zip：商店**首次上传**时 manifest 里带 `key`
 // 会被直接拒收（"key field not allowed in manifest"）。`key` 是给「加载已解压」
@@ -21,10 +21,10 @@ import { zipDir } from "./zip.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXT_DIR = path.join(ROOT, "extension");
 const OUT_DIR = path.join(ROOT, "dist");
-const OUT = path.join(OUT_DIR, "agent-in-chrome-store.zip");
+const OUT = path.join(OUT_DIR, "stagefinch-store.zip");
 
 // 1) 复制到临时目录（不动源码树）
-const stage = fs.mkdtempSync(path.join(os.tmpdir(), "aic-store-"));
+const stage = fs.mkdtempSync(path.join(os.tmpdir(), "sf-store-"));
 fs.cpSync(EXT_DIR, stage, { recursive: true });
 
 // 2) 删 key

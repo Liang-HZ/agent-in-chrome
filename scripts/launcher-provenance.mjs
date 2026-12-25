@@ -1,7 +1,7 @@
 // e2e 跑的到底是哪一份 server？
 //
 // 病灶（2026-09-07 真的踩到）：`npm run e2e:browser` 默认用的启动器是
-// `~/.agent-in-chrome/agent-in-chrome/mcp-launcher.sh`，它拉起的是**已安装副本**的
+// `~/.stagefinch/runtime/mcp-launcher.sh`，它拉起的是**已安装副本**的
 // server.mjs。改了 `mcp/` 却没先 `node scripts/install.mjs`，跑出来的全绿测的是旧代码
 // ——而输出里只有一行「扩展 0.54.0」，看不出 server 来自哪份。全绿、白跑、还不知道。
 //
@@ -74,7 +74,7 @@ export function versionOf(serverFile, { read = fs.readFileSync } = {}) {
 }
 
 /**
- * 组装给人看的那段话。启动器是自定义的（AGENT_IN_CHROME_E2E_LAUNCHER）就不比对——
+ * 组装给人看的那段话。启动器是自定义的（STAGEFINCH_E2E_LAUNCHER）就不比对——
  * 那时人已经明确指了要跑哪一份。
  *
  * @returns {{line:string, fatal:string|null}}
@@ -97,6 +97,6 @@ export function provenanceReport({ launcher, custom, workspaceMcpDir, runtimeDir
     fatal:
       `已安装的 server 与工作区不一致，这一轮测的不是你改的代码：\n` +
       bad.map((b) => `    - ${b}`).join("\n") +
-      `\n  先 \`node scripts/install.mjs\` 把改动装上，或者用 AGENT_IN_CHROME_E2E_LAUNCHER 指一个跑工作区代码的启动器。`,
+      `\n  先 \`node scripts/install.mjs\` 把改动装上，或者用 STAGEFINCH_E2E_LAUNCHER 指一个跑工作区代码的启动器。`,
   };
 }

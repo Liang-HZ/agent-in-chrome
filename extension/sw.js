@@ -8,7 +8,8 @@
 // 它是全项目唯一的工具层：MCP server 经 native host 或 CDP 两条传输层打进来，
 // 所有 browser_* 工具的实现都在这个文件里（工具表见 TOOLS）。
 
-const HOST_NAME = "org.liangai.agent_in_chrome";
+const HOST_NAME = "dev.stagefinch.host";
+const LEGACY_HOST_NAME = "org.liangai.agent_in_chrome";
 
 import { DEFAULT_STATE, DORMANT_SWEEP_ALARM, ORPHAN_SWEEP_ALARM, S, SW_BOOTED_AT, SW_HOOKS, agentBySid, agentLabel, attached, cancelledCalls, ensureRestored, groupLedgerDrop, groupLedgerTouch, humanHold, noteAgent, noteCancelled, ourTabs, persist, prefGet, prefSet, sessions, tabOwner, tabsOf } from "./sw/state.js";
 import { ensureAgentWindow, envelopePageFor, groupColor, handleDebuggerDetach, handleTabCreated, handleTabGroupRemoved, handleTabRemoved, handleTabUpdated, housekeeping, onSessionEnd, openAgentWindow, orphanGroups, reclaimForSid, releaseTab, sweepDormant, sweepOrphanGroups, syncGroupTitle, ungroupIfEmptying } from "./sw/tabs-and-groups.js";
@@ -81,11 +82,11 @@ function explainDisconnect(raw) {
       code: "exited",
       raw: s,
       why: "native host 启动后立刻退出了",
-      fix: "看 ~/.agent-in-chrome/agent-in-chrome-host.log；多半是 launcher.sh 里的 node 路径失效了，重装可修",
+      fix: "看 ~/.stagefinch/host.log；多半是 launcher.sh 里的 node 路径失效了，重装可修",
     };
   }
   if (!s) return { raw: "", why: "连接已断开", fix: "agent 没在跑就属正常；否则点上面的「重新连接」" };
-  return { raw: s, why: "连接失败", fix: "看 ~/.agent-in-chrome/agent-in-chrome-host.log" };
+  return { raw: s, why: "连接失败", fix: "看 ~/.stagefinch/host.log" };
 }
 
 function send(msg) {
@@ -142,26 +143,45 @@ async function resetDialTier() {
   scheduleDial();
 }
 
-function connect() {
+function connect(hostName = HOST_NAME, { allowLegacyFallback = true } = {}) {
   if (S.port) return;
+  let port;
   try {
-    S.port = chrome.runtime.connectNative(HOST_NAME);
+    port = chrome.runtime.connectNative(hostName);
   } catch (e) {
+    const explained = explainDisconnect(String(e?.message || e));
+    if (allowLegacyFallback && hostName === HOST_NAME && explained.code === "not-found") {
+      connect(LEGACY_HOST_NAME, { allowLegacyFallback: false });
+      return;
+    }
     S.port = null;
-    lastDisconnect = explainDisconnect(String(e?.message || e));
+    lastDisconnect = explained;
     return;
   }
+  S.port = port;
+  let receivedHostMessage = false;
   sawCallSinceConnect = false;
   // 新拉起的 host 会在自己连上/连不上 socket 时立刻推一帧过来把它盖掉；
   // 老 host 不推，就一直是 true（见 agentUp 的注释）
   agentUp = true;
-  S.port.onMessage.addListener(onHostMessage);
-  S.port.onDisconnect.addListener(() => {
+  port.onMessage.addListener((msg) => {
+    receivedHostMessage = true;
+    return onHostMessage(msg);
+  });
+  port.onDisconnect.addListener(() => {
+    if (S.port !== port) return;
     // 必须读一次 lastError，否则 Chrome 只在控制台丢一句 Unchecked runtime.lastError，
     // 而用户在弹窗里只看得到"未连接"，无从判断断在哪一环
     const raw = chrome.runtime.lastError?.message || "";
-    lastDisconnect = explainDisconnect(raw);
+    const explained = explainDisconnect(raw);
     S.port = null;
+    // 兼容存量升级时差：若商店扩展已升级而用户本机尚未升级，主 host 名 dev.stagefinch.host
+    // 会报 not-found；此时单次回落到旧名 org.liangai.agent_in_chrome，避免现有用户断链。
+    if (allowLegacyFallback && hostName === HOST_NAME && !receivedHostMessage && explained.code === "not-found") {
+      connect(LEGACY_HOST_NAME, { allowLegacyFallback: false });
+      return;
+    }
+    lastDisconnect = explained;
     // host 断开 ≠ agent 没了：SW 被回收也走到这里，短暂且频繁。以前在这里立即
     // detachAll，一次抖动就把黄条闪给用户、把 console/network 环形缓冲一起清掉
     // ——任务中途 browser_network 突然返回空，模型分不清「没有请求」和「缓冲没了」。
@@ -171,7 +191,7 @@ function connect() {
     chrome.alarms.create("aic-late-detach", { delayInMinutes: 2 });
   });
   lastDisconnect = null;
-// bootedAt 是**这个 SW 实例**起来的时刻（= 磁盘上这份代码被读进来的时刻），browser_status 报它。
+  // bootedAt 是**这个 SW 实例**起来的时刻（= 磁盘上这份代码被读进来的时刻），browser_status 报它。
   // bootedAt 是**这个 SW 实例**起来的时刻，不是扩展装上的时刻。解压加载的扩展改了
   // 文件不会自动生效：Chrome 只在 SW 重启时才重读磁盘，而 host 每 20s 一次 ping 能把
   // 一个 SW 顶着活一整天（日志里实测跨过 24 小时）。于是「代码改了、跑的还是上一版」
@@ -537,7 +557,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   } else if (msg?.type === "popup-reload") {
     // 开发这个扩展时用：改完代码点一下就生效，不用去 chrome://extensions 点刷新。
     // 同名的 MCP 工具默认不注册（见 mcp/server.mjs 的 DEV_TOOLS），所以这个按钮
-    // 是不开 AGENT_IN_CHROME_DEV 时唯一的重载入口。
+    // 是不开 STAGEFINCH_DEV 时唯一的重载入口。
     // 先回包再重载：reload() 一执行，popup 和 SW 的消息通道立刻就断了
     reply({ reloading: true, versionBefore: VERSION });
     setTimeout(() => chrome.runtime.reload(), 300);
@@ -547,7 +567,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       .then((r) => persist().then(() => reply(r)))
       .catch((e) => reply({ error: String(e?.message || e) }));
   } else if (msg?.type === "popup-config") {
-    // 工具档位面板。真源是 ~/.agent-in-chrome/config.json（见 mcp/config.mjs 头注释），
+    // 工具档位面板。真源是 ~/.stagefinch/config.json（见 mcp/config.mjs 头注释），
     // 这里不留副本：弹窗每次打开现读，改动经 host 落盘，server 靠 fs.watch 热更新
     (msg.patch ? hostConfig({ type: "config-set", patch: msg.patch }) : hostConfig({ type: "config-get" })).then(reply);
   } else if (msg?.type === "popup-cursor") {

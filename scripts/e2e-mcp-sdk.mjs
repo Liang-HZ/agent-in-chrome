@@ -39,7 +39,7 @@ const check = (name, cond, extra = "") => {
   }
 };
 
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "agent-in-chrome-sdk-"));
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "stagefinch-sdk-"));
 const cleanup = () => {
   if (KEEP) return;
   try {
@@ -95,19 +95,19 @@ const transport = new StdioClientTransport({
   args: [path.join(ROOT, "mcp", "server.mjs")],
   env: {
     ...process.env,
-    AGENT_IN_CHROME_LAUNCH: "1",
-    AGENT_IN_CHROME_HEADLESS: "1",
-    AGENT_IN_CHROME_EXT_DIR: path.join(ROOT, "extension"),
-    AGENT_IN_CHROME_PROFILE: path.join(RUN, "profile"),
-    AGENT_IN_CHROME_SOCK: path.join(RUN, "t.sock"),
-    AGENT_IN_CHROME_SESSION_ID: "e2e-mcp-sdk",
-    AGENT_IN_CHROME_TRACE_DIR: path.join(RUN, "traces"),
-    AGENT_IN_CHROME_SHOT_DIR: path.join(RUN, "shots"),
-    AGENT_IN_CHROME_COOKIE_DIR: path.join(RUN, "cookies"),
+    STAGEFINCH_LAUNCH: "1",
+    STAGEFINCH_HEADLESS: "1",
+    STAGEFINCH_EXT_DIR: path.join(ROOT, "extension"),
+    STAGEFINCH_PROFILE: path.join(RUN, "profile"),
+    STAGEFINCH_SOCK: path.join(RUN, "t.sock"),
+    STAGEFINCH_SESSION_ID: "e2e-mcp-sdk",
+    STAGEFINCH_TRACE_DIR: path.join(RUN, "traces"),
+    STAGEFINCH_SHOT_DIR: path.join(RUN, "shots"),
+    STAGEFINCH_COOKIE_DIR: path.join(RUN, "cookies"),
   },
   stderr: "pipe",
 });
-const client = new Client({ name: "agent-in-chrome-sdk-e2e", version: "1.0.0" }, { capabilities: {} });
+const client = new Client({ name: "stagefinch-sdk-e2e", version: "1.0.0" }, { capabilities: {} });
 
 let ok = true;
 try {
@@ -120,7 +120,7 @@ try {
 if (ok) {
   const si = client.getServerVersion();
   check("SDK 的 Client 连上了（initialize 握手走通）", true);
-  check("serverInfo.name = agent-in-chrome", si?.name === "agent-in-chrome", JSON.stringify(si));
+  check("serverInfo.name = stagefinch", si?.name === "stagefinch", JSON.stringify(si));
   check("serverInfo 带 version", !!si?.version, JSON.stringify(si));
   check("SDK 收下了 description / websiteUrl 这两个可选字段（没有因为多字段而拒绝）", !!si?.description && !!si?.websiteUrl, JSON.stringify(si));
   const caps = client.getServerCapabilities();

@@ -288,7 +288,7 @@ const LINK_RE = /\]\(\s*([^)\s]+)\s*\)|(?:href|src)\s*=\s*["']([^"']+)["']/g;
 
 const GENERATED_PATHS = new Set([
   "native-host/launcher.sh",
-  "native-host/mac-foreground/aic-fg",
+  "native-host/mac-foreground/stagefinch-fg",
   "package-lock.json",
 ]);
 

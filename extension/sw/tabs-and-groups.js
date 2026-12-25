@@ -1510,10 +1510,10 @@ async function syncActionIcon() {
     if (tabs) {
       await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLOR[key] || BADGE_COLOR.running });
       await chrome.action.setTitle({
-        title: `Agent in Chrome —— 托管着 ${tabs} 个标签页${key === "attention" ? "，需要你介入" : key === "failed" ? "，有任务失败了" : ""}`,
+        title: `Stagefinch —— 托管着 ${tabs} 个标签页${key === "attention" ? "，需要你介入" : key === "failed" ? "，有任务失败了" : ""}`,
       });
     } else {
-      await chrome.action.setTitle({ title: "Agent in Chrome" });
+      await chrome.action.setTitle({ title: "Stagefinch" });
     }
   } catch (e) {
     actionIconSig = null; // 没写成就别记着，下一次要重试

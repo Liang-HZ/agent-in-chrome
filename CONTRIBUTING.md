@@ -38,7 +38,7 @@ npm run bench:read-page  # read_page 延迟与体积基准
 ### 3. 扩展打包脚本
 
 ```bash
-npm run pack-store            # 产出 Chrome 商店上传包 dist/agent-in-chrome-store.zip（自动去除 manifest.json 的 key 字段）
+npm run pack-store            # 产出 Chrome 商店上传包 dist/stagefinch-store.zip（自动去除 manifest.json 的 key 字段）
 node scripts/pack-crx.mjs     # 打本地签名 CRX（私钥查找顺序：STAGEFINCH_EXT_KEY → ~/.config/stagefinch/ext-key.pem → 仓库根目录 ext-key.pem）
 ```
 
@@ -74,7 +74,7 @@ node scripts/pack-crx.mjs     # 打本地签名 CRX（私钥查找顺序：STAGE
 ### macOS TCC：运行时不能放在 `~/Documents`
 
 TCC 会阻止 GUI 应用（Chrome、agent 桌面客户端）读取 `~/Documents` 下的文件。
-所以 `scripts/install.mjs` 会把运行时**同步到 `~/.agent-in-chrome/agent-in-chrome/`**，
+所以 `scripts/install.mjs` 会把运行时**同步到 `~/.stagefinch/runtime/`**，
 native host 清单和 MCP 注册都指向那里，不指向源码目录。
 
 **改完源码必须跑 `node scripts/install.mjs` 同步过去**，否则本机测的仍是旧代码。
@@ -111,12 +111,12 @@ Chrome 和 agent 桌面客户端的 PATH 不经过 `.zshrc`，nvm/homebrew 的 n
 
 ```bash
 node --check <改过的文件>             # 语法检查
-node scripts/install.mjs              # 同步运行时到 ~/.agent-in-chrome
+node scripts/install.mjs              # 同步运行时到 ~/.stagefinch/runtime
 npm test                              # 无浏览器全部 12 套件
 npm run check:privacy                 # 隐私、版本与链接完整性闸
 ```
 
-改了 `extension/` 下代码后需重载扩展：点击扩展弹窗里的「重载扩展」按钮，或设置 `AGENT_IN_CHROME_DEV=1` 后调用 `browser_reload_extension`。验证 CLI 模式链路可运行 `node scripts/cli-browser.mjs`。
+改了 `extension/` 下代码后需重载扩展：点击扩展弹窗里的「重载扩展」按钮，或设置 `STAGEFINCH_DEV=1` 后调用 `browser_reload_extension`。验证 CLI 模式链路可运行 `node scripts/cli-browser.mjs`。
 
 ### 新增工具
 
@@ -127,7 +127,7 @@ npm run check:privacy                 # 隐私、版本与链接完整性闸
 - `TOOL_ANNOTATIONS`（四个布尔 hint 及理由，`scripts/test-protocol.mjs` 硬校验）
 - `mcp/tool-tiers.mjs` 的档位登记
 
-仅面向开发者的工具放进 `DEV_TOOLS`（`AGENT_IN_CHROME_DEV=1` 才注册），不占用普通会话的系统提示预算。
+仅面向开发者的工具放进 `DEV_TOOLS`（`STAGEFINCH_DEV=1` 才注册），不占用普通会话的系统提示预算。
 
 ### 版本号：六处必须一致
 

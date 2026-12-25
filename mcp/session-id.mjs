@@ -109,6 +109,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { defaultDataDir } from "./token.mjs";
 import { winProc } from "./proc-win.mjs";
+import { readEnv } from "./env.mjs";
 
 /** 认领记录多久算过期：父进程早没了的残留文件，超过这个期限顺手清掉 */
 const STALE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -437,7 +438,7 @@ export function deriveSessionId({
   identity = null,
   inherit = null,
 } = {}) {
-  const explicit = env.AGENT_IN_CHROME_SESSION_ID;
+  const explicit = readEnv("SESSION_ID", env);
   if (explicit) return explicit;
   // 父进程可能只是个一次性启动器，那样的身份每次重启都不同（见文件头）
   const anchorPid = (anchor || clientPid)({ ppid }).pid;

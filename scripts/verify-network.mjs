@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // 真浏览器里验证抓接口能力。
 import { defaultMcpLauncher, spawnMcpLauncher } from "./launcher-spawn.mjs";
+import { readEnv } from "../mcp/env.mjs";
 
-const p = spawnMcpLauncher(process.env.AGENT_IN_CHROME_E2E_LAUNCHER || defaultMcpLauncher(), {
+const p = spawnMcpLauncher(readEnv("E2E_LAUNCHER") || defaultMcpLauncher(), {
   stdio: ["pipe", "pipe", "pipe"],
-  env: { ...process.env, AGENT_IN_CHROME_SESSION_ID: "live-net" },
+  env: { ...process.env, STAGEFINCH_SESSION_ID: "live-net" },
 });
 let buf = ""; const w = new Map(); let n = 0;
 p.stdout.setEncoding("utf8");

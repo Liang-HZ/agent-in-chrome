@@ -220,7 +220,7 @@ function parseJsonOrEmpty(text) {
   return t ? JSON.parse(t) : {};
 }
 
-/* 写入/更新 mcpServers["agent-in-chrome"]，其余键原样保留。 */
+/* 写入/更新 mcpServers["stagefinch"]，其余键原样保留。 */
 function installJsonEntry(name, file, entry, { section = DEFAULT_SECTION } = {}) {
   const existed = fs.existsSync(file);
   let cfg = {};
@@ -1297,4 +1297,87 @@ function printGenericSnippet(serverPath) {
   其他 MCP 客户端手动登记用这段（stdio）：
     { "mcpServers": { "${MCP_NAME}": { "command": "node", "args": [${JSON.stringify(serverPath)}] } } }
   不想固定安装路径的话，command 也可以用：npx -y ${PKG_NAME} serve`);
+}
+
+function normSlashLower(s) {
+  return String(s || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function entryMentionsDir(node, dirNorm) {
+  if (typeof node === "string") {
+    const v = normSlashLower(node);
+    return v === dirNorm || v.includes(`${dirNorm}/`);
+  }
+  if (Array.isArray(node)) return node.some((x) => entryMentionsDir(x, dirNorm));
+  if (node && typeof node === "object") return Object.values(node).some((v) => entryMentionsDir(v, dirNorm));
+  return false;
+}
+
+function filePointsToLegacyRuntime(file, dirNorm) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return false;
+  }
+  // JSON 配置：解析后只看 OUR_NAMES 条目里的字符串，避免误伤其他 server 的路径
+  try {
+    const cfg = parseJsonOrEmpty(text);
+    const hits = findOurEntries(cfg);
+    return hits.some((h) => entryMentionsDir(getIn(cfg, h.path), dirNorm));
+  } catch {}
+  // Codex TOML：只看我们那张表
+  const lines = text.split("\n");
+  const toml = codexFindBlock(lines);
+  if (toml) {
+    const block = lines.slice(toml.start, toml.end).join("\n").replace(/\\\\/g, "\\");
+    if (entryMentionsDir(block, dirNorm)) return true;
+  }
+  // DeepSeek Harness YAML：只看我们的列表项
+  for (const r of dshItemRanges(lines)) {
+    const item = lines.slice(r.start, r.end).join("\n");
+    if (dshItemIsOurs(item) && entryMentionsDir(item, dirNorm)) return true;
+  }
+  return false;
+}
+
+function agentConfigFiles(agent) {
+  return String(agent.target || "")
+    .split("、")
+    .map((s) => s.replace(/（.*$/, "").trim())
+    .filter(Boolean);
+}
+
+/**
+ * 仅重指已注册到旧运行时目录（~/.agent-in-chrome/agent-in-chrome）的客户端配置。
+ *
+ * 用于 `--no-agents`（例如后台自动更新 `auto-update.mjs`）叠加旧目录迁移的场景：
+ * 绝不替用户新增任何原本没注册的客户端，但把已经指向即将被迁移清理的旧运行时的
+ * 现有配置原地重指到新运行时目录，避免重连 MCP 时 ENOENT 断链。
+ */
+export function repointLegacyAgents({
+  home = os.homedir(),
+  platform = process.platform,
+  serverPath,
+  mcpLauncher,
+  legacyRuntimeDir,
+} = {}) {
+  const dirNorm = normSlashLower(legacyRuntimeDir);
+  if (!dirNorm) return { repointed: [], failed: [] };
+  const agents = buildAgents({ home, platform, serverPath, mcpLauncher });
+  const repointed = [];
+  const failed = [];
+  for (const a of agents) {
+    if (!a.detected) continue;
+    const files = agentConfigFiles(a);
+    if (!files.some((f) => filePointsToLegacyRuntime(f, dirNorm))) continue;
+    try {
+      if (a.install() === false) failed.push(a.id);
+      else repointed.push(a.id);
+    } catch (e) {
+      bad(`${a.name}: 迁移重指失败（${e.message}）`);
+      failed.push(a.id);
+    }
+  }
+  return { repointed, failed };
 }

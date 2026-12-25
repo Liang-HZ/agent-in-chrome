@@ -16,8 +16,8 @@
 // 「谁看见了什么、谁动了什么」，不是工具的返回码——返回码正是当初骗过人的那个东西。
 //
 // 环境变量：
-//   AGENT_IN_CHROME_CONC_ROUNDS   每个压测节的并发轮数（默认 3）
-//   AGENT_IN_CHROME_CONC_FANOUT   每轮的并发度（默认 8）
+//   STAGEFINCH_CONC_ROUNDS   每个压测节的并发轮数（默认 3）
+//   STAGEFINCH_CONC_FANOUT   每轮的并发度（默认 8）
 
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -26,8 +26,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const ROUNDS = Number(process.env.AGENT_IN_CHROME_CONC_ROUNDS || 3);
-const FANOUT = Number(process.env.AGENT_IN_CHROME_CONC_FANOUT || 8);
+const ROUNDS = Number(process.env.STAGEFINCH_CONC_ROUNDS || process.env.AGENT_IN_CHROME_CONC_ROUNDS || 3);
+const FANOUT = Number(process.env.STAGEFINCH_CONC_FANOUT || process.env.AGENT_IN_CHROME_CONC_FANOUT || 8);
 
 let pass = 0;
 let fail = 0;
@@ -115,7 +115,7 @@ const PF = process.env.ProgramFiles || "C:\Program Files";
 const PF86 = process.env["ProgramFiles(x86)"] || "C:\Program Files (x86)";
 const LAD = process.env.LocalAppData || path.join(os.homedir(), "AppData", "Local");
 const CHROME = [
-  process.env.AGENT_IN_CHROME_BIN,
+  process.env.STAGEFINCH_BIN || process.env.AGENT_IN_CHROME_BIN,
   // Windows 的正式版按安装范围排（同 mcp/cdp/browser-launch.mjs 的顺序）
   ...(process.platform === "win32"
     ? [
@@ -231,15 +231,15 @@ function client(inst, procName, extraEnv = {}) {
     stdio: ["pipe", "pipe", "pipe"],
     env: {
       ...process.env,
-      AGENT_IN_CHROME_LAUNCH: "1",
-      AGENT_IN_CHROME_HEADLESS: "1",
-      AGENT_IN_CHROME_BIN: CHROME,
-      AGENT_IN_CHROME_EXT_DIR: path.join(ROOT, "extension"),
-      AGENT_IN_CHROME_PROFILE: inst.profile,
-      AGENT_IN_CHROME_SOCK: inst.sock,
-      AGENT_IN_CHROME_SESSION_ID: `${inst.name}-${procName}`,
-      AGENT_IN_CHROME_TRACE_DIR: TRACE_DIR,
-      AGENT_IN_CHROME_SHOT_DIR: SHOT_DIR,
+      STAGEFINCH_LAUNCH: "1",
+      STAGEFINCH_HEADLESS: "1",
+      STAGEFINCH_BIN: CHROME,
+      STAGEFINCH_EXT_DIR: path.join(ROOT, "extension"),
+      STAGEFINCH_PROFILE: inst.profile,
+      STAGEFINCH_SOCK: inst.sock,
+      STAGEFINCH_SESSION_ID: `${inst.name}-${procName}`,
+      STAGEFINCH_TRACE_DIR: TRACE_DIR,
+      STAGEFINCH_SHOT_DIR: SHOT_DIR,
       // 值为 undefined 的键会被 spawn 丢掉——G 节靠这个把 SOCK 拿掉、验默认派生
       ...extraEnv,
     },
@@ -340,7 +340,7 @@ function cleanup() {
   for (const inst of openInstances) {
     try {
       execFileSync(process.execPath, [path.join(ROOT, "scripts", "cli-browser.mjs"), "--stop"], {
-        env: { ...process.env, AGENT_IN_CHROME_PROFILE: inst.profile },
+        env: { ...process.env, STAGEFINCH_PROFILE: inst.profile },
         stdio: "ignore",
       });
     } catch {}
@@ -479,7 +479,7 @@ try {
   // 更是连 ws 端点都没有，于是它等价于 `undefined === undefined`，**恒真**：这条断言
   // 一直绿着，什么也没验。判据换成账本里的浏览器 pid：两个进程读的是同一个 profile，
   // 记的必须是同一个浏览器；顺带要求这个 pid 真的存在，免得再退化成两个 undefined 相等。
-  const recShared = JSON.parse(fs.readFileSync(path.join(instA.profile, "aic-cli-browser.json"), "utf8"));
+  const recShared = JSON.parse(fs.readFileSync(path.join(instA.profile, "stagefinch-cli-browser.json"), "utf8"));
   check(
     "两个进程连的是同一个浏览器实例",
     st1.connected === true && st2.connected === true && !!recShared.pid && alivePid(recShared.pid),
@@ -553,7 +553,7 @@ section("B2. 端口传输：主进程退出，从会话在用 → 浏览器和�
 // 这条路一塌，用户的表现就是「主会话一退，另一个 agent 正干着的活连页面一起没了」。
 const instP = instance("port");
 openInstances.push(instP);
-const PORT_ENV = { AGENT_IN_CHROME_CDP_TRANSPORT: "port" };
+const PORT_ENV = { STAGEFINCH_CDP_TRANSPORT: "port" };
 const cP1 = client(instP, "p1", PORT_ENV);
 openClients.push(cP1);
 await cP1.init();
@@ -569,13 +569,13 @@ try {
   const nP0 = await waitBrowsers(instP.profile, 1);
   check("端口传输下也只有一个浏览器主进程", nP0 === 1, `数到 ${nP0} 个`);
 
-  const recBefore = JSON.parse(fs.readFileSync(path.join(instP.profile, "aic-cli-browser.json"), "utf8"));
+  const recBefore = JSON.parse(fs.readFileSync(path.join(instP.profile, "stagefinch-cli-browser.json"), "utf8"));
   check("端口传输下账里确实记着 ws 端点", !!recBefore.wsPath && recBefore.transport !== "pipe", JSON.stringify([recBefore.transport, !!recBefore.wsPath]));
 
   cP1.kill(); // 主进程走人，从会话还在用
   await sleep(2000);
 
-  const recAfter = JSON.parse(fs.readFileSync(path.join(instP.profile, "aic-cli-browser.json"), "utf8"));
+  const recAfter = JSON.parse(fs.readFileSync(path.join(instP.profile, "stagefinch-cli-browser.json"), "utf8"));
   const nP1 = await waitBrowsers(instP.profile, 1);
   check("主进程退出后浏览器还活着（没被 stopBrowser 带走）", nP1 === 1, `数到 ${nP1} 个`);
   check("还是同一个浏览器，不是从会话冷启的新的", recAfter.pid === recBefore.pid, JSON.stringify([recBefore.pid, recAfter.pid]));
@@ -604,7 +604,7 @@ try {
 cP2.kill();
 try {
   execFileSync(process.execPath, [path.join(ROOT, "scripts", "cli-browser.mjs"), "--stop"], {
-    env: { ...process.env, AGENT_IN_CHROME_PROFILE: instP.profile },
+    env: { ...process.env, STAGEFINCH_PROFILE: instP.profile },
     stdio: "ignore",
   });
 } catch {}
@@ -630,11 +630,11 @@ try {
   check("两个 profile 各有一个浏览器主进程", nIsoA === 1 && nIsoB === 1, `A=${nIsoA} B=${nIsoB}`);
 
   // 账按 profile 放（这几个文件名是 0.26.2 那次修复定下的口径）
-  for (const f of ["aic-cli-browser.json", "aic-cli-session-state.json"]) {
+  for (const f of ["stagefinch-cli-browser.json", "stagefinch-cli-session-state.json"]) {
     check(`${f} 在两个 profile 下各有一份`, fs.existsSync(path.join(instA.profile, f)) && fs.existsSync(path.join(instB.profile, f)), f);
   }
-  const recA = JSON.parse(fs.readFileSync(path.join(instA.profile, "aic-cli-browser.json"), "utf8"));
-  const recB = JSON.parse(fs.readFileSync(path.join(instB.profile, "aic-cli-browser.json"), "utf8"));
+  const recA = JSON.parse(fs.readFileSync(path.join(instA.profile, "stagefinch-cli-browser.json"), "utf8"));
+  const recB = JSON.parse(fs.readFileSync(path.join(instB.profile, "stagefinch-cli-browser.json"), "utf8"));
   // 端点这一半必须按传输方式分开看：管道传输没有 ws 端点（wsPath 压根不存在），
   // 老写法直接比 wsPath，于是变成 `undefined !== undefined` ——**恒假**，这条断言从
   // 管道成为默认（6ccd65a，比这条断言晚五天）那天起就一直红着，只是 C 节在它之前
@@ -653,7 +653,7 @@ try {
 
   // 收掉实例 B 的浏览器，A 必须毫发无损——这是 0.26.2 那个「哑的」事故的正面验收
   execFileSync(process.execPath, [path.join(ROOT, "scripts", "cli-browser.mjs"), "--stop"], {
-    env: { ...process.env, AGENT_IN_CHROME_PROFILE: instB.profile },
+    env: { ...process.env, STAGEFINCH_PROFILE: instB.profile },
     stdio: "ignore",
   });
   await sleep(800);
@@ -859,11 +859,11 @@ try {
   check("这份 profile 上只起了一个浏览器", nC === 1, `数到 ${nC} 个`);
   const ids = results.filter((r) => r.status === "fulfilled").map((r) => r.value.tabId);
   check("并发冷启动之后各自的标签页仍然各归各", new Set(ids).size === ids.length, JSON.stringify(ids));
-  check("冷启动锁已经释放", !fs.existsSync(path.join(instC.profile, "aic-cli-spawn.lock")));
+  check("冷启动锁已经释放", !fs.existsSync(path.join(instC.profile, "stagefinch-cli-spawn.lock")));
 } catch (e) { sectionBlewUp(e); }
 
 // =====================================================================
-section("G. 只设 AGENT_IN_CHROME_PROFILE、不设 SOCK：默认 sock 按 profile 错开");
+section("G. 只设 STAGEFINCH_PROFILE、不设 SOCK：默认 sock 按 profile 错开");
 // =====================================================================
 //
 // 0.39.0 之前默认所有 CLI 实例共用一条 sock：只设了 PROFILE 的第二个实例会静默
@@ -872,7 +872,7 @@ section("G. 只设 AGENT_IN_CHROME_PROFILE、不设 SOCK：默认 sock 按 profi
 // 判据必须落在「两份 profile 各起了一个浏览器、各自读到自己的页」上。
 
 try {
-  // 默认 sock 落在 $HOME/.agent-in-chrome，要隔离就得换 HOME。必须是短路径：
+  // 默认 sock 落在 $HOME/.stagefinch，要隔离就得换 HOME。必须是短路径：
   // unix socket 路径上限 104 字节，macOS 的 TMPDIR（/var/folders/…）一进来就超
   // Windows 不能换 HOME/USERPROFILE：Chrome 153 的远程调试闸（pipe 也在内）以
   // HOME 推算「默认数据目录」，换过之后显式的 --user-data-dir 反而被判成需要
@@ -889,7 +889,7 @@ try {
   const g1 = instance("g1");
   const g2 = instance("g2");
   openInstances.push(g1, g2);
-  const noSock = { AGENT_IN_CHROME_SOCK: undefined, ...fakeHomeEnv };
+  const noSock = { STAGEFINCH_SOCK: undefined, AGENT_IN_CHROME_SOCK: undefined, ...fakeHomeEnv };
   const cg1 = client(g1, "p1", noSock);
   const cg2 = client(g2, "p1", noSock);
   openClients.push(cg1, cg2);
@@ -920,7 +920,7 @@ try {
     // 这个性质上面两条已经验死：两份 profile 各一个浏览器、各自读到自己的页。
     console.log("  \x1b[33m略\x1b[0m 默认端点在 Windows 上是命名管道（不落盘），无 sock 目录可数；性质由上面两条覆盖");
   } else {
-    const socks = fs.readdirSync(path.join(FAKE_HOME, ".agent-in-chrome")).filter((f) => f.endsWith(".sock"));
+    const socks = fs.readdirSync(path.join(FAKE_HOME, ".stagefinch")).filter((f) => f.endsWith(".sock"));
     check("默认 sock 按 profile 掺 hash，两条互不相同", socks.length === 2 && new Set(socks).size === 2, JSON.stringify(socks));
   }
 } catch (e) { sectionBlewUp(e); }

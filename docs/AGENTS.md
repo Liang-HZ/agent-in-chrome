@@ -4,7 +4,7 @@
 > 它存在的用途：核对安装器到底写了什么、或在不能跑安装器的环境里手动登记。
 > 从 [README](../README.md) 挪出来，免得 19 家客户端的配置路径挡在快速开始的正路上。
 
-安装器会自动写好这些；下面是它实际写入的文件和内容，供你核对或手动登记。把 `<RUNTIME>` 换成安装器打印的实际路径（默认 `~/.agent-in-chrome/agent-in-chrome`）。每个文件改前都会留 `.bak-<时间戳>` 备份，且只动 `agent-in-chrome` 这一个键。
+安装器会自动写好这些；下面是它实际写入的文件和内容，供你核对或手动登记。把 `<RUNTIME>` 换成安装器打印的实际路径（默认 `~/.stagefinch/runtime`）。每个文件改前都会留 `.bak-<时间戳>` 备份，且只动 `stagefinch` 这一个键（自动清理历史旧键）。
 
 **Claude Code**——有 `claude` 命令时安装器直接调它（等价于你手动跑）：
 ```bash
@@ -27,7 +27,7 @@ claude mcp add --scope user stagefinch -- node <RUNTIME>/server.mjs
 >
 > **只在 Claude Code 的 user scope 没注册时才写这一条**。桌面端和 Claude Code 共用同一个引擎，
 > 两边同名的连接器会抢命名空间：桌面端和 Claude Code 共用同一个引擎，两条同名注册会互相顶掉。
-> 安装器现算这件事：`~/.claude.json` 的 user scope 里已经有 `agent-in-chrome` 时，它不写这一条，
+> 安装器现算这件事：`~/.claude.json` 的 user scope 里已经有 `stagefinch` 时，它不写这一条，
 > 而且会**主动摘掉**机器上已有的那条桌面端条目；`check` 也据此报「有意不注册」。
 > 手动登记时照这条规矩来——两边都写就会重现那次事故。
 
@@ -61,7 +61,7 @@ claude mcp add --scope user stagefinch -- node <RUNTIME>/server.mjs
 
 **ZCode**（`~/.zcode/cli/config.json`，段落是 `mcp.servers`）、**opencode**（`~/.config/opencode/opencode.json`，段落是 `mcp`，`command` 是数组且要 `enabled: true`）、
 **Kimi CLI**（`~/.kimi/mcp.json`）、**Gemini CLI**（`~/.gemini/settings.json`）——
-后两家都是标准 `mcpServers` 形状。安装器只碰 `agent-in-chrome` 这一个键，其余内容原样保留（改前自动备份）。
+后两家都是标准 `mcpServers` 形状。安装器只碰 `stagefinch` 这一个键，其余内容原样保留（改前自动备份）。
 
 **Antigravity**（`~/.gemini/config/mcp_config.json`，官方文档 antigravity.google/docs/ide/mcp 明写的全局位置；
 IDE 和 agy CLI 共用这一份）也是标准 `mcpServers`，但它是 GUI 应用，所以走 `mcp-launcher.sh`：

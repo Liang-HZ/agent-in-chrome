@@ -6,9 +6,9 @@
 // 两个入口走同一个 run()，行为一致。
 //
 // 裸跑给的是帮助，不是 MCP server：人在终端里好奇跑一下
-// npx @liang-hz/agent-in-chrome，不该得到一个默默等 stdin 的进程。要 server 用 serve 子命令。
+// npx stagefinch，不该得到一个默默等 stdin 的进程。要 server 用 serve 子命令。
 //
-// 包名和 bin 名统一为 stagefinch（入口脚本保留 bin/agent-in-chrome.mjs 路径）；
+// 包名、bin 名与入口脚本统一为 stagefinch（bin/stagefinch.mjs）；
 // 帮助文本里出现的是**包名**，从 package.json 的 name 现读，不写死第二份。
 
 import fs from "node:fs";
@@ -19,7 +19,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const argv = process.argv.slice(2);
 const cmd = argv[0];
 
-// bin/ 只存在于 npm 包根目录（安装器不会把它摊到 ~/.agent-in-chrome/…，
+// bin/ 只存在于 npm 包根目录（安装器不会把它摊到 ~/.stagefinch/runtime/…，
 // 那边的 runtimeManifest 只有 mcp/ 下的 .mjs），所以这里读 package.json 一定读得到。
 // mcp/update-notice.mjs 就没这个条件，包名在那边是写死的常量 + 一条一致性断言。
 const PKG_JSON = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
@@ -31,7 +31,7 @@ const USAGE = `Stagefinch — 让 AI agent 操作你已经登录的那个 Chrome
 用法：npx ${PKG} <子命令>
 
 子命令：
-  install     安装：同步运行时到 ~/.agent-in-chrome、写各浏览器的 native host 清单、
+  install     安装：同步运行时到 ~/.stagefinch/runtime、写各浏览器的 native host 清单、
               注册到本机检测到的 agent（Claude Code / Claude Desktop / Cursor / Windsurf /
               Codex / Antigravity / Gemini / Trae / Qoder / WorkBuddy / ZCode / opencode /
               Kimi / DeepSeek Harness），并同步 skill 到各客户端目录。
@@ -45,7 +45,7 @@ const USAGE = `Stagefinch — 让 AI agent 操作你已经登录的那个 Chrome
                     供还没被自动收录的客户端手工（或让 agent 代劳）配进去
   update      升级本机组件：对比实际已装运行时版本与 npm 最新版，已是最新就什么都不做；
               有新版就用精确版本号拉取并运行新版的安装器。透传 --yes / --agents=… / --no-agents。
-              日常使用中同主版本更新会自动在后台预装（设 AGENT_IN_CHROME_NO_AUTO_UPDATE=1 可关）。
+              日常使用中同主版本更新会自动在后台预装（设 STAGEFINCH_NO_AUTO_UPDATE=1 可关）。
               扩展不归它管：商店版自动更新，手动加载的去 chrome://extensions 点刷新
   uninstall   卸载：移除安装写入的一切（agent 配置只摘我们自己的键，改前有备份）
   borrow-login  把指定域的登录态从你自己那个 Chrome 借给 CLI 模式的隔离实例，
@@ -82,7 +82,7 @@ if (cmd === "--version" || cmd === "-v" || cmd === "version") {
     // 用法错误（旗标/子命令不认识）统一退出码 2，与 scripts/install.mjs 一致；1 留给「跑了但有项没过」
     process.exit(2);
   } else {
-    // 退出码 = 有没有 ✗（run 自己数的）。`npx @liang-hz/agent-in-chrome check && …` 这种
+    // 退出码 = 有没有 ✗（run 自己数的）。`npx stagefinch check && …` 这种
     // 串写法只有靠它才成立；以前一律 0，自检报了一屏红也还是"成功"。
     // exitCode 而不是 process.exit()：立刻退会截断还在管道里的 stdout
     // （调用方拿输出做断言、用户 `| less` 都会少几行），赋值则让 Node 自己冲完再退。
@@ -97,7 +97,7 @@ if (cmd === "--version" || cmd === "-v" || cmd === "version") {
     }
   }
 } else if (cmd === "borrow-login") {
-  // `scripts/` 不在运行时里（安装器只把 mcp/ 下的模块摊到 ~/.agent-in-chrome/…，是扁平布局），
+  // `scripts/` 不在运行时里（安装器只把 mcp/ 下的模块摊到 ~/.stagefinch/runtime/…，是扁平布局），
   // 所以 npm / npx 装的用户没有 `node scripts/borrow-login.mjs` 可敲——这个子命令就是他们的入口。
   // 包里 `scripts/` 与 `mcp/` 的相对位置和仓库里一样，脚本对 `../mcp/cdp/browser-launch.mjs`
   // 的 import 在这里照常解析得到。

@@ -25,7 +25,7 @@ npx stagefinch check           # 已经装过没有（不改任何东西；有�
 | 要确认的 | 怎么看 | 不满足时 |
 |---|---|---|
 | 系统 | macOS / Windows / Linux | Linux 路径已写但未实测，Windows 插件模式与 CLI/headless 模式均已支持；见本文最后一节 |
-| 有没有桌面 Chrome（或 Edge / Brave / Vivaldi 等 Chromium 系） | macOS `ls -d /Applications/Google\ Chrome.app`；Windows 看 `%LOCALAPPDATA%\Google\Chrome`；Linux `which google-chrome` | 没有桌面浏览器就别装插件模式，改走 CLI 模式（`AGENT_IN_CHROME_LAUNCH=1`，见 [docs/CLI.md](../../docs/CLI.md)） |
+| 有没有桌面 Chrome（或 Edge / Brave / Vivaldi 等 Chromium 系） | macOS `ls -d /Applications/Google\ Chrome.app`；Windows 看 `%LOCALAPPDATA%\Google\Chrome`；Linux `which google-chrome` | 没有桌面浏览器就别装插件模式，改走 CLI 模式（`STAGEFINCH_LAUNCH=1`，见 [docs/CLI.md](../../docs/CLI.md)） |
 | 用户想接哪个客户端 | 直接问，或看 `check` 输出里 `detected` 的那几家 | 用户说"都装上"再全装 |
 
 `check` 已经绿了、用户只是想接一个新客户端 → 跳到第 5 步；`check` 全红或从没装过 → 第 1 步。
@@ -188,25 +188,25 @@ npx stagefinch check
 1. Chrome 在跑吗？
 2. `chrome://extensions` 里「Stagefinch」启用了吗？
 3. 点扩展图标 →「立即重连」，弹窗里会把 Chrome 给的断开原因翻译成下一步动作。**先看那句话**。
-4. host 日志：`~/.agent-in-chrome/agent-in-chrome-host.log`（Windows：`%USERPROFILE%\.agent-in-chrome\`）。
+4. host 日志：`~/.stagefinch/host.log`（Windows：`%USERPROFILE%\.stagefinch\host.log`）。
 
 ### B3. 扩展装上了，但 host 连不上（`Native host has exited` / `forbidden`）
 
 - **扩展 ID 不匹配**：native host 清单里的 `allowed_origins` 是逐个枚举的扩展 ID，不支持通配符。商店版和解压加载版的 ID **必然不同**。判据：
   ```bash
-  npx stagefinch check --print-config > /tmp/aic-config.json
-  node -p 'JSON.parse(require("fs").readFileSync("/tmp/aic-config.json","utf8")).extension.ids.join("\n")'
+  npx stagefinch check --print-config > /tmp/stagefinch-config.json
+  node -p 'JSON.parse(require("fs").readFileSync("/tmp/stagefinch-config.json","utf8")).extension.ids.join("\n")'
   ```
   把它和 `chrome://extensions` 上那个扩展显示的 ID 对一下。对不上 → `npx stagefinch@latest install`（升级到带新 ID 的版本）。
 - **清单文件不在位**：`print-config` 的 `nativeHost.manifestPaths` 给的是每个浏览器该有那份清单的绝对路径，逐个 `ls` 一下。缺了就重跑 install。
-- **macOS 上仓库放在 `~/Documents` / `~/Desktop` / `~/Downloads`**：TCC 会挡住 GUI 应用执行那里的文件，表现就是「扩展一切正常但 host 从没被拉起」。运行时本来就装在 `~/.agent-in-chrome`（不受 TCC 管），所以走 `npx` 安装的用户不会撞上；从 git 检出直接跑的把仓库挪出这三个目录。
+- **macOS 上仓库放在 `~/Documents` / `~/Desktop` / `~/Downloads`**：TCC 会挡住 GUI 应用执行那里的文件，表现就是「扩展一切正常但 host 从没被拉起」。运行时本来就装在 `~/.stagefinch/runtime`（不受 TCC 管），所以走 `npx` 安装的用户不会撞上；从 git 检出直接跑的把仓库挪出这三个目录。
 
 ### B4. Windows：注册表没登记
 
 Windows 上 Chromium 系不扫 `NativeMessagingHosts` 目录，只查注册表。
 
 ```powershell
-reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\org.liangai.agent_in_chrome" /ve
+reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\dev.stagefinch.host" /ve
 ```
 
 - 键不存在 → 重跑 install。
@@ -231,7 +231,7 @@ reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\org.liangai.agent_in
 
 - **只碰 `stagefinch` 这一个键**。用户配置文件里其它任何内容都不动——那里面常常有别人的 API key 和别的 server。
 - **改任何配置文件之前先备份**，并把备份路径告诉用户。
-- **不读、不复制、不打印用户的凭据**：token 文件（`~/.agent-in-chrome/` 下那个 0600 的）、配置里别的 server 的 API key、cookie 导出目录。排障要看配置时，只看 `stagefinch` 那一段，别把整份文件贴进对话。
+- **不读、不复制、不打印用户的凭据**：token 文件（`~/.stagefinch/token`，0600 权限）、配置里别的 server 的 API key、cookie 导出目录。排障要看配置时，只看 `stagefinch` 那一段，别把整份文件贴进对话。
 - **不擅自重启用户的客户端、不擅自退出他的 Chrome**。说清楚该怎么做，等他自己动手。要收掉某个进程时先说明理由并等他同意。
 - **不擅自卸载**。用户说"重装"时，先跑 `install`（它是幂等的，会覆盖更新）；只有他明确要卸才跑 `uninstall`。
 - **装不上就如实说**，写清楚卡在哪一层、试过什么、看到的原文是什么。别用「应该可以了」收场。
@@ -240,7 +240,7 @@ reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\org.liangai.agent_in
 
 | | macOS | Windows | Linux |
 |---|---|---|---|
-| 实测程度 | 完整实测 | 插件模式与 CLI/headless 模式（`AGENT_IN_CHROME_LAUNCH=1`）均已支持 | 路径已写，**未实测**，遇到问题如实告诉用户 |
+| 实测程度 | 完整实测 | 插件模式与 CLI/headless 模式（`STAGEFINCH_LAUNCH=1`）均已支持 | 路径已写，**未实测**，遇到问题如实告诉用户 |
 | native host 注册 | 各浏览器的 `NativeMessagingHosts/` 目录里一份清单 | **注册表** `HKCU\Software\<厂商>\...\NativeMessagingHosts\`，值指向一份共用的清单文件 | 同 macOS，目录在 `~/.config/<浏览器>/` |
 | 启动器 | `mcp-launcher.sh`（有可执行位） | `mcp-launcher.bat`；客户端配置里写成 `cmd /c <bat>`——批处理不是可执行文件，直接 spawn 会 EINVAL | 同 macOS |
 | 桥接端点 | unix socket（`0600` + 目录 `0700`） | 命名管道，第一道防线是令牌 | 同 macOS |

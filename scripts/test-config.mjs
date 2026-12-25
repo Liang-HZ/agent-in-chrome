@@ -270,8 +270,8 @@ function startServer(dir) {
   const p = spawn(process.execPath, [SERVER], {
     stdio: ["pipe", "pipe", "ignore"],
     // 配置目录跟着 socket 走（同令牌的口径），所以重定向 socket 就重定向了一切，
-    // 测试不会去碰用户真实的 ~/.agent-in-chrome
-    env: { ...process.env, AGENT_IN_CHROME_SOCK: path.join(dir, "agent-in-chrome.sock"), AGENT_IN_CHROME_TRACE: "0" },
+    // 测试不会去碰用户真实的 ~/.stagefinch
+    env: { ...process.env, STAGEFINCH_SOCK: path.join(dir, "bridge.sock"), STAGEFINCH_TRACE: "0" },
   });
   let buf = "";
   let nextId = 1;
@@ -835,7 +835,7 @@ console.log("\n\x1b[1mhost 的配置读写通道\x1b[0m");
   const child = spawn(process.execPath, [HOST], {
     stdio: ["pipe", "pipe", "ignore"],
     // 配置目录跟着 socket 走（同 token 的口径）；socket 不存在没关系，配置通道不过桥
-    env: { ...process.env, AGENT_IN_CHROME_SOCK: path.join(dir, "s.sock") },
+    env: { ...process.env, STAGEFINCH_SOCK: path.join(dir, "s.sock") },
   });
   const replies = [];
   let hbuf = Buffer.alloc(0);

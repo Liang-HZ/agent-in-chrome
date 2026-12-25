@@ -53,22 +53,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BIN, PKG, cleanVersion, fetchLatest, isNewer } from "./update-notice.mjs";
+import { readEnv } from "./env.mjs";
 
-/* 本机数据目录（~/.agent-in-chrome），支持通过 AGENT_IN_CHROME_DATA_DIR 覆盖；与 BIN 解耦以保持存量兼容 */
-export const DATA_DIR_SUBDIR = "agent-in-chrome";
+/* 本机数据目录（~/.stagefinch）与运行时子目录（runtime），支持通过 STAGEFINCH_DATA_DIR 覆盖 */
+export const DATA_DIR_NAME = ".stagefinch";
+export const RUNTIME_SUBDIR = "runtime";
 
 export function defaultDataDir(env = process.env) {
-  if (env.AGENT_IN_CHROME_DATA_DIR) return env.AGENT_IN_CHROME_DATA_DIR;
+  const override = readEnv("DATA_DIR", env);
+  if (override) return override;
   const home = env.HOME || env.USERPROFILE || os.homedir();
-  return path.join(home, `.${DATA_DIR_SUBDIR}`);
+  return path.join(home, DATA_DIR_NAME);
 }
 
-/* 读取本机运行时目录（~/.agent-in-chrome/agent-in-chrome/server.mjs）实际安装的版本号 */
-// 用户执行 `npx stagefinch@latest update` 时，npx 先拉最新包再进 bin/agent-in-chrome.mjs，
-// 此时 package.json 里已是最新版；若只读 package.json 就会误判「已是最新」而跳过旧运行时的升级。
-export function readInstalledRuntimeVersion({ dataDir = defaultDataDir() } = {}) {
+function readServerVersionFrom(file) {
   try {
-    const src = fs.readFileSync(path.join(dataDir, DATA_DIR_SUBDIR, "server.mjs"), "utf8");
+    const src = fs.readFileSync(file, "utf8");
     const m = /^const VERSION = "([^"]+)";/m.exec(src);
     return m ? cleanVersion(m[1]) : null;
   } catch {
@@ -76,10 +76,25 @@ export function readInstalledRuntimeVersion({ dataDir = defaultDataDir() } = {})
   }
 }
 
+/* 读取本机运行时目录（~/.stagefinch/runtime/server.mjs）实际安装的版本号；
+ * 未显式指定 dataDir 且尚未迁移时，顺带回看旧路径 ~/.agent-in-chrome/agent-in-chrome/server.mjs，
+ * 避免老用户跑 `npx stagefinch@latest update` 时把未迁移的旧运行时误判为「已是最新」。 */
+export function readInstalledRuntimeVersion({ dataDir, env = process.env } = {}) {
+  const explicit = dataDir !== undefined;
+  const dir = explicit ? dataDir : defaultDataDir(env);
+  const current = readServerVersionFrom(path.join(dir, RUNTIME_SUBDIR, "server.mjs"));
+  if (current) return current;
+  if (!explicit && !readEnv("DATA_DIR", env)) {
+    const home = env.HOME || env.USERPROFILE || os.homedir();
+    return readServerVersionFrom(path.join(home, ".agent-in-chrome", "agent-in-chrome", "server.mjs"));
+  }
+  return null;
+}
+
 /* 计算当前应参与版本判断的本机版本：本地 git 检出用 pkgVersion，其余优先读已装运行时版本 */
-export function resolveCurrentVersion({ pkgVersion, dataDir = defaultDataDir(), isGitCheckout = false } = {}) {
+export function resolveCurrentVersion({ pkgVersion, dataDir, env = process.env, isGitCheckout = false } = {}) {
   if (isGitCheckout) return cleanVersion(pkgVersion) || pkgVersion;
-  return readInstalledRuntimeVersion({ dataDir }) || cleanVersion(pkgVersion) || pkgVersion;
+  return readInstalledRuntimeVersion({ dataDir, env }) || cleanVersion(pkgVersion) || pkgVersion;
 }
 
 // Windows 上 npm 是 npm.cmd，spawn 不走 shell 时认的是这个名字
@@ -241,7 +256,7 @@ export async function runUpdate({
 
   const passthrough = passthroughFlags(argv);
   log(`发现新版 v${latest}（本机 v${current}），开始升级……`);
-  // 逐字打出来：升级是会动 ~/.agent-in-chrome 和各 agent 配置的操作，用户有权知道跑的是什么
+  // 逐字打出来：升级是会动 ~/.stagefinch 和各 agent 配置的操作，用户有权知道跑的是什么
   log(`  ${NPM} ${execArgs(latest, passthrough).join(" ")}`);
 
   const r = await exec({ cmd: NPM, args: execArgs(latest, passthrough) });

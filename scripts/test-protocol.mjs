@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { getToken, bridgeEndpoint, handshakeNonce, handshakeProof, timingSafeEqualStr } from "../mcp/token.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "agent-in-chrome-proto-"));
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "stagefinch-proto-"));
 const ep = bridgeEndpoint;
 
 let passed = 0;
@@ -62,16 +62,16 @@ function startServer(name, env = {}) {
   fs.mkdirSync(dir, { recursive: true });
   const sock = path.join(dir, "t.sock");
   // 令牌跟着 socket 所在目录走（见 mcp/token.mjs），所以每个 server 一份，
-  // 而且绝不会碰到用户真实的 ~/.agent-in-chrome/token
+  // 而且绝不会碰到用户真实的 ~/.stagefinch/token
   const token = getToken(dir);
   const p = spawn(process.execPath, [path.join(ROOT, "mcp", "server.mjs")], {
     env: {
       ...process.env,
-      AGENT_IN_CHROME_SOCK: sock,
-      AGENT_IN_CHROME_TRACE_DIR: path.join(dir, "traces"),
-      AGENT_IN_CHROME_SHOT_DIR: path.join(dir, "shots"),
-      AGENT_IN_CHROME_COOKIE_DIR: path.join(dir, "cookies"),
-      AGENT_IN_CHROME_SESSION_ID: `proto-${name}`,
+      STAGEFINCH_SOCK: sock,
+      STAGEFINCH_TRACE_DIR: path.join(dir, "traces"),
+      STAGEFINCH_SHOT_DIR: path.join(dir, "shots"),
+      STAGEFINCH_COOKIE_DIR: path.join(dir, "cookies"),
+      STAGEFINCH_SESSION_ID: `proto-${name}`,
       ...env,
     },
     stdio: ["pipe", "pipe", "pipe"],
@@ -358,9 +358,9 @@ console.log("\n\x1b[1m4. stdout 纯净（规范：MUST NOT write anything to std
     {
       env: {
         ...process.env,
-        AGENT_IN_CHROME_SOCK: path.join(dir, "t.sock"),
-        AGENT_IN_CHROME_TRACE_DIR: path.join(dir, "traces"),
-        AGENT_IN_CHROME_SESSION_ID: "proto-mutate",
+        STAGEFINCH_SOCK: path.join(dir, "t.sock"),
+        STAGEFINCH_TRACE_DIR: path.join(dir, "traces"),
+        STAGEFINCH_SESSION_ID: "proto-mutate",
       },
       stdio: ["pipe", "pipe", "pipe"],
     }
@@ -580,7 +580,7 @@ console.log("\n\x1b[1m6. _meta 前缀零冲突：六家客户端实样过 sidFor
 // =====================================================================
 console.log("\n\x1b[1m7. 工具 annotations（每个工具都要有，且不许自相矛盾）\x1b[0m");
 {
-  const s = startServer("anno", { AGENT_IN_CHROME_DEV: "1" });
+  const s = startServer("anno", { STAGEFINCH_DEV: "1" });
   await s.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "proto-test", version: "0" } });
   const tools = (await s.rpc("tools/list", {})).result.tools;
   const missing = tools.filter((t) => !t.annotations).map((t) => t.name);
@@ -771,7 +771,7 @@ console.log("\n\x1b[1m9. 取消真的把活停掉（不是收下就丢）\x1b[0m
     }
   };
 
-  const s = startServer("fgguard", { AGENT_IN_CHROME_FG_HELPER: helper });
+  const s = startServer("fgguard", { STAGEFINCH_FG_HELPER: helper });
   await s.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "p", version: "1" } });
   s.send({ jsonrpc: "2.0", method: "notifications/initialized" });
   // **必须挑一个真的过桥的工具**：browser_trace 是本地工具（读 trace 文件），
@@ -807,7 +807,7 @@ console.log("\n\x1b[1m9. 取消真的把活停掉（不是收下就丢）\x1b[0m
     check("收下那一帧之后桥接照常（没被当成 result、也没断线）", r2.result?.isError === false, JSON.stringify(r2).slice(0, 160));
 
     // 关掉整套的开关要真的关掉
-    const s2 = startServer("fgoff", { AGENT_IN_CHROME_FG_HELPER: helper, AGENT_IN_CHROME_NO_FG_GUARD: "1" });
+    const s2 = startServer("fgoff", { STAGEFINCH_FG_HELPER: helper, STAGEFINCH_NO_FG_GUARD: "1" });
     const log0 = lines().length;
     await s2.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "p", version: "1" } });
     s2.send({ jsonrpc: "2.0", method: "notifications/initialized" });
@@ -816,7 +816,7 @@ console.log("\n\x1b[1m9. 取消真的把活停掉（不是收下就丢）\x1b[0m
     await s2.rpc("tools/call", { name: "browser_status", arguments: {} });
     h2.c.write(JSON.stringify({ type: "foreground-restore", tabId: 7, sid: "proto-fgoff" }) + "\n");
     await sleep(500);
-    check("AGENT_IN_CHROME_NO_FG_GUARD=1：一个字都不往 helper 写", lines().length === log0, JSON.stringify(lines().slice(log0)));
+    check("STAGEFINCH_NO_FG_GUARD=1：一个字都不往 helper 写", lines().length === log0, JSON.stringify(lines().slice(log0)));
     h2.c.destroy();
     s2.p.kill();
   }
@@ -856,7 +856,7 @@ const ownCalls = (h) => h.seen.filter((m) => m.type === "call" && /^c\d+$/.test(
 // 「有新版」那一路的逻辑在 scripts/test-update.mjs 里用注入的 fetcher 测。
 console.log("\n\x1b[1m10. browser_status.update（手动查更新的口）\x1b[0m");
 {
-  const s = startServer("update-field", { AGENT_IN_CHROME_NO_UPDATE_NOTIFIER: "1" });
+  const s = startServer("update-field", { STAGEFINCH_NO_UPDATE_NOTIFIER: "1" });
   await s.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "proto-test", version: "0" } });
   s.send({ jsonrpc: "2.0", method: "notifications/initialized" });
   // status 必须真的过桥才有返回值可看（没有桥的话这一节等于什么都没断言）
@@ -921,14 +921,14 @@ console.log("\n\x1b[1m11. isNewerVersion（纯函数）\x1b[0m");
 
 console.log("\n\x1b[1m11b. 同版本 / 更旧 / 不报版本的从：一律不让位\x1b[0m");
 {
-  const A = startServer("noyield-a", { AGENT_IN_CHROME_FAKE_VERSION: "0.55.0" });
+  const A = startServer("noyield-a", { STAGEFINCH_FAKE_VERSION: "0.55.0" });
   await initClient(A);
   check("主起来了，端点在 listen", await until(() => sockUp(A.sock)));
   const h = fakeHost(A.sock, A.token, { status: () => ({ connected: true, tabs: [] }) });
   await sleep(300);
 
   // 同版本
-  const B = startServer("noyield-b", { AGENT_IN_CHROME_SOCK: A.sock, AGENT_IN_CHROME_FAKE_VERSION: "0.55.0" });
+  const B = startServer("noyield-b", { STAGEFINCH_SOCK: A.sock, STAGEFINCH_FAKE_VERSION: "0.55.0" });
   await initClient(B);
   const rb = await B.rpc("tools/call", { name: "browser_status", arguments: {} });
   check("同版本的从：调用照样通", rb.result?.isError === false, JSON.stringify(rb).slice(0, 160));
@@ -936,7 +936,7 @@ console.log("\n\x1b[1m11b. 同版本 / 更旧 / 不报版本的从：一律不�
   check("同版本不让位：主一个字的让位日志都没有", !/桥接让位/.test(A.stderrText()), A.stderrText().slice(-300));
 
   // 更旧
-  const C = startServer("noyield-c", { AGENT_IN_CHROME_SOCK: A.sock, AGENT_IN_CHROME_FAKE_VERSION: "0.54.0" });
+  const C = startServer("noyield-c", { STAGEFINCH_SOCK: A.sock, STAGEFINCH_FAKE_VERSION: "0.54.0" });
   await initClient(C);
   const rc = await C.rpc("tools/call", { name: "browser_status", arguments: {} });
   check("更旧的从：调用照样通", rc.result?.isError === false, JSON.stringify(rc).slice(0, 160));
@@ -967,7 +967,7 @@ console.log("\n\x1b[1m11b. 同版本 / 更旧 / 不报版本的从：一律不�
 
 console.log("\n\x1b[1m11c. 更新版本的从连上来：老主让位，在飞的调用不丢\x1b[0m");
 {
-  const O = startServer("yield-old", { AGENT_IN_CHROME_FAKE_VERSION: "0.55.0" });
+  const O = startServer("yield-old", { STAGEFINCH_FAKE_VERSION: "0.55.0" });
   await initClient(O);
   check("老主起来了，端点在 listen", await until(() => sockUp(O.sock)));
   // 回包拖 1.2s：让位发起的那一刻，老主手上必须真的有一条在飞的调用
@@ -978,9 +978,9 @@ console.log("\n\x1b[1m11c. 更新版本的从连上来：老主让位，在飞�
   check("让位发起前，老主手上确实有一条在飞的调用", ownCalls(h1).length === 1 && !O.frames.some((f) => f.id === 2));
 
   // 旁观的第三个会话：它没参与让位，走的是「主掉线时从会话自愈」那条现成的路
-  const P = startServer("yield-bystander", { AGENT_IN_CHROME_SOCK: O.sock, AGENT_IN_CHROME_FAKE_VERSION: "0.55.0" });
+  const P = startServer("yield-bystander", { STAGEFINCH_SOCK: O.sock, STAGEFINCH_FAKE_VERSION: "0.55.0" });
   await initClient(P);
-  const N = startServer("yield-new", { AGENT_IN_CHROME_SOCK: O.sock, AGENT_IN_CHROME_FAKE_VERSION: "0.56.0" });
+  const N = startServer("yield-new", { STAGEFINCH_SOCK: O.sock, STAGEFINCH_FAKE_VERSION: "0.56.0" });
   await initClient(N);
   check("老主认出对面更新，开始让位", await until(() => /桥接让位/.test(O.stderrText()), 5000), O.stderrText().slice(-400));
 
@@ -1102,10 +1102,10 @@ console.log("\n\x1b[1mN. host 启动竞态：扩展的 hello 不许抢跑成第�
   await until(() => sockUp(sock));
 
   const hostHome = path.join(TMP, "hostgate-home");
-  fs.mkdirSync(path.join(hostHome, ".agent-in-chrome"), { recursive: true });
-  const hostLog = path.join(hostHome, ".agent-in-chrome", "agent-in-chrome-host.log");
+  fs.mkdirSync(path.join(hostHome, ".stagefinch"), { recursive: true });
+  const hostLog = path.join(hostHome, ".stagefinch", "host.log");
   host = spawn(process.execPath, [path.join(ROOT, "native-host", "host.mjs")], {
-    env: { ...process.env, AGENT_IN_CHROME_SOCK: sock, HOME: hostHome, USERPROFILE: hostHome },
+    env: { ...process.env, STAGEFINCH_SOCK: sock, HOME: hostHome, USERPROFILE: hostHome },
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -1150,11 +1150,11 @@ console.log("\n\x1b[1m13. P0-1: peer 转发 TTL 匹配长 wait/timeoutMs\x1b[0m"
   fs.mkdirSync(dir, { recursive: true });
   const token = getToken(dir);
   const env = {
-    AGENT_IN_CHROME_SOCK: sock,
-    AGENT_IN_CHROME_TRACE_DIR: path.join(TMP, "p01-traces"),
-    AGENT_IN_CHROME_SHOT_DIR: path.join(TMP, "p01-shots"),
-    AGENT_IN_CHROME_COOKIE_DIR: path.join(TMP, "p01-cookies"),
-    AIC_TEST_FORWARD_TTL_MS: "350",
+    STAGEFINCH_SOCK: sock,
+    STAGEFINCH_TRACE_DIR: path.join(TMP, "p01-traces"),
+    STAGEFINCH_SHOT_DIR: path.join(TMP, "p01-shots"),
+    STAGEFINCH_COOKIE_DIR: path.join(TMP, "p01-cookies"),
+    STAGEFINCH_TEST_FORWARD_TTL_MS: "350",
   };
   const owner = startServer("p01-owner", env);
   await initClient(owner);
@@ -1222,10 +1222,10 @@ console.log("\n\x1b[1m14. OPT-4 & P0-1: 桥接回包捎带 page 零探针往返�
   fs.mkdirSync(traceDir, { recursive: true });
   const token = getToken(dir);
   const env = {
-    AGENT_IN_CHROME_SOCK: sock,
-    AGENT_IN_CHROME_TRACE_DIR: traceDir,
-    AGENT_IN_CHROME_SHOT_DIR: path.join(TMP, "opt4-shots"),
-    AGENT_IN_CHROME_COOKIE_DIR: path.join(TMP, "opt4-cookies"),
+    STAGEFINCH_SOCK: sock,
+    STAGEFINCH_TRACE_DIR: traceDir,
+    STAGEFINCH_SHOT_DIR: path.join(TMP, "opt4-shots"),
+    STAGEFINCH_COOKIE_DIR: path.join(TMP, "opt4-cookies"),
   };
   const owner = startServer("opt4-owner", env);
   await initClient(owner);
@@ -1352,9 +1352,9 @@ console.log("\n\x1b[1m15. A-06 / A-07 / M-04 / A-10: 参数别名归一、batch(
   fs.mkdirSync(traceDir, { recursive: true });
   const token = getToken(path.dirname(sock));
   const srv = startServer("ws5-proto", {
-    AGENT_IN_CHROME_SOCK: sock,
-    AGENT_IN_CHROME_TRACE_DIR: traceDir,
-    AGENT_IN_CHROME_FAKE_VERSION: "0.62.2",
+    STAGEFINCH_SOCK: sock,
+    STAGEFINCH_TRACE_DIR: traceDir,
+    STAGEFINCH_FAKE_VERSION: "0.62.2",
   });
   await initClient(srv);
   await until(() => fs.existsSync(sock), 4000);

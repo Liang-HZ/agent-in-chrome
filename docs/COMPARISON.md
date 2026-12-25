@@ -19,7 +19,7 @@ This document provides a factual, architecture-level comparison of **Stagefinch*
 | **Full Network Body + WebSocket + `cURL` Export** | **Yes** (`browser_network`, `browser_request_detail`, `browser_websocket`, `browser_as_curl`) | Request list only (no native WS frames or cURL export) | Network headers/body, no native cURL export | Minimal or none | Minimal |
 | **Automatic Credential & PII Redaction** | **Yes, on by default** (passwords, cards, CVVs, OTPs, cookies, JWTs masked before entering LLM context) | Opt-in (`--secrets`), off by default | Opt-in (`--redactNetworkHeaders`), headers only | **No** | **No** |
 | **Auto-Configures 19 Local AI Clients + Skills** | **Yes** (`npx stagefinch@latest install`) | Manual per-client config | Manual per-client config | Manual URL config | Manual per-client config |
-| **Headless / Server / CI Fallback Mode** | **Yes** (`AGENT_IN_CHROME_LAUNCH=1` reuses the exact same 38 tools) | Yes | Yes | No | No |
+| **Headless / Server / CI Fallback Mode** | **Yes** (`STAGEFINCH_LAUNCH=1` reuses the exact same 38 tools) | Yes | Yes | No | No |
 | **Runtime Third-Party npm Dependencies** | **0** (dependency-free Node 18+) | Heavy (`playwright` + browser binaries) | Moderate | Remote service dependency | Moderate |
 
 ---
@@ -53,8 +53,8 @@ If you need your AI agent to interact with **already signed-in web apps, interna
    Or paste this single prompt into any AI coding agent:
    `Install Stagefinch for me by following https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md`
 
-### Why is the data directory still `~/.agent-in-chrome`?
-Stagefinch was formerly named *Agent in Chrome*. To guarantee zero-breakage upgrades for existing users across 19 supported AI clients, the local data directory (`~/.agent-in-chrome`), Chrome Native Messaging host (`org.liangai.agent_in_chrome`), and Chrome Web Store extension ID (`menddiogpdbejmgoeikokenecambioml`) remain backward-compatible, while the official brand, website (`https://stagefinch.dev`), unscoped npm package (`stagefinch`), skills (`skills/stagefinch`), and MCP server key (`stagefinch`, with automatic legacy `agent-in-chrome` migration cleanup) use **Stagefinch**.
+### Where does Stagefinch store local data, and how are upgrades from *Agent in Chrome* handled?
+Fresh installations are 100% pure Stagefinch: local data and runtime live under `~/.stagefinch/` (`~/.stagefinch/runtime/`, `~/.stagefinch/cli-profile/`), the Chrome Native Messaging host is `dev.stagefinch.host`, environment variables use `STAGEFINCH_*`, and the MCP server key is `stagefinch`. Only the official Chrome Web Store extension ID (`menddiogpdbejmgoeikokenecambioml`) remains permanently fixed. For existing users upgrading from *Agent in Chrome*, `npx stagefinch@latest install` automatically migrates tokens, config, traces, screenshots, cookies, CLI profiles, MCP client configs, skill symlinks, and Native Messaging registrations without breaking active setups (and legacy `AGENT_IN_CHROME_*` env vars remain silently supported as fallbacks).
 
 ---
 

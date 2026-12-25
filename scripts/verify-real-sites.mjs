@@ -18,14 +18,15 @@
 // 才试点击，期望结果是**报错**（报错意味着什么也没发生）；万一没报错，
 // 说明遮挡检查漏了，那正是必须暴露的问题。
 //
-// 环境变量：AGENT_IN_CHROME_E2E_LAUNCHER / AGENT_IN_CHROME_SOCK（同 e2e-browser.mjs）
+// 环境变量：STAGEFINCH_E2E_LAUNCHER / STAGEFINCH_SOCK（同 e2e-browser.mjs）
 
 
 import path from "node:path";
 import os from "node:os";
 import { defaultMcpLauncher, spawnMcpLauncher } from "./launcher-spawn.mjs";
+import { readEnv } from "../mcp/env.mjs";
 
-const LAUNCHER = process.env.AGENT_IN_CHROME_E2E_LAUNCHER || defaultMcpLauncher();
+const LAUNCHER = readEnv("E2E_LAUNCHER") || defaultMcpLauncher();
 const argv = process.argv.slice(2);
 const ALLOW_CLICKS = argv.includes("--allow-clicks");
 const KEEP = argv.includes("--keep");
@@ -59,7 +60,7 @@ const SITES = [
 ];
 
 function client(sessionId) {
-  const p = spawnMcpLauncher(LAUNCHER, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, AGENT_IN_CHROME_SESSION_ID: sessionId } });
+  const p = spawnMcpLauncher(LAUNCHER, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, STAGEFINCH_SESSION_ID: sessionId } });
   let buf = "";
   const w = new Map();
   let n = 0;

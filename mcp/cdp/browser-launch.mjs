@@ -47,15 +47,18 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { scriptCmd } from "../cli-invocation.mjs";
+import { readEnv } from "../env.mjs";
 
 // 提示里那条「去收掉占用者」的命令，按用户的装法拼（git 检出敲脚本，npm 装的敲子命令）。
 const CLI_BROWSER = scriptCmd("cli-browser");
 
 const HOME = os.homedir();
 
-export const RUNTIME_DIR = path.join(HOME, ".agent-in-chrome", "agent-in-chrome");
+export const DATA_DIR = path.join(HOME, ".stagefinch");
+export const RUNTIME_DIR = path.join(DATA_DIR, "runtime");
+export const DEFAULT_PROFILE_DIR = path.join(DATA_DIR, "cli-profile");
 /*
- * CLI 模式专用 profile，可用 AGENT_IN_CHROME_PROFILE 指到别处，恒为绝对路径。
+ * CLI 模式专用 profile，可用 STAGEFINCH_PROFILE 指到别处，恒为绝对路径。
  * **不能是用户日常那个 profile**：新版 Chrome 会直接拒绝对默认 profile 开
  * `--remote-debugging-port`。代价是这个 profile 第一次跑没有任何登录态，需要的站点得
  * 在里面登一次（登完就持久留着）。
@@ -70,12 +73,12 @@ export const RUNTIME_DIR = path.join(HOME, ".agent-in-chrome", "agent-in-chrome"
  * 比对（见 aliveBrowser），`/tmp/a`、`/tmp/a/`、相对路径得先归一成同一条；
  * 它同时也是 `--user-data-dir=` 的值，绝对路径不受调用方 cwd 影响。
  */
-export const PROFILE_DIR = path.resolve(process.env.AGENT_IN_CHROME_PROFILE || path.join(RUNTIME_DIR, "cli-profile"));
+export const PROFILE_DIR = path.resolve(readEnv("PROFILE") || DEFAULT_PROFILE_DIR);
 /**
  * 浏览器记录**跟着 profile 放**，不放 RUNTIME_DIR。
  *
  * 0.26.2 之前它是 `<RUNTIME_DIR>/cli-browser.json`——不按 profile 分。于是两个各给了
- * 不同 `AGENT_IN_CHROME_PROFILE` 的实例会轮流往同一份文件里写，A 读出来的是 B 的 pid。
+ * 不同 `STAGEFINCH_PROFILE` 的实例会轮流往同一份文件里写，A 读出来的是 B 的 pid。
  * 2026-07-30 两个 agent 并排跑 CLI 模式时实测到的后果分两种：
  *
  *   ① 响的：A 拿着 B 的 pid（活着），却按**自己的** profile 去找 DevToolsActivePort
@@ -89,8 +92,10 @@ export const PROFILE_DIR = path.resolve(process.env.AGENT_IN_CHROME_PROFILE || p
  * DevToolsActivePort、SingletonLock 本来也都是按 profile 放的，记录跟它们待在一起，
  * 「一个 profile 一套状态」才是一句完整的话。
  */
-const PID_BASENAME = "aic-cli-browser.json";
+const PID_BASENAME = "stagefinch-cli-browser.json";
+const LEGACY_PID_BASENAME = "aic-cli-browser.json";
 const PID_FILE = path.join(PROFILE_DIR, PID_BASENAME);
+const LEGACY_PROFILE_PID_FILE = path.join(PROFILE_DIR, LEGACY_PID_BASENAME);
 /**
  * 0.26.2 之前那份共用记录。只为一件事留着：升级时手上正热着一个浏览器，别让它
  * 变成谁也管不着的孤儿（`--stop` 说「没有在跑的浏览器」，而它还占着 profile）。
@@ -98,23 +103,22 @@ const PID_FILE = path.join(PROFILE_DIR, PID_BASENAME);
  * 等大家手上的浏览器都轮换过一遍，这个常量和 locatePid 里那条兜底可以一起删。
  */
 const LEGACY_PID_FILE = path.join(RUNTIME_DIR, "cli-browser.json");
-const LOG_FILE = path.join(HOME, ".agent-in-chrome", "agent-in-chrome-cli.log");
+const LOG_FILE = path.join(DATA_DIR, "cli.log");
 /**
  * 浏览器自己的 stdout/stderr **跟着 profile 放**，理由同 PID_FILE：并发多实例时
  * 每个 profile 一个浏览器，十几个浏览器往同一个文件里写，排障时根本分不出哪行是谁的。
- * （0.39.0 之前在 ~/.agent-in-chrome/agent-in-chrome-cli-browser.log，所有实例共用。）
  */
-const BROWSER_LOG = path.join(PROFILE_DIR, "aic-cli-browser.log");
+const BROWSER_LOG = path.join(PROFILE_DIR, "stagefinch-cli-browser.log");
 
 export const LAUNCH_MODE = ["1", "true", "yes", "on"].includes(
-  String(process.env.AGENT_IN_CHROME_LAUNCH || "").toLowerCase()
+  String(readEnv("LAUNCH") || "").toLowerCase()
 );
 export const HEADLESS = !["0", "false", "no", "off"].includes(
-  String(process.env.AGENT_IN_CHROME_HEADLESS ?? "1").toLowerCase()
+  String(readEnv("HEADLESS") ?? "1").toLowerCase()
 );
-/* 退出时不收浏览器，留给下一次调用热启动（AGENT_IN_CHROME_KEEP=1） */
+/* 退出时不收浏览器，留给下一次调用热启动（STAGEFINCH_KEEP=1） */
 export const KEEP_BROWSER = ["1", "true", "yes", "on"].includes(
-  String(process.env.AGENT_IN_CHROME_KEEP || "").toLowerCase()
+  String(readEnv("KEEP") || "").toLowerCase()
 );
 
 /*
@@ -150,7 +154,7 @@ export const KEEP_BROWSER = ["1", "true", "yes", "on"].includes(
  *
  * 想显式压过这个判断（比如调试）：`AGENT_IN_CHROME_CDP_TRANSPORT=pipe|port`。
  */
-const TRANSPORT_ENV = String(process.env.AGENT_IN_CHROME_CDP_TRANSPORT || "").toLowerCase();
+const TRANSPORT_ENV = String(readEnv("CDP_TRANSPORT") || "").toLowerCase();
 export const USE_PIPE = TRANSPORT_ENV === "pipe" ? true : TRANSPORT_ENV === "port" ? false : !KEEP_BROWSER;
 
 // ------------------------------------------------- 启动预算，以及等它的宽限
@@ -260,9 +264,9 @@ function firstExisting(cands) {
  * 自己的目录名（Chrome Beta / Chrome SxS / Chrome Dev），Canary 只发每用户安装。
  */
 export function findBrowser() {
-  const explicit = process.env.AGENT_IN_CHROME_BIN;
+  const explicit = readEnv("BIN");
   if (explicit) {
-    if (!fs.existsSync(explicit)) throw new Error(`AGENT_IN_CHROME_BIN 指的文件不存在：${explicit}`);
+    if (!fs.existsSync(explicit)) throw new Error(`STAGEFINCH_BIN 指的文件不存在：${explicit}`);
     return { bin: explicit, kind: "指定", stable: true };
   }
 
@@ -328,9 +332,9 @@ export function findBrowser() {
       (mac
         ? "  macOS：装 Google Chrome 到 /Applications 即可\n"
         : win
-          ? "  Windows：装 Google Chrome（默认装到 Program Files 即可），或用 AGENT_IN_CHROME_BIN 指路径\n"
-          : "  Linux：apt install google-chrome-stable，或用 AGENT_IN_CHROME_BIN 指路径\n") +
-      "也可以用 AGENT_IN_CHROME_BIN 指定任意 Chromium 系二进制。"
+          ? "  Windows：装 Google Chrome（默认装到 Program Files 即可），或用 STAGEFINCH_BIN 指路径\n"
+          : "  Linux：apt install google-chrome-stable，或用 STAGEFINCH_BIN 指路径\n") +
+      "也可以用 STAGEFINCH_BIN 指定任意 Chromium 系二进制。"
   );
 }
 
@@ -437,7 +441,8 @@ function headedUserAgent(bin) {
  * 一律走不到那里；临时 profile 用完即删，pidfile 也跟着没了，于是那个浏览器
  * **永远不会有人再来回收**。所以标记必须写在浏览器进程自己身上——不依赖任何文件。
  */
-export const OWNER_FLAG = "--aic-owner";
+export const OWNER_FLAG = "--stagefinch-owner";
+const LEGACY_OWNER_FLAG = "--aic-owner";
 
 /**
  * 从进程的命令行里读出它的 `--user-data-dir`，读不到给 null。
@@ -506,7 +511,8 @@ const dirEq = (a, b) =>
  *        杀不杀由认领逻辑（adoptRunning / stopBrowser）说了算，不该在扫孤儿时顺手带走
  */
 export function orphansFrom(procs, isAlive, { readRecord = null, excludeProfile = null } = {}) {
-  const re = new RegExp(`(?:^|\\s)${OWNER_FLAG.replace(/[-]/g, "\\-")}=(\\d+)(?:\\s|$)`);
+  const flags = [OWNER_FLAG, LEGACY_OWNER_FLAG].map((f) => f.replace(/[-]/g, "\\-")).join("|");
+  const re = new RegExp(`(?:^|\\s)(?:${flags})=(\\d+)(?:\\s|$)`);
   const out = [];
   for (const p of procs || []) {
     const cmd = String(p?.cmd || "");
@@ -545,7 +551,7 @@ export function psSnapshot() {
     //   · Out-File -Encoding utf8 + 剥 BOM，中文路径的命令行原样带得回来。
     // 实测一次 ~400ms（大头是 powershell.exe 自己起来），调用方（ensureBrowser 的
     // 扫孤儿 + 认领）一次冷启动只拉一拍，付得起。
-    const tmp = path.join(os.tmpdir(), `aic-ps-${process.pid}-${Math.random().toString(36).slice(2)}.txt`);
+    const tmp = path.join(os.tmpdir(), `sf-ps-${process.pid}-${Math.random().toString(36).slice(2)}.txt`);
     const ps = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const script =
       `$ProgressPreference = 'SilentlyContinue'\n` +
@@ -622,9 +628,9 @@ function pidIsZombie(pid) {
   }
 }
 
-/* 给 orphansFrom 的账本读取器：<profile>/aic-cli-browser.json，读不到就是没账 */
+/* 给 orphansFrom 的账本读取器：<profile>/stagefinch-cli-browser.json（兼容旧名 aic-cli-browser.json） */
 export function readProfileRecord(profileDir) {
-  return readJson(path.join(profileDir, PID_BASENAME));
+  return readJson(path.join(profileDir, PID_BASENAME)) || readJson(path.join(profileDir, LEGACY_PID_BASENAME));
 }
 
 /**
@@ -860,7 +866,7 @@ export function browserArgs({ headless = HEADLESS, port = 0, bin = null, pipe = 
     // 改了这个 profile 里已存的登录态就解不开了，等于把人全登出。
     "--use-mock-keychain",
     "--password-store=basic",
-    `--window-size=${process.env.AGENT_IN_CHROME_WINDOW || "1280,800"}`,
+    `--window-size=${readEnv("WINDOW") || "1280,800"}`,
     // navigator.webdriver 必须是 false。
     //
     // 实测（2026-07-30，Chrome 150）：只开 --remote-debugging-port 时，命令行开的
@@ -908,7 +914,7 @@ export function browserArgs({ headless = HEADLESS, port = 0, bin = null, pipe = 
     // HTTP / 代码缓存本身是有用的（它让浏览快），但默认上限由磁盘余量算出来，
     // 能涨到几百 MB —— 老 profile 里 Default/Cache + Code Cache 就是 114MB。
     // 封一个够用的顶：缓存仍然生效，只是不再无边界。
-    `--disk-cache-size=${Number(process.env.AGENT_IN_CHROME_DISK_CACHE || 134_217_728)}`,
+    `--disk-cache-size=${Number(readEnv("DISK_CACHE") || 134_217_728)}`,
     // ------------------------------------------------------------------
     // 认领标记：这个浏览器是**我们**起的，起它的是哪个进程。
     // Chrome 会忽略不认识的开关，页面也读不到命令行——它只在本机的 ps 里可见。
@@ -922,7 +928,8 @@ export function browserArgs({ headless = HEADLESS, port = 0, bin = null, pipe = 
     const ua = bin ? headedUserAgent(bin) : null;
     if (ua) args.push(`--user-agent=${ua}`);
   }
-  if (process.env.AGENT_IN_CHROME_ARGS) args.push(...process.env.AGENT_IN_CHROME_ARGS.split(" ").filter(Boolean));
+  const extraArgs = readEnv("ARGS");
+  if (extraArgs) args.push(...extraArgs.split(" ").filter(Boolean));
   // 刻意**不加** --enable-automation：它会让 navigator.webdriver 变成 true，
   // 等于自己举手说「我是自动化」。实测只开 --remote-debugging-port 时 webdriver=false。
   //
@@ -1035,6 +1042,8 @@ function readJson(file) {
 function locatePid() {
   const rec = readJson(PID_FILE);
   if (rec?.pid) return [PID_FILE, rec];
+  const legacyProf = readJson(LEGACY_PROFILE_PID_FILE);
+  if (legacyProf?.pid) return [LEGACY_PROFILE_PID_FILE, legacyProf];
   const legacy = readJson(LEGACY_PID_FILE);
   if (legacy?.pid && legacy.profileDir === PROFILE_DIR) return [LEGACY_PID_FILE, legacy];
   return [PID_FILE, null];
@@ -1090,6 +1099,9 @@ function dropLegacyIfOurs() {
 function clearPid() {
   try {
     fs.unlinkSync(PID_FILE);
+  } catch {}
+  try {
+    fs.unlinkSync(LEGACY_PROFILE_PID_FILE);
   } catch {}
   dropLegacyIfOurs();
 }
@@ -1305,8 +1317,8 @@ async function adoptRunning({ headless, procs = null }) {
           : `没有 ${ACTIVE_PORT_FILE()}——它大概是没开 --remote-debugging-port 起来的。\n`) +
         "Chrome 一个 profile 只准一个实例同时跑（换 --profile-directory 也绕不过去），\n" +
         "所以现在既认领不了它、也不能另起一个。两条路：\n" +
-        "  ① 给这个实例换一份自己的 profile：AGENT_IN_CHROME_PROFILE=<另一个目录>\n" +
-        `  ② 先收掉占用者：${CLI_BROWSER} --stop（带上同一个 AGENT_IN_CHROME_PROFILE）。\n` +
+        "  ① 给这个实例换一份自己的 profile：STAGEFINCH_PROFILE=<另一个目录>\n" +
+        `  ② 先收掉占用者：${CLI_BROWSER} --stop（带上同一个 STAGEFINCH_PROFILE）。\n` +
         `     它要是说「没有在跑的浏览器」，说明 pid=${owner} 不是我们起的（比如你自己开的\n` +
         "     Chrome 指到了同一个目录），得你自己去收。\n" +
         "（多个 MCP 会话共用一个浏览器不需要这么做——它们靠 socket 主从共用同一个实例。）"
@@ -1357,11 +1369,11 @@ async function adoptRunning({ headless, procs = null }) {
 //
 // 锁只护 spawn 这一小段（正常 1~2s，上限 waitForEndpoint 的 30s），不护运行期。
 
-const SPAWN_LOCK_DIR = () => path.join(PROFILE_DIR, "aic-cli-spawn.lock");
+const SPAWN_LOCK_DIR = () => path.join(PROFILE_DIR, "stagefinch-cli-spawn.lock");
 /** 锁超过这个年纪当过期抢掉：冷启动全程上限 30s（waitForEndpoint），60s 只可能是尸体 */
 const SPAWN_LOCK_STALE_MS = 60_000;
 /** 等别人把浏览器起起来的总预算。可被测试调小（正常路径谁也等不到这么久）。 */
-const SPAWN_WAIT_MS = Number(process.env.AGENT_IN_CHROME_SPAWN_WAIT_MS || 45_000);
+const SPAWN_WAIT_MS = Number(readEnv("SPAWN_WAIT_MS") || 45_000);
 
 function acquireSpawnLock() {
   const dir = SPAWN_LOCK_DIR();
@@ -1472,8 +1484,8 @@ export async function ensureBrowser({ headless = HEADLESS } = {}) {
       throw new Error(
         `这个 profile 上另一个进程正在起浏览器，而管道模式下它的浏览器只有它自己用得了。\n` +
           `同一个 profile 不能同时跑两个实例（Chrome 的 ProcessSingleton 不允许）。两条路：\n` +
-          `  ① 给这个实例换一个 profile：AGENT_IN_CHROME_PROFILE=…\n` +
-          `  ② 确实要多个进程共用一个浏览器：AGENT_IN_CHROME_KEEP=1（改走可被收养的端口模式，\n` +
+          `  ① 给这个实例换一个 profile：STAGEFINCH_PROFILE=…\n` +
+          `  ② 确实要多个进程共用一个浏览器：STAGEFINCH_KEEP=1（改走可被收养的端口模式，\n` +
           `     代价是那个端口没有访问控制，见 docs/CLI.md）`
       );
     }
@@ -1491,9 +1503,9 @@ export async function ensureBrowser({ headless = HEADLESS } = {}) {
           `这个 profile 已经被另一个浏览器实例占着（pid=${holder}）：${PROFILE_DIR}\n` +
             `而当前是管道传输，它的 CDP 只有起它的那个进程用得上——认领不了，也不能另起一个\n` +
             `（Chrome 一个 user-data-dir 只准一个实例，换 --profile-directory 也绕不过去）。三条路：\n` +
-            `  ① 先收掉占用者：${CLI_BROWSER} --stop（带上同一个 AGENT_IN_CHROME_PROFILE）\n` +
-            `  ② 给这个实例换一份自己的 profile：AGENT_IN_CHROME_PROFILE=<另一个目录>\n` +
-            `  ③ 确实要多个进程共用一个浏览器：AGENT_IN_CHROME_KEEP=1（改走可被收养的端口模式，\n` +
+            `  ① 先收掉占用者：${CLI_BROWSER} --stop（带上同一个 STAGEFINCH_PROFILE）\n` +
+            `  ② 给这个实例换一份自己的 profile：STAGEFINCH_PROFILE=<另一个目录>\n` +
+            `  ③ 确实要多个进程共用一个浏览器：STAGEFINCH_KEEP=1（改走可被收养的端口模式，\n` +
             `     代价是那个端口没有访问控制，见 docs/CLI.md）`
         );
       return await coldStart({ headless });
@@ -1711,7 +1723,7 @@ async function coldStart({ headless }) {
   if (!stable)
     log(
       `注意：用的是 ${kind}，不是正式版 Chrome —— 指纹和真实用户有可见差距` +
-        "（版本、userAgentData.brands）。要紧的话装个 Chrome 或用 AGENT_IN_CHROME_BIN 指过去。"
+        "（版本、userAgentData.brands）。要紧的话装个 Chrome 或用 STAGEFINCH_BIN 指过去。"
     );
   return { ...rec, adopted: false };
 }
@@ -1884,7 +1896,7 @@ export async function stopBrowserGracefully({ timeoutMs = 10_000, force = true }
     fallbackReason = expected
       ? `这个浏览器是管道传输起的（绑在起它的进程上，不开调试端口），没有别的进程连得上的端点，` +
         `只能用信号收——不是出了错。要让 --stop 走 CDP Browser.close（刚落地的持久 cookie 才刷得下去），` +
-        `用 AGENT_IN_CHROME_KEEP=1 起（改走端口模式，见 docs/CLI.md）。`
+        `用 STAGEFINCH_KEEP=1 起（改走端口模式，见 docs/CLI.md）。`
       : `记录说它是 ${rec.transport} 传输，却读不到 ${ACTIVE_PORT_FILE()}——端口文件多半被删了或 profile 被搬过。` +
         `只能退回信号收，刚落地的持久 cookie 可能没刷下去。`;
   } else {

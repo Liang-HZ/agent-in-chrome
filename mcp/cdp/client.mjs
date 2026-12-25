@@ -77,8 +77,8 @@ class WsTransport {
       return Promise.reject(
         new CdpError(
           `这条 CDP 通道要 Node 的全局 WebSocket，${process.version} 没有（Node 22+ 才有；` +
-            `本机装的 Node 太老）。两条出路：升级到 Node 22+，或去掉 AGENT_IN_CHROME_KEEP=1 / ` +
-            `AGENT_IN_CHROME_CDP_TRANSPORT=port —— 默认的管道通道在老 Node 上照常能跑，` +
+            `本机装的 Node 太老）。两条出路：升级到 Node 22+，或去掉 STAGEFINCH_KEEP=1 / ` +
+            `STAGEFINCH_CDP_TRANSPORT=port —— 默认的管道通道在老 Node 上照常能跑，` +
             `代价只是每次会话都要冷启一次浏览器。`
         )
       );

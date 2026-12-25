@@ -880,7 +880,7 @@ function heavyPage(n, depth) {
 
 const PAGE = `<!doctype html>
 <meta charset="utf-8">
-<title>agent-in-chrome 测试台</title>
+<title>Stagefinch 测试台</title>
 <style>
   body { font: 15px/1.6 -apple-system, "PingFang SC", sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; }
   button { font: inherit; padding: 6px 12px; margin: 4px 6px 4px 0; }

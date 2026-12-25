@@ -87,6 +87,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { scriptCmd, checkCmd, reinstallCmd } from "../mcp/cli-invocation.mjs";
+import { readEnv } from "../mcp/env.mjs";
 import { launcherNeedsShell, cmdq } from "./launcher-spawn.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -99,8 +100,9 @@ const CLI_BROWSER = scriptCmd("cli-browser");
 // 纯函数区 —— scripts/test-borrow.mjs 直接 import 这一段，不需要浏览器
 // ===========================================================================
 
-/** 账本文件名。跟着 profile 放，和 aic-cli-browser.json 同一个口径：一个 profile 一套状态 */
-export const LEDGER_BASENAME = "aic-borrowed-cookies.json";
+/** 账本文件名。跟着 profile 放，和 stagefinch-cli-browser.json 同一个口径：一个 profile 一套状态 */
+export const LEDGER_BASENAME = "stagefinch-borrowed-cookies.json";
+const LEGACY_LEDGER_BASENAME = "aic-borrowed-cookies.json";
 
 /* 账本硬上限：正常路径永远够不着，它兜的是「浏览器长期连不上、按存在性清不掉」那种 */
 export const LEDGER_MAX_BATCHES = 50;
@@ -488,9 +490,9 @@ export function formatBorrowReport({ domains, sent, diff, importReported, pinned
   if (browser)
     L.push(
       `\n隔离实例还开着：pid=${browser.pid} ${browser.version || ""}（特意留着，会话 cookie 在它内存里）。` +
-        `\n  用它：AGENT_IN_CHROME_LAUNCH=1 AGENT_IN_CHROME_PROFILE=${profileDir} 起 MCP server，会自动认领这个浏览器` +
+        `\n  用它：STAGEFINCH_LAUNCH=1 STAGEFINCH_PROFILE=${profileDir} 起 MCP server，会自动认领这个浏览器` +
         `\n  还回去：${SELF} --release --profile ${profileDir}` +
-        `\n  收掉它：AGENT_IN_CHROME_PROFILE=${profileDir} ${CLI_BROWSER} --stop`
+        `\n  收掉它：STAGEFINCH_PROFILE=${profileDir} ${CLI_BROWSER} --stop`
     );
   return L;
 }
@@ -513,8 +515,8 @@ const HELP = `把指定域的登录态从你自己那个 Chrome 借给隔离实�
 
 参数
   --domains a.com,b.com   要借（或要还）的域，含子域。前导点/大小写/端口/整条 URL 都会自动处理
-  --profile <目录>        隔离实例的 profile，默认 $AGENT_IN_CHROME_PROFILE 或
-                          ~/.agent-in-chrome/agent-in-chrome/cli-profile
+  --profile <目录>        隔离实例的 profile，默认 $STAGEFINCH_PROFILE 或
+                          ~/.stagefinch/cli-profile
   --from-profile <目录>   从**另一个隔离 profile**借，而不是从你自己那个 Chrome 借。
                           用途：把一个长期登录着的隔离 profile 借给一次性的任务 profile
   --keep-file             留下落盘的 cookie 文件（排查用）。默认用完即删——那份文件是
@@ -534,9 +536,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** 扩展侧那份 server：见头注释「两端各自 spawn 哪一份」 */
 function bridgeServerCmd() {
-  const override = process.env.AGENT_IN_CHROME_BORROW_SERVER;
+  const override = readEnv("BORROW_SERVER");
   if (override) return override.endsWith(".mjs") ? [process.execPath, [override]] : [override, []];
-  const installed = path.join(os.homedir(), ".agent-in-chrome", "agent-in-chrome", process.platform === "win32" ? "mcp-launcher.bat" : "mcp-launcher.sh");
+  const installed = path.join(os.homedir(), ".stagefinch", "runtime", process.platform === "win32" ? "mcp-launcher.bat" : "mcp-launcher.sh");
   if (fs.existsSync(installed)) return [installed, []];
   return [process.execPath, [path.join(ROOT, "mcp", "server.mjs")]];
 }
@@ -649,12 +651,13 @@ function ledgerPath(profileDir) {
   return path.join(profileDir, LEDGER_BASENAME);
 }
 function readLedger(profileDir) {
-  try {
-    const j = JSON.parse(fs.readFileSync(ledgerPath(profileDir), "utf8"));
-    return j && Array.isArray(j.batches) ? j : emptyLedger();
-  } catch {
-    return emptyLedger();
+  for (const file of [ledgerPath(profileDir), path.join(profileDir, LEGACY_LEDGER_BASENAME)]) {
+    try {
+      const j = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (j && Array.isArray(j.batches)) return j;
+    } catch {}
   }
+  return emptyLedger();
 }
 function writeLedger(profileDir, ledger) {
   const abs = ledgerPath(profileDir);
@@ -700,11 +703,11 @@ async function openIsolated(launch, { headless, label }) {
   const info = await launch.ensureBrowser({ headless });
   const cli = mcpClient(process.execPath, [path.join(ROOT, "mcp", "server.mjs")], {
     ...process.env,
-    AGENT_IN_CHROME_LAUNCH: "1",
-    AGENT_IN_CHROME_KEEP: "1",
-    AGENT_IN_CHROME_PROFILE: launch.PROFILE_DIR,
-    AGENT_IN_CHROME_HEADLESS: headless ? "1" : "0",
-    AGENT_IN_CHROME_SESSION_ID: `borrow-login-cdp-${process.pid}`,
+    STAGEFINCH_LAUNCH: "1",
+    STAGEFINCH_KEEP: "1",
+    STAGEFINCH_PROFILE: launch.PROFILE_DIR,
+    STAGEFINCH_HEADLESS: headless ? "1" : "0",
+    STAGEFINCH_SESSION_ID: `borrow-login-cdp-${process.pid}`,
   }, "隔离实例");
   const server = await cli.init();
   const names = await cli.tools();
@@ -757,16 +760,19 @@ async function exportFrom(domains, outFile, fromProfile) {
   const [cmd, args] = cdpSource ? [process.execPath, [path.join(ROOT, "mcp", "server.mjs")]] : bridgeServerCmd();
   step(`① 从${cdpSource ? `隔离 profile ${fromProfile}` : "你自己那个 Chrome"} 导出（${domains.join("、")}）`);
   console.log(`  用的 server：${cmd}${args.length ? " " + args.join(" ") : ""}`);
-  const env = { ...process.env, AGENT_IN_CHROME_SESSION_ID: `borrow-login-src-${process.pid}` };
+  const env = { ...process.env, STAGEFINCH_SESSION_ID: `borrow-login-src-${process.pid}` };
   if (cdpSource) {
     // KEEP=1 的理由和目标侧一样：源头浏览器要能被别的进程认领、也要活过本脚本
     // ——借一次不该把人家的源头实例收掉。
-    env.AGENT_IN_CHROME_LAUNCH = "1";
-    env.AGENT_IN_CHROME_KEEP = "1";
-    env.AGENT_IN_CHROME_PROFILE = path.resolve(fromProfile);
-    env.AGENT_IN_CHROME_HEADLESS = env.AGENT_IN_CHROME_HEADLESS ?? "1";
+    env.STAGEFINCH_LAUNCH = "1";
+    env.STAGEFINCH_KEEP = "1";
+    env.STAGEFINCH_PROFILE = path.resolve(fromProfile);
+    env.STAGEFINCH_HEADLESS = readEnv("HEADLESS", env) ?? "1";
   } else {
-    // 扩展模式：这三个一律不能带过去，带了就变成自启浏览器，导出的是个空 profile
+    // 扩展模式：这三个一律不能带过去（新旧前缀一并清），带了就变成自启浏览器，导出的是个空 profile
+    delete env.STAGEFINCH_LAUNCH;
+    delete env.STAGEFINCH_PROFILE;
+    delete env.STAGEFINCH_KEEP;
     delete env.AGENT_IN_CHROME_LAUNCH;
     delete env.AGENT_IN_CHROME_PROFILE;
     delete env.AGENT_IN_CHROME_KEEP;
@@ -850,7 +856,7 @@ function bridgeDownError(lastErr, stderr) {
       "stderr 里是**桥接认证失败**：这条 socket 已经被另一个版本的 server 当主占着，\n" +
       "两边的握手协议对不上（0.48 把它换成了质询-应答，0.47 的主认不出）。\n" +
       `  · 把运行时同步到当前版本：${reinstallCmd()}，然后重启所有 agent 会话\n` +
-      "  · 或者用和主同版本的 server：AGENT_IN_CHROME_BORROW_SERVER=<那份 server.mjs 或 launcher>";
+      "  · 或者用和主同版本的 server：STAGEFINCH_BORROW_SERVER=<那份 server.mjs 或 launcher>";
   return new Error(`连不上你的 Chrome（最后一次报的是：${lastErr}）。\n\n${hint}\n\nserver stderr 末尾：\n${tail}`);
 }
 
@@ -882,8 +888,8 @@ async function main(argv) {
   // 别的进程连不上（实测），而这条流程里浏览器必须能被我们 spawn 的那个 MCP server
   // 认领、而且要活过本脚本——会话 cookie 就在它内存里。代价是那个端口没有访问控制
   // （见 browser-launch.mjs 里 USE_PIPE 那段），这是这条路本来就有的取舍。
-  if (args.profile) process.env.AGENT_IN_CHROME_PROFILE = path.resolve(args.profile);
-  process.env.AGENT_IN_CHROME_KEEP = "1";
+  if (args.profile) process.env.STAGEFINCH_PROFILE = path.resolve(args.profile);
+  process.env.STAGEFINCH_KEEP = "1";
   const launch = await import("../mcp/cdp/browser-launch.mjs");
   const PROFILE = launch.PROFILE_DIR;
   const headless = !args.headed;
@@ -950,7 +956,7 @@ async function doStatus(launch, PROFILE) {
 
 async function doBorrow(launch, PROFILE, args, headless) {
   const cookieOut = path.join(
-    process.env.AGENT_IN_CHROME_COOKIE_DIR || path.join(os.homedir(), ".agent-in-chrome", "cookies"),
+    readEnv("COOKIE_DIR") || path.join(os.homedir(), ".stagefinch", "cookies"),
     // 落在 cookie 目录里是有讲究的：cookies_import 的 inFile 白名单认的就是这个目录
     // （见 mcp/server.mjs 的 isOurCookieFile），落到别处会被那道闸拒掉。
     `borrow-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}.json`

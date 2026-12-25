@@ -200,7 +200,7 @@
   .switch input:checked + .track::after { transform: translateX(14px); }
   .switch input:focus-visible + .track { outline: 2px solid var(--ring); outline-offset: 2px; }
 
-  /* ---- 偏好：工具档位（真源 ~/.agent-in-chrome/config.json，这里是它的面板） ---- */
+  /* ---- 偏好：工具档位（真源 ~/.stagefinch/config.json，这里是它的面板） ---- */
   .tiers { display: block; }
   .tiers label { display: flex; align-items: flex-start; gap: 9px; padding: 11px 12px; cursor: pointer; }
   .tiers label + label { border-top: 1px solid var(--bd2); }
@@ -340,7 +340,7 @@
       </div>
     </div>
     <span id="cfghint"></span>
-    <div class="drag-hint">写入 <code class="path">~/.agent-in-chrome/config.json</code>，即时生效。</div>
+    <div class="drag-hint">写入 <code class="path">~/.stagefinch/config.json</code>，即时生效。</div>
 
     <!-- 凭据借出：cookie 导出的按域授权。默认拒绝，名单只能从这里进（见 sw.js 的
          cookieLoanGate）。有待授权时 #cgask 才出现，平时这一块只剩已授权列表 -->

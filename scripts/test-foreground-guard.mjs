@@ -19,7 +19,7 @@ import { compareInstalledMcp, listMjs, provenanceReport, versionOf } from "./lau
 const SELF = fileURLToPath(import.meta.url);
 
 // ---------------------------------------------------------------- 假 helper
-// `node test-foreground-guard.mjs --fake-helper` 就是它。行协议和 aic-fg 一致。
+// `node test-foreground-guard.mjs --fake-helper` 就是它。行协议和 stagefinch-fg 一致。
 if (process.argv.includes("--fake-helper")) {
   process.stdout.write(JSON.stringify({ t: "ready", ms: Date.now(), front: "com.fake.Editor" }) + "\n");
   let armedUntil = 0;
@@ -127,7 +127,7 @@ async function main() {
     });
     g2.arm();
     g2.confirm();
-    check("AGENT_IN_CHROME_NO_FG_GUARD 关掉后同样零 spawn", spawned === 0);
+    check("STAGEFINCH_NO_FG_GUARD 关掉后同样零 spawn", spawned === 0);
   }
 
   section("2. 惰性：没 arm 过就不起 helper");
@@ -327,21 +327,21 @@ async function main() {
   section("13. helper 候选路径：装完那份和仓库那份都在名单里");
   {
     const c = helperCandidates("/opt/rt");
-    check("含运行时目录那份", c.includes(path.join("/opt/rt", "mac-foreground", "aic-fg")), JSON.stringify(c));
+    check("含运行时目录那份", c.includes(path.join("/opt/rt", "mac-foreground", "stagefinch-fg")), JSON.stringify(c));
     check(
       "含仓库检出那份",
-      c.includes(path.join("/opt/rt", "..", "native-host", "mac-foreground", "aic-fg")),
+      c.includes(path.join("/opt/rt", "..", "native-host", "mac-foreground", "stagefinch-fg")),
       JSON.stringify(c)
     );
   }
 
   section("14. 真 helper（macOS 上编出来了才跑）：ready 帧说得出话");
   {
-    const repoBin = path.join(path.dirname(SELF), "..", "native-host", "mac-foreground", "aic-fg");
+    const repoBin = path.join(path.dirname(SELF), "..", "native-host", "mac-foreground", "stagefinch-fg");
     if (process.platform !== "darwin" || !fs.existsSync(repoBin)) {
       // 这不是「跳过一条该测的」：这台机器上根本没有这个二进制（非 macOS，或没装
       // Xcode CLT）。它的缺席本身由第 9~11 节的兜底路径覆盖着。
-      console.log(`  \x1b[90m·\x1b[0m 本机没有编好的 aic-fg（${process.platform}），这一节不适用——兜底路径已由第 9~11 节覆盖`);
+      console.log(`  \x1b[90m·\x1b[0m 本机没有编好的 stagefinch-fg（${process.platform}），这一节不适用——兜底路径已由第 9~11 节覆盖`);
     } else {
       const g = createForegroundGuard({ platform: "darwin", base: path.join(path.dirname(SELF), "..", "mcp") });
       g.arm();
@@ -381,7 +381,7 @@ async function main() {
     fs.writeFileSync(path.join(ws, "cdp", "client.mjs"), "export const a = 2;\n");
     r = provenanceReport({ launcher: "L", custom: false, workspaceMcpDir: ws, runtimeDir: rt });
     check("内容不同 → 致命", !!r.fatal && r.fatal.includes("cdp/client.mjs（内容不同）"), JSON.stringify(r));
-    check("致命文案里写了怎么办", r.fatal.includes("scripts/install.mjs") && r.fatal.includes("AGENT_IN_CHROME_E2E_LAUNCHER"), r.fatal);
+    check("致命文案里写了怎么办", r.fatal.includes("scripts/install.mjs") && r.fatal.includes("STAGEFINCH_E2E_LAUNCHER"), r.fatal);
 
     fs.writeFileSync(path.join(ws, "cdp", "client.mjs"), "export const a = 1;\n");
     fs.writeFileSync(path.join(ws, "brand-new.mjs"), "export const b = 1;\n");

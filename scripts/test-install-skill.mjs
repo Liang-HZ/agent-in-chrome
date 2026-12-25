@@ -12,7 +12,7 @@
 //      判据是运行时目录的前后快照，不是读代码。
 //   3. **skill 里写的每条命令都真的存在。** skill 是**文档**，而文档漂移不会报错：
 //      旗标改了名，skill 里那条命令就变成了「agent 照着敲、然后失败」。所以
-//      逐条去 bin/agent-in-chrome.mjs 和 scripts/install.mjs 里核对。
+//      逐条去 bin/stagefinch.mjs 和 scripts/install.mjs 里核对。
 //
 //   node scripts/test-install-skill.mjs
 
@@ -27,7 +27,7 @@ import { buildAgents } from "./agents.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const INSTALLER = path.join(ROOT, "scripts", "install.mjs");
-const BIN = path.join(ROOT, "bin", "agent-in-chrome.mjs");
+const BIN = path.join(ROOT, "bin", "stagefinch.mjs");
 const SKILL_DIR = path.join(ROOT, "skills", "install-stagefinch");
 const SKILL = path.join(SKILL_DIR, "SKILL.md");
 const COMMAND = path.join(ROOT, "commands", "install-stagefinch.md");
@@ -42,9 +42,9 @@ const COMMAND = path.join(ROOT, "commands", "install-stagefinch.md");
  * 不是「这台机器上装了 Chrome」。
  *
  * 所以造一个只有一个 Chrome 配置目录的假 HOME：断言从此在任何机器上结果相同，
- * 而且顺带保证这支测试不会去动用户真实的 `~/.agent-in-chrome`。
+ * 而且顺带保证这支测试不会去动用户真实的 `~/.stagefinch`。
  */
-const FAKE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "aic-skill-home-"));
+const FAKE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "sf-skill-home-"));
 fs.mkdirSync(
   process.platform === "darwin"
     ? path.join(FAKE_HOME, "Library", "Application Support", "Google", "Chrome")
@@ -55,7 +55,7 @@ fs.mkdirSync(
 );
 process.on("exit", () => fs.rmSync(FAKE_HOME, { recursive: true, force: true }));
 
-const RUNTIME_DIR = path.join(FAKE_HOME, ".agent-in-chrome", "agent-in-chrome");
+const RUNTIME_DIR = path.join(FAKE_HOME, ".stagefinch", "runtime");
 
 let passed = 0;
 let failed = 0;
@@ -125,7 +125,7 @@ if (facts) {
     return doc.includes("https://chromewebstore.google.com/detail/stagefinch/menddiogpdbejmgoeikokenecambioml") && doc.includes("npx stagefinch@latest install --yes");
   })());
 
-  check("nativeHost.name 是 host 清单里那个名字", facts.nativeHost?.name === "org.liangai.agent_in_chrome", facts.nativeHost?.name);
+  check("nativeHost.name 是 host 清单里那个名字", facts.nativeHost?.name === "dev.stagefinch.host", facts.nativeHost?.name);
   const manifestPaths = Object.values(facts.nativeHost?.manifestPaths || {});
   check("nativeHost.manifestPaths 至少一个浏览器，且都是绝对路径", manifestPaths.length > 0 && manifestPaths.every((p) => path.isAbsolute(p)), JSON.stringify(facts.nativeHost?.manifestPaths));
 
@@ -314,7 +314,7 @@ console.log("\n\x1b[1m文档漂移：skill 里的每条命令都得存在\x1b[0m
   check("skill 里确实写了 npx 命令（没有的话这组测试就白守了）", calls.length >= 4, String(calls.length));
 
   const badSub = calls.filter((c) => c.sub && !binSrc.includes(`"${c.sub}"`));
-  check("每条命令的子命令 bin/agent-in-chrome.mjs 里都认得", badSub.length === 0, badSub.map((c) => c.raw).join(" / "));
+  check("每条命令的子命令 bin/stagefinch.mjs 里都认得", badSub.length === 0, badSub.map((c) => c.raw).join(" / "));
 
   const allFlags = [...new Set(calls.flatMap((c) => c.flags))];
   const badFlags = allFlags.filter((f) => !installerSrc.includes(f));
@@ -352,7 +352,7 @@ console.log("\n\x1b[1m文档漂移：README / docs 里的 npx 子命令都得存
   }
   check(`文档里确实写了 npx 子命令（收到 ${[...subs].join(" ")}）`, subs.size >= 3, [...subs].join(" "));
   const bad = [...subs].filter((sub) => !binSrc.includes(`"${sub}"`));
-  check("每个子命令 bin/agent-in-chrome.mjs 里都认得", bad.length === 0, bad.join(" / "));
+  check("每个子命令 bin/stagefinch.mjs 里都认得", bad.length === 0, bad.join(" / "));
   check("上面那条判据不是恒真（编一个不存在的子命令必须落空）", !binSrc.includes(`"frobnicate"`));
 
   // CLI 文档里这两条是 CLI/headless 模式的用户命令，必须两种装法都给得出敲法：

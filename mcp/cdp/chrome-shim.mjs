@@ -1064,11 +1064,11 @@ export function createChromeShim(browser, opts = {}) {
   // ---------------------------------------------------------------- storage
   // 形状说明见下面 chromeShim.storage 引用处上方那一大段注释。
   const storageOnChanged = evt();
-  const storageLocal = storageArea(path.join(stateDir, "aic-cli-local-state.json"), {
+  const storageLocal = storageArea(path.join(stateDir, "stagefinch-cli-local-state.json"), {
     notify: (changes) => storageOnChanged.emit(changes, "local"),
   });
   const storageShim = {
-    session: storageArea(path.join(stateDir, "aic-cli-session-state.json"), {
+    session: storageArea(path.join(stateDir, "stagefinch-cli-session-state.json"), {
       stamp: () => instanceStamp,
       notify: (changes) => storageOnChanged.emit(changes, "session"),
     }),
@@ -1513,7 +1513,7 @@ export function createChromeShim(browser, opts = {}) {
   const disconnectListeners = evt();
   let onFromSw = null;
   const nativePort = {
-    name: "org.liangai.agent_in_chrome",
+    name: "dev.stagefinch.host",
     onMessage: swListeners,
     onDisconnect: disconnectListeners,
     postMessage: (msg) => onFromSw?.(msg),

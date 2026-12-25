@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { hasSecrets } from "./secret-shape.mjs";
+import { readEnv } from "./env.mjs";
 
 // ------------------------------------------------- 文件上传：Node 侧的把关
 //
@@ -27,7 +28,8 @@ const SENSITIVE_PATTERNS = [
   [/(^|\/)\.aws\//i, "AWS 凭据目录"],
   [/(^|\/)\.kube\//i, "Kubernetes 凭据目录"],
   [/(^|\/)\.docker\/config\.json$/i, "Docker 登录凭据"],
-  [/(^|\/)\.agent-in-chrome\//i, "Stagefinch 数据目录（含导出的 cookies）"],
+  [/(^|\/)\.stagefinch\//i, "Stagefinch 数据目录（含导出的 cookies）"],
+  [/(^|\/)\.agent-in-chrome\//i, "Stagefinch 旧版数据目录（含导出的 cookies）"],
   [/(^|\/)\.claude(\/|\.json$)/i, "Claude 配置（含凭据）"],
   [/(^|\/)Library\/Keychains\//i, "macOS 钥匙串"],
   [/(^|\/)\.env(\.[\w-]+)?$/i, "环境变量文件（通常含密钥）"],
@@ -196,8 +198,10 @@ const WRITE_DENY = [
   [/(^|\/)\.claude(\/|\.json$)/i, "Claude 配置（hooks 会被直接执行）"],
   // 只挡本产品自己的**可执行副本与凭据**，不挡 screenshots/ cookies/ traces/ 这些数据目录
   // ——那几个正是 outFile 的正当去处，一刀切会把默认用法自己堵死
-  [/(^|\/)\.agent-in-chrome\/agent-in-chrome\//i, "Stagefinch 运行时代码（下次启动即执行）"],
-  [/(^|\/)\.agent-in-chrome\/(token|config\.json)$/i, "Stagefinch 的令牌/工具配置"],
+  [/(^|\/)\.stagefinch\/runtime\//i, "Stagefinch 运行时代码（下次启动即执行）"],
+  [/(^|\/)\.stagefinch\/(token|config\.json)$/i, "Stagefinch 的令牌/工具配置"],
+  [/(^|\/)\.agent-in-chrome\/agent-in-chrome\//i, "Stagefinch 旧版运行时代码（下次启动即执行）"],
+  [/(^|\/)\.agent-in-chrome\/(token|config\.json)$/i, "Stagefinch 旧版令牌/工具配置"],
   [/(^|\/)Library\/(LaunchAgents|LaunchDaemons)\//i, "登录项（开机即执行）"],
   [/(^|\/)\.config\/(systemd|autostart)\//i, "开机自启配置"],
   // Windows 的同一条判据：Startup 目录里的东西登录即执行，PowerShell profile 开终端即执行
@@ -347,13 +351,13 @@ function saveToFile(outFile, append, payload, raw = undefined) {
  */
 /** 导出的 cookie 默认落在哪。export 落盘和 import 的白名单共用同一个口径 */
 function cookieDir() {
-  return path.resolve(process.env.AGENT_IN_CHROME_COOKIE_DIR || path.join(os.homedir(), ".agent-in-chrome", "cookies"));
+  return path.resolve(readEnv("COOKIE_DIR") || path.join(os.homedir(), ".stagefinch", "cookies"));
 }
 
 /**
  * 这个路径是不是我们自己导出的 cookie 文件。
  *
- * 为什么要单独开这个口子：`SENSITIVE_PATTERNS` 里有一条 `.agent-in-chrome/`
+ * 为什么要单独开这个口子：`SENSITIVE_PATTERNS` 里有一条 `.stagefinch/`
  * （对 upload_file 来说，「把导出的 cookies 上传到某个网页」正是要拦的事），
  * 而那个目录恰恰是 `browser_cookies_export` 的默认落点。照搬那份名单会把
  * cookie 搬运的默认用法自己堵死——导出给的路径，导入不认。
@@ -394,7 +398,7 @@ function saveCookies(data, outFile, reveal) {
     }
     saved = abs;
   } else if (!reveal) {
-    // 没说要落盘、也没说要原文：默认落到 ~/.agent-in-chrome/cookies/，这样「导出」这个动作
+    // 没说要落盘、也没说要原文：默认落到 ~/.stagefinch/cookies/，这样「导出」这个动作
     // 本身仍然是有产出的（有个路径可以交给 import 那一侧），而明文不进上下文。
     const dir = cookieDir();
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -449,9 +453,9 @@ function pruneCookieDir(dir, keepFile, { keep = 20, days = 7 } = {}) {
   } catch {}
 }
 
-/** 截图默认落到哪儿。和 trace 一样放 ~/.agent-in-chrome 下，好找也好清 */
+/** 截图默认落到哪儿。和 trace 一样放 ~/.stagefinch 下，好找也好清 */
 function shotDir() {
-  return process.env.AGENT_IN_CHROME_SHOT_DIR || path.join(os.homedir(), ".agent-in-chrome", "screenshots");
+  return readEnv("SHOT_DIR") || path.join(os.homedir(), ".stagefinch", "screenshots");
 }
 
 /** 只留最近 N 张。截图是一次性的观察，攒着只会占盘 */

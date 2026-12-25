@@ -14,12 +14,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { bridgeEndpoint } from "../mcp/token.mjs";
+import { bridgeEndpoint, readEnv } from "../mcp/token.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WAIT_MS = Number(process.argv[2] || 60_000);
 const SOCK =
-  process.env.AGENT_IN_CHROME_SOCK || path.join(os.homedir(), ".agent-in-chrome", "agent-in-chrome.sock");
+  readEnv("SOCK") || path.join(os.homedir(), ".stagefinch", "bridge.sock");
 // Windows 上真正的端点是 SOCK 派生的命名管道（见 mcp/token.mjs），探活要连它
 const ENDPOINT = bridgeEndpoint(SOCK);
 
@@ -51,7 +51,7 @@ if (busy) {
 
 两个选择：
   \x1b[1mA. 直接在 agent 里验（推荐）\x1b[0m
-     说「列一下我打开的标签页」，或者跑 /agent-in-chrome。
+     说「列一下我打开的标签页」，或者跑 /stagefinch。
      能列出你真实的标签页 = 整条链路通了。
 
   \x1b[1mB. 想用这个脚本验\x1b[0m
@@ -135,7 +135,7 @@ if (!status) {
   1. chrome://extensions 里「Stagefinch」是否已加载且已启用
   2. 加载完之后是否\x1b[33m完全退出并重开了 Chrome\x1b[0m（Chrome 只在启动时读 native host 配置）
   3. 点扩展图标看弹窗状态，点一下「重新连接」
-  4. 看日志 ~/.agent-in-chrome/agent-in-chrome-host.log
+  4. 看日志 ~/.stagefinch/host.log
   5. node scripts/install.mjs --check
 `);
   if (srvErr.trim()) console.log("MCP server stderr:\n" + srvErr);
@@ -160,7 +160,7 @@ console.log(`
 在 agent 里试试：
   「列一下我打开的标签页」
   「接管标题里有 xxx 的那个标签页，把页面正文读给我」
-  /agent-in-chrome
+  /stagefinch
 `);
 
 srv.kill();

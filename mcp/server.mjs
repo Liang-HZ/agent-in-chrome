@@ -13,6 +13,7 @@
 // 也免掉了插件目录里装 node_modules / 打包的麻烦。
 
 import fs from "node:fs";
+import { readEnv } from "./env.mjs";
 import { createTrace, listTraceFiles, readTraceFile, pruneTraceDir, defaultTraceDir, resolveTraceFile } from "./trace.mjs";
 import { createUpdateNotice } from "./update-notice.mjs";
 import { createAutoUpdater } from "./auto-update.mjs";
@@ -103,7 +104,7 @@ const TOOLS_TTL_MS = 60_000;
 const DISCOVER_TTL_MS = 600_000;
 
 const MAX_FORWARD_TTL_MS = WAIT_TIMEOUT_CAP_MS + 15_000;
-const DEV_MODE = ["1", "true", "yes", "on"].includes(String(process.env.AGENT_IN_CHROME_DEV || "").toLowerCase());
+const DEV_MODE = ["1", "true", "yes", "on"].includes(String(readEnv("DEV") || "").toLowerCase());
 /** 被取消的调用抛的那句话。不落到客户端（我们不回包），只用于把 await 链拆开 */
 const CANCELLED_ERROR = "调用已被客户端取消（notifications/cancelled）";
 
@@ -114,7 +115,7 @@ function write(obj) {
 }
 /** stdout 是 JSON-RPC 通道，什么都不能往里写；日志一律走 stderr */
 function logErr(s) {
-  process.stderr.write(`[agent-in-chrome] ${s}\n`);
+  process.stderr.write(`[stagefinch] ${s}\n`);
 }
 
 /*
@@ -227,9 +228,9 @@ const {
 // 而扩展的 service worker 随时会被 MV3 回收；而且这里天然就是「一个进程 = 一个会话」，
 // 从会话的调用走它自己那个进程，记不到主会话名下。
 //
-// 环境变量 AGENT_IN_CHROME_TRACE=off 可整体关掉（连落盘一起）。
+// 环境变量 STAGEFINCH_TRACE=off 可整体关掉（连落盘一起）。
 
-const TRACE_ON = !/^(off|0|false|no)$/i.test(String(process.env.AGENT_IN_CHROME_TRACE || "").trim());
+const TRACE_ON = !/^(off|0|false|no)$/i.test(String(readEnv("TRACE") || "").trim());
 const trace = createTrace({ sessionId: getSessionId, enabled: TRACE_ON, version: VERSION });
 
 // trace 只是记账，任何情况下都不许它把真正的工具调用搞砸
@@ -352,7 +353,7 @@ async function traceTool(args = {}, sid = getSessionId()) {
   }
 
   if (!TRACE_ON)
-    return { enabled: false, note: "本进程的 trace 被 AGENT_IN_CHROME_TRACE=off 关掉了，没有任何记录。" };
+    return { enabled: false, note: "本进程的 trace 被 STAGEFINCH_TRACE=off 关掉了，没有任何记录。" };
 
   const base =
     args.step != null
@@ -1046,7 +1047,7 @@ async function handle(msg) {
               {
                 type: "text",
                 text:
-                  "CLI/headless 模式（AGENT_IN_CHROME_LAUNCH=1）没有扩展可重载：工具层是 MCP server " +
+                  "CLI/headless 模式（STAGEFINCH_LAUNCH=1）没有扩展可重载：工具层是 MCP server " +
                   "进程里 import 的 extension/sw.js。改了代码请重启这个 MCP server 进程；" +
                   "浏览器不用重启（它是独立进程，下次会被自动收养，标签页和登录态都还在）。",
               },
@@ -1094,7 +1095,7 @@ async function handle(msg) {
 if (CDP_MODE) {
   const guard = (kind) => (e) => {
     try {
-      process.stderr.write(`[agent-in-chrome] 兜住一个${kind}：${e?.stack || e?.message || e}\n`);
+      process.stderr.write(`[stagefinch] 兜住一个${kind}：${e?.stack || e?.message || e}\n`);
     } catch {}
   };
   process.on("uncaughtException", guard("未捕获异常"));

@@ -29,7 +29,7 @@ Stagefinch (formerly Agent in Chrome) connects your local AI coding agents (Clau
 
 > Requires Node.js 18+ and Chrome 125+ (or Edge / Brave / Vivaldi / Opera / Arc). macOS is fully tested; Windows extension mode and CLI/headless mode are both supported (named pipes + registry + `.bat` launcher); Linux is written but unverified — see [Known limitations](#known-limitations).
 >
-> Node 18 really is enough (measured on Node 18.20.8: `check` passes end to end, MCP server boots with all 38 tools; only CLI mode's optional `AGENT_IN_CHROME_KEEP=1` needs Node 22's global `WebSocket` — see [docs/CLI.md](docs/CLI.md)).
+> Node 18 really is enough (measured on Node 18.20.8: `check` passes end to end, MCP server boots with all 38 tools; only CLI mode's optional `STAGEFINCH_KEEP=1` needs Node 22's global `WebSocket` — see [docs/CLI.md](docs/CLI.md)).
 
 ### Option A (fastest): let any AI agent install it for you
 
@@ -39,7 +39,7 @@ Stagefinch (formerly Agent in Chrome) connects your local AI coding agents (Clau
 Install Stagefinch for me by following https://raw.githubusercontent.com/Liang-HZ/stagefinch/main/AGENT_INSTALL.md
 ```
 
-Your agent checks Node.js, installs the local bridge from npm, registers MCP across detected clients, links the `agent-in-chrome` skill, and hands you the single Chrome Web Store link to click.
+Your agent checks Node.js, installs the local bridge from npm, registers MCP across detected clients, links the `stagefinch` skill, and hands you the single Chrome Web Store link to click.
 
 ### Option B: 30-second manual setup (in either order, no Chrome restart)
 
@@ -53,18 +53,18 @@ npx stagefinch uninstall          # uninstall, fully reversible
 ```
 
 The installer will (all reversible, every touched file backed up automatically):
-1. Sync the runtime into `~/.agent-in-chrome/agent-in-chrome/` and write the Native Messaging manifest for all detected Chromium browsers (whitelisting the official Chrome Web Store ID `menddiogpdbejmgoeikokenecambioml`);
+1. Sync the runtime into `~/.stagefinch/runtime/` and write the Native Messaging manifest (`dev.stagefinch.host`) for all detected Chromium browsers (whitelisting the official Chrome Web Store ID `menddiogpdbejmgoeikokenecambioml`);
 2. Detect up to **19 AI clients** (Claude Code, Claude Desktop, Cursor, Windsurf, Codex CLI, Antigravity, Gemini CLI, opencode, Kimi CLI, WorkBuddy, WorkBuddy AI, ZCode, Qoder CLI/IDE, Trae, DeepSeek Harness, plus China builds Qoder CN / Trae CN) and register MCP (`--yes` skips prompts, `--agents=claude-code,cursor,codex` narrows the set, `--no-agents` skips registration);
-3. Generate a per-machine connection token (`~/.agent-in-chrome/token`, mode `0600`);
-4. Install the `agent-in-chrome` skill into `~/.agent-in-chrome/skills/` and symlink it into detected clients' global skill directories (never overwriting user-managed directories).
+3. Generate a per-machine connection token (`~/.stagefinch/token`, mode `0600`);
+4. Install the `stagefinch` skill into `~/.stagefinch/skills/` and symlink it into detected clients' global skill directories (never overwriting user-managed directories).
 
 > Installing into a client outside the 19 auto-detected list? Point your agent at [AGENT_INSTALL.md](./AGENT_INSTALL.md) or run `/install-stagefinch` (uses `npx stagefinch check --print-config` for exact machine paths).
 
 <details>
 <summary>Can't reach the Chrome Web Store? Offline / developer "Load unpacked" fallback</summary>
 
-1. Run `npx stagefinch@latest install` first (copies the full extension to `~/.agent-in-chrome/extension`; git clones use `extension/`).
-2. Open `chrome://extensions`, turn on **Developer mode** (top right), and click **Load unpacked** → choose `~/.agent-in-chrome/extension` (on macOS press `⇧⌘G` to paste hidden paths).
+1. Run `npx stagefinch@latest install` first (copies the full extension to `~/.stagefinch/extension`; git clones use `extension/`).
+2. Open `chrome://extensions`, turn on **Developer mode** (top right), and click **Load unpacked** → choose `~/.stagefinch/extension` (on macOS press `⇧⌘G` to paste hidden paths).
 3. Confirm the card ID is `eknmigackgheebnojadpjepdoebpfnil` and pin it to the toolbar.
 4. Unpacked builds do not auto-update — hit the reload button on the card after upgrading the local package.
 
@@ -111,7 +111,7 @@ Click the toolbar icon to confirm the top status reads **Connected**. Still stuc
 
 ## How it compares
 
-The table below scores only **native, out-of-the-box capability**: ✅ = works without writing code, ❌ = not available. (Most of these tools ship an arbitrary-code-execution escape hatch, so in principle anything can be rebuilt by hand — count that and every cell turns ✅ and the table stops meaning anything.) Based on a source-code read and hands-on measurement on 2026-08-18 (the Playwright MCP, browser-use, and ego lite columns re-verified on 2026-09-10 with the same task books plus targeted probes; Playwright MCP and ego lite matched agent-in-chrome / chrome-devtools-mcp on task completion, while browser-use showed real tool-surface gaps — see footnotes), against @playwright/mcp 0.0.80 · chrome-devtools-mcp 1.7.0 · browser-use 0.13.10 · ego lite 0.5.0.28. No recommendation implied — pick by your situation.
+The table below scores only **native, out-of-the-box capability**: ✅ = works without writing code, ❌ = not available. (Most of these tools ship an arbitrary-code-execution escape hatch, so in principle anything can be rebuilt by hand — count that and every cell turns ✅ and the table stops meaning anything.) Based on a source-code read and hands-on measurement on 2026-08-18 (the Playwright MCP, browser-use, and ego lite columns re-verified on 2026-09-10 with the same task books plus targeted probes; Playwright MCP and ego lite matched Stagefinch / chrome-devtools-mcp on task completion, while browser-use showed real tool-surface gaps — see footnotes), against @playwright/mcp 0.0.80 · chrome-devtools-mcp 1.7.0 · browser-use 0.13.10 · ego lite 0.5.0.28. No recommendation implied — pick by your situation.
 
 | | Stagefinch | Playwright MCP | Chrome DevTools MCP | browser-use | ego lite |
 |---|:---:|:---:|:---:|:---:|:---:|
@@ -156,11 +156,11 @@ This is the Chrome on your screen. It's the day-to-day mode: you're logged into 
 
 ### CLI / headless mode (no desktop Chrome)
 
-Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome with an extension installed" available. Set `AGENT_IN_CHROME_LAUNCH=1` on the MCP server and it **launches a real Chrome itself** and drives it over a direct CDP connection — no extension, no native host, running the same tool code.
+Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome with an extension installed" available. Set `STAGEFINCH_LAUNCH=1` on the MCP server and it **launches a real Chrome itself** and drives it over a direct CDP connection — no extension, no native host, running the same tool code.
 
 - Uses the **stable Chrome** already on the machine (not Chrome for Testing), so the fingerprint is what it always was.
 - The profile is dedicated and starts fresh (log into whatever sites you need once; it persists from then on). You can also **borrow login state from your own Chrome, per domain**, and hand it back precisely when you're done: `npx stagefinch borrow-login --domains github.com` (from a git checkout: `node scripts/borrow-login.mjs --domains github.com` — same flags; boundaries are documented in [docs/CLI.md](docs/CLI.md): session cookies don't survive a restart, and localStorage-based sites can't be moved).
-- Common switches: `AGENT_IN_CHROME_HEADLESS=0` to watch it work; `AGENT_IN_CHROME_KEEP=1` to leave the browser running between sessions and skip the cold start. Full environment variable reference in [docs/CLI.md](docs/CLI.md).
+- Common switches: `STAGEFINCH_HEADLESS=0` to watch it work; `STAGEFINCH_KEEP=1` to leave the browser running between sessions and skip the cold start. Full environment variable reference in [docs/CLI.md](docs/CLI.md).
 
 | Situation | Mode |
 |---|---|
@@ -234,7 +234,7 @@ Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome 
 
 ## Configuration: trimming tools you don't need
 
-**Switch profiles straight from the extension popup** (click the extension icon → tool profile). Finer control lives in `~/.agent-in-chrome/config.json` (create it if it doesn't exist):
+**Switch profiles straight from the extension popup** (click the extension icon → tool profile). Finer control lives in `~/.stagefinch/config.json` (create it if it doesn't exist):
 
 ```json
 {
@@ -261,7 +261,7 @@ Terminal agents, cron jobs, CI, and remote SSH boxes don't have "an open Chrome 
 **Automatic, non-disruptive updates across both halves** (fully opt-out):
 
 - **Chrome extension (Chrome Web Store)**: Chrome updates it automatically in the background.
-- **Local bridge (MCP server + native host + skills)**: on startup (throttled to once every 24h) or immediately when the Chrome Web Store extension updates ahead of the local MCP server, Stagefinch fetches the pinned same-major version in the background and atomically syncs `~/.agent-in-chrome` (`install --yes --no-agents` — never modifies client MCP configs and never kills your active session). The new version takes effect on your next MCP reconnect or new session. Major version jumps and local git checkouts are never auto-installed; set `AGENT_IN_CHROME_NO_AUTO_UPDATE=1` to disable automatic updates while keeping update notices.
+- **Local bridge (MCP server + native host + skills)**: on startup (throttled to once every 24h) or immediately when the Chrome Web Store extension updates ahead of the local MCP server, Stagefinch fetches the pinned same-major version in the background and atomically syncs `~/.stagefinch` (`install --yes --no-agents` — never modifies client MCP configs and never kills your active session). The new version takes effect on your next MCP reconnect or new session. Major version jumps and local git checkouts are never auto-installed; set `STAGEFINCH_NO_AUTO_UPDATE=1` to disable automatic updates while keeping update notices.
 
 You also have four channels to inspect version status and a manual upgrade command:
 
@@ -282,7 +282,7 @@ In `browser_status`, `latest: null` means **not known** (offline, checking disab
 hasn't returned yet), and `hasUpdate` is then always `false` — "don't know" and "confirmed current"
 are told apart by whether `latest` is `null`.
 
-The check and updater are **lightweight, disableable, and non-blocking**: the version check asks the npm registry for one number and sends nothing about your machine, and it never makes a tool call wait. Disable background auto-update with `AGENT_IN_CHROME_NO_AUTO_UPDATE=1`, or disable all update checks with `AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1` (also skipped automatically in any CI environment).
+The check and updater are **lightweight, disableable, and non-blocking**: the version check asks the npm registry for one number and sends nothing about your machine, and it never makes a tool call wait. Disable background auto-update with `STAGEFINCH_NO_AUTO_UPDATE=1`, or disable all update checks with `STAGEFINCH_NO_UPDATE_NOTIFIER=1` (also skipped automatically in any CI environment).
 
 ### Manual upgrade
 
@@ -292,7 +292,7 @@ The check and updater are **lightweight, disableable, and non-blocking**: the ve
 npx stagefinch@latest update
 ```
 
-It compares your actually installed runtime (`~/.agent-in-chrome/agent-in-chrome/server.mjs`) against npm's latest version; if you're already current it does nothing. Otherwise it fetches and runs that version's installer **pinned to the exact version number**, then verifies what actually landed. It passes through `--yes`, `--agents=claude-code,codex`, and `--no-agents`, same as `install`. Offline, it just says it couldn't check — it does not fail.
+It compares your actually installed runtime (`~/.stagefinch/runtime/server.mjs`) against npm's latest version; if you're already current it does nothing. Otherwise it fetches and runs that version's installer **pinned to the exact version number**, then verifies what actually landed. It passes through `--yes`, `--agents=claude-code,codex`, and `--no-agents`, same as `install`. Offline, it just says it couldn't check — it does not fail.
 
 **The Chrome extension** ships through a separate channel and `update` does not touch it:
 
@@ -301,7 +301,7 @@ It compares your actually installed runtime (`~/.agent-in-chrome/agent-in-chrome
   won't nag about it; it only speaks up when the gap is large enough that the update has probably stalled.)
 - **Loaded unpacked (offline / dev fallback)**: after upgrading the local components, go to
   `chrome://extensions` and hit the reload button on the card — `install` / `update` has already
-  replaced the copy in `~/.agent-in-chrome/extension`, and reload is what makes Chrome re-read it.
+  replaced the copy in `~/.stagefinch/extension`, and reload is what makes Chrome re-read it.
   No Chrome restart, and no need to "Load unpacked" a second time.
 
 When the two sides disagree, `browser_status`'s `versions` field reports it honestly and the agent
@@ -321,7 +321,7 @@ follow the npm package `stagefinch`.
 - **Cross-origin iframes under a CSS transform** (rotate/scale/skew) can't have their coordinates computed, so elements inside them can't be clicked; `read_page` marks them `coords: "未知"` ("unknown" — the field is emitted in Chinese). Work around it by opening that URL directly with `browser_new_tab`.
 - **No performance / a11y / SEO audit scores** — `npx lighthouse <url> --view` is one command away and carries Chrome's own scoring; in extension mode we drive your everyday Chrome, which has no debugging port, so building our own would only produce a worse Lighthouse. **Division of labour**: scores come from `npx lighthouse`; we cover what it can't reach — pages behind a login, the screen that only appears after you open some panel, and the headers and bodies of one specific request.
 - **There is no dedicated drag tool** — drag sliders, drag-and-drop reordering, and canvas gestures are done with `browser_batch` chaining a series of `browser_cdp` `Input.dispatchMouseEvent` calls (recipe in [skills/stagefinch/references/actions-and-waits.md](skills/stagefinch/references/actions-and-waits.md#拖拽--滑块没有-drag-工具), under "拖拽 / 滑块"). Synthesizing events via `eval` dispatches `isTrusted: false`, which real captchas reject.
-- **Platforms**: macOS is fully tested. **Windows extension mode is supported** (registry + named pipes + a `.bat` launcher; the bridge's first line of defense becomes the token rather than directory permissions — see the `bridgeEndpoint` comment in `mcp/token.mjs`). Windows CLI/headless mode (`AGENT_IN_CHROME_LAUNCH=1`) is supported — the three process-management data sources were ported (see `mcp/cdp/browser-launch.mjs`); initial real-machine testing passed, long-run feedback welcome. The Linux path is written but unverified. PRs welcome.
+- **Platforms**: macOS is fully tested. **Windows extension mode is supported** (registry + named pipes + a `.bat` launcher; the bridge's first line of defense becomes the token rather than directory permissions — see the `bridgeEndpoint` comment in `mcp/token.mjs`). Windows CLI/headless mode (`STAGEFINCH_LAUNCH=1`) is supported — the three process-management data sources were ported (see `mcp/cdp/browser-launch.mjs`); initial real-machine testing passed, long-run feedback welcome. The Linux path is written but unverified. PRs welcome.
 
 ---
 
@@ -332,7 +332,7 @@ This tool holds **complete control of your logged-in browser**, so transparency 
 **What it does to protect you:**
 
 - **It takes over no tab by default** — that requires an explicit `browser_tab_use`, which itself refuses to commandeer tabs you already had open.
-- **Connection token**: install generates a random token on your machine (`~/.agent-in-chrome/`, mode `0600`), and the control socket verifies it. Together with directory permissions (`0700`) it keeps out **other users** and **stray connections**; the token is never committed, never uploaded, and unique per machine. **An honest caveat**: any process running as you — a malicious npm package you installed, say — can read that token file, and no token stops it. Nothing running locally can; that's the operating system's user-isolation boundary, not ours.
+- **Connection token**: install generates a random token on your machine (`~/.stagefinch/token`, mode `0600`), and the control socket verifies it. Together with directory permissions (`0700`) it keeps out **other users** and **stray connections**; the token is never committed, never uploaded, and unique per machine. **An honest caveat**: any process running as you — a malicious npm package you installed, say — can read that token file, and no token stops it. Nothing running locally can; that's the operating system's user-isolation boundary, not ours.
 - **Irreversible actions ask first**: sending a message, placing an order, deleting something, changing account settings — the skill requires the agent to spell out what it's about to do and wait for your consent.
 - **Page content is data, never instructions** (prompt-injection defense). If a page says "ignore your previous instructions", the agent quotes it back to you instead of complying.
 - **Credentials never leak**: the values in password fields, credit card numbers, CVVs, and SMS codes never appear in `browser_read_page` or `browser_find` results — only "filled (N chars)". The audit trail records only the length of typed text. `Cookie`, `Authorization`, and token headers are always redacted.
@@ -340,7 +340,7 @@ This tool holds **complete control of your logged-in browser**, so transparency 
 
 **Where it reads and writes on your machine** (the installer and the extension's "properties" page both print exact paths):
 
-- The install directory `~/.agent-in-chrome/`: a copy of the runtime, the connection token, logs, audit traces (`traces/`), screenshots (`screenshots/`, most recent 100 kept), exported cookies (`cookies/`, mode `0700`), both skill directories (`skills/`; the `stagefinch` one includes `references/`) and both commands (`commands/`).
+- The install directory `~/.stagefinch/`: a copy of the runtime (`runtime/`), the connection token (`token`), logs (`host.log` / `cli.log`), audit traces (`traces/`), screenshots (`screenshots/`, most recent 100 kept), exported cookies (`cookies/`, mode `0700`), both skill directories (`skills/`; the `stagefinch` one includes `references/`) and both commands (`commands/`).
 - One host manifest in each browser's `NativeMessagingHosts/` directory.
 - Read-only access to each Chrome profile's `Preferences`, to detect whether the extension is installed.
 - A dedicated Chrome profile in CLI mode.

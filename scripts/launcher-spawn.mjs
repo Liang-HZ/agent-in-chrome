@@ -22,8 +22,8 @@ import path from "node:path";
 export const defaultMcpLauncher = () =>
   path.join(
     os.homedir(),
-    ".agent-in-chrome",
-    "agent-in-chrome",
+    ".stagefinch",
+    "runtime",
     process.platform === "win32" ? "mcp-launcher.bat" : "mcp-launcher.sh",
   );
 

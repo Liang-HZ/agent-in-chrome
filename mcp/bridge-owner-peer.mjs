@@ -16,6 +16,7 @@ import {
   handshakeProof,
   pruneDeadSocks,
 } from "./token.mjs";
+import { readEnv } from "./env.mjs";
 import { foregroundGuard } from "./foreground-guard.mjs";
 import { deriveSessionId, pruneClaims } from "./session-id.mjs";
 import {
@@ -32,7 +33,7 @@ import {
 } from "./agent-identity.mjs";
 import {
   PROFILE_DIR as CLI_PROFILE_DIR,
-  RUNTIME_DIR as CLI_RUNTIME_DIR,
+  DEFAULT_PROFILE_DIR as CLI_DEFAULT_PROFILE_DIR,
   BRIDGE_GRACE_MS as CDP_BRIDGE_GRACE_MS,
   LAUNCH_MODE as CDP_LAUNCH,
 } from "./cdp/browser-launch.mjs";
@@ -122,17 +123,16 @@ function createBridgeRuntime({
    */
 
   function defaultSockName() {
-    if (!CDP_LAUNCH) return "agent-in-chrome.sock";
-    // 默认 profile 用不带 hash 的老名字：单实例用户升级后 sock 路径不变，
-    // 新旧版本的会话仍然接得上同一条主从链
-    if (CLI_PROFILE_DIR === path.join(CLI_RUNTIME_DIR, "cli-profile")) return "agent-in-chrome-cli.sock";
+    if (!CDP_LAUNCH) return "bridge.sock";
+    // 默认 profile 用不带 hash 的固定名字，其余按 profile 路径 hash 隔离
+    if (CLI_PROFILE_DIR === CLI_DEFAULT_PROFILE_DIR) return "cli.sock";
     const h = crypto.createHash("sha1").update(CLI_PROFILE_DIR).digest("hex").slice(0, 8);
-    return `agent-in-chrome-cli-${h}.sock`;
+    return `cli-${h}.sock`;
   }
-  const SOCK = process.env.AGENT_IN_CHROME_SOCK || path.join(os.homedir(), ".agent-in-chrome", defaultSockName());
+  const SOCK = readEnv("SOCK") || path.join(os.homedir(), ".stagefinch", defaultSockName());
   /**
    * 真正 bind/connect 的端点。macOS/Linux 上就是 SOCK 本身；Windows 上是由 SOCK
-   * 派生的命名管道（\\.\pipe\agent-in-chrome-<hash>）。SOCK 继续当「身份」用
+   * 派生的命名管道（\\.\pipe\stagefinch-<hash>）。SOCK 继续当「身份」用
    * （令牌目录、多 profile 隔离都看它），所有 net 调用一律走 ENDPOINT——
    * 两者的分工见 token.mjs 的 bridgeEndpoint 注释。
    */
@@ -149,12 +149,12 @@ function createBridgeRuntime({
    * 值不可用时退回默认并在 stderr 上说一句：不说的话这条闸等于没有。
    */
   const CALL_TIMEOUT_MS = (() => {
-    const raw = process.env.AGENT_IN_CHROME_TIMEOUT_MS;
+    const raw = readEnv("TIMEOUT_MS");
     if (raw === undefined || raw === "") return 60_000;
     const n = Number(raw);
     if (Number.isFinite(n) && n > 0) return n;
     console.error(
-      `[agent-in-chrome] AGENT_IN_CHROME_TIMEOUT_MS=${JSON.stringify(raw)} 不是正数，已忽略，用默认 60000ms。`
+      `[stagefinch] STAGEFINCH_TIMEOUT_MS=${JSON.stringify(raw)} 不是正数，已忽略，用默认 60000ms。`
     );
     return 60_000;
   })();
@@ -247,7 +247,7 @@ function createBridgeRuntime({
    * 它只改这一处——peer hello 里报的版本、以及让位判据的比较基准。serverInfo.version、
    * 更新提示、扩展版本不一致提示读的都还是 version，对外行为一个字都不变。
    */
-  const BRIDGE_VERSION = process.env.AGENT_IN_CHROME_FAKE_VERSION || version;
+  const BRIDGE_VERSION = readEnv("FAKE_VERSION") || version;
 
   let role = null; // "owner" | "peer"
   let hostConn = null; // 主：native host 的连接
@@ -267,7 +267,7 @@ function createBridgeRuntime({
    * 比从会话自己的超时多 5s，让正常的回包先走 result 那条路。
    */
   const FORWARD_TTL_MS = (() => {
-    const t = Number(process.env.AIC_TEST_FORWARD_TTL_MS);
+    const t = Number(readEnv("TEST_FORWARD_TTL_MS", process.env, { aliases: ["AIC_TEST_FORWARD_TTL_MS"] }));
     if (Number.isFinite(t) && t >= 200) return Math.min(maxForwardTtlMs, Math.round(t));
     return CALL_TIMEOUT_MS + 5000;
   })();
@@ -465,7 +465,7 @@ function createBridgeRuntime({
         return (
           "自启的浏览器退出了，正在重新拉起一个（约 1~2s），稍后重试即可。" +
           "旧浏览器里的标签页没了，重试后用 browser_new_tab 重新开。" +
-          "想让浏览器活过会话，用 AGENT_IN_CHROME_KEEP=1 起 server（见 docs/CLI.md）。"
+          "想让浏览器活过会话，用 STAGEFINCH_KEEP=1 起 server（见 docs/CLI.md）。"
         );
       return "自启的浏览器还没就绪（冷启动约 1~2s），稍等重试。";
     }
@@ -476,7 +476,7 @@ function createBridgeRuntime({
       "如果是刚装完/刚改完配置：扩展每 30 秒自动重连一次，等一下重试即可；" +
       "想立刻生效就点扩展图标 →「重连」。**不需要重启 Chrome，也不需要重启 agent。**" +
       // 没有桌面 Chrome 的场合（终端、cron、CI）本来就走不通这条路，给出另一条
-      "如果这台机器上根本没有可用的桌面 Chrome，用 AGENT_IN_CHROME_LAUNCH=1 起 server，" +
+      "如果这台机器上根本没有可用的桌面 Chrome，用 STAGEFINCH_LAUNCH=1 起 server，" +
       "它会自己起一个浏览器（直连 CDP，不需要扩展）。"
     );
   }
@@ -741,7 +741,7 @@ function createBridgeRuntime({
     }
   }
   // 周期只给测试留了旋钮（e2e 等不起 20s），用户侧不是配置项
-  setInterval(pushAgentUpdateIfChanged, Number(process.env.AGENT_IN_CHROME_AGENT_PUSH_MS) || 20_000).unref();
+  setInterval(pushAgentUpdateIfChanged, Number(readEnv("AGENT_PUSH_MS")) || 20_000).unref();
 
   // ------------------------------------------------------- 这一次调用属于哪个 agent
   //
@@ -1265,7 +1265,7 @@ function createBridgeRuntime({
       if (!handshakeWarned) {
         handshakeWarned = true;
         process.stderr.write(
-          `[agent-in-chrome] ${HANDSHAKE_TIMEOUT_MS}ms 内没能完成桥接握手：对面没出题、也没证明它握着同一份令牌。` +
+          `[stagefinch] ${HANDSHAKE_TIMEOUT_MS}ms 内没能完成桥接握手：对面没出题、也没证明它握着同一份令牌。` +
             `令牌一个字节都没发出去。` +
             (ENDPOINT_IS_PIPE
               ? `如果有别的进程抢占了 ${ENDPOINT} 这个管道名，看到的就是这个样子（管道名可预测，谁先建谁独占）；`
@@ -1319,7 +1319,7 @@ function createBridgeRuntime({
       if (msg.type === "error" && msg.code === "unauthorized") {
         rejected = true;
         // 走 stderr：stdout 是 JSON-RPC 通道，写一个字进去就把协议弄坏了
-        process.stderr.write(`[agent-in-chrome] 桥接认证失败：${msg.message || "unauthorized"}\n`);
+        process.stderr.write(`[stagefinch] 桥接认证失败：${msg.message || "unauthorized"}\n`);
         return;
       }
       // 管道上：没验明正身之前，对面发什么都不算数。少了这一道，抢占者虽然拿不到令牌，
@@ -1340,7 +1340,7 @@ function createBridgeRuntime({
       if (msg.type === "yield") {
         yielded = true;
         process.stderr.write(
-          `[agent-in-chrome] 主会话（v${msg.from || "?"}）把桥接端点让给本进程（v${BRIDGE_VERSION}），正在接管\n`
+          `[stagefinch] 主会话（v${msg.from || "?"}）把桥接端点让给本进程（v${BRIDGE_VERSION}），正在接管\n`
         );
         conn.destroy();
         return;
@@ -1371,7 +1371,7 @@ function createBridgeRuntime({
       // （比如一边被指到了别的 AGENT_IN_CHROME_SOCK）。所以只报一次、就地停住。
       if (rejected) {
         process.stderr.write(
-          "[agent-in-chrome] 不再重连。两边读的多半不是同一份令牌：核对 AGENT_IN_CHROME_SOCK，" +
+          "[stagefinch] 不再重连。两边读的多半不是同一份令牌：核对 STAGEFINCH_SOCK，" +
             "或删掉令牌文件后重启所有会话。\n"
         );
         return;
@@ -1380,7 +1380,7 @@ function createBridgeRuntime({
       // 撞上同一个抢占者，而且每撞一次都给它一次机会。就地停住、把话说明白。
       if (impostor) {
         process.stderr.write(
-          `[agent-in-chrome] 桥接端点 ${ENDPOINT} 被一个拿不出令牌的进程占着，已停止连接（令牌没有发出去）。` +
+          `[stagefinch] 桥接端点 ${ENDPOINT} 被一个拿不出令牌的进程占着，已停止连接（令牌没有发出去）。` +
             `Windows 的管道名可预测、谁先建谁独占——请检查是不是有别的进程抢在前面，` +
             `或者只是另一个装了旧版本的会话。确认干净之后重启所有会话。\n`
         );
@@ -1458,7 +1458,7 @@ function createBridgeRuntime({
       // （startBridge 的 EEXIST 注释里记着那次事故：进程活着、没有桥接、再没有任何
       // 东西会把它拉回竞争，每一次调用都回「还没就绪」，等多久都不会好）。
       // 兜住之后无论走到哪一步，都把状态清干净再回竞争。
-      process.stderr.write(`[agent-in-chrome] 让位过程出错，回去重新竞争：${String(e?.message || e)}\n`);
+      process.stderr.write(`[stagefinch] 让位过程出错，回去重新竞争：${String(e?.message || e)}\n`);
       rejoinAfterYield();
     });
   }
@@ -1486,7 +1486,7 @@ function createBridgeRuntime({
    */
   async function yieldTo(conn, theirVersion) {
     process.stderr.write(
-      `[agent-in-chrome] 桥接让位：本进程 v${BRIDGE_VERSION}，连上来的会话 v${theirVersion}（更新）。` +
+      `[stagefinch] 桥接让位：本进程 v${BRIDGE_VERSION}，连上来的会话 v${theirVersion}（更新）。` +
         `停止接新连接，排空在飞的调用后把端点交给它。\n`
     );
     // ① unix socket 的文件由 libuv 在 close 时 unlink 掉，**绝不能自己再 unlink 一次**：
@@ -1501,7 +1501,7 @@ function createBridgeRuntime({
     }
     if (pending.size || forwarded.size) {
       process.stderr.write(
-        `[agent-in-chrome] 让位排空超时（${YIELD_DRAIN_MS}ms）：还有 ${pending.size + forwarded.size} 条在飞的调用，仍然让位\n`
+        `[stagefinch] 让位排空超时（${YIELD_DRAIN_MS}ms）：还有 ${pending.size + forwarded.size} 条在飞的调用，仍然让位\n`
       );
     }
     // ③ 新主收到这一帧就断开重连去抢端点（见 becomePeer 里的 yield 分支）
@@ -1578,7 +1578,7 @@ function createBridgeRuntime({
               // 示例必须落在 $HOME 下，不能建议 /tmp：令牌目录跟着 socket 走，
               // /tmp 世界可写，攻击者可以预置 token 文件或抢先 bind socket
               // 让受害者 server 降级成 peer 并把令牌明文发过去
-              `用 AGENT_IN_CHROME_SOCK 指到一个短路径，例如 AGENT_IN_CHROME_SOCK=$HOME/.aic/s（别用 /tmp——令牌目录跟着 socket 走，不能放进世界可写的目录）`
+              `用 STAGEFINCH_SOCK 指到一个短路径，例如 STAGEFINCH_SOCK=$HOME/.sf/s（别用 /tmp——令牌目录跟着 socket 走，不能放进世界可写的目录）`
           );
         }
         // EADDRINUSE 和 EEXIST 是**同一件事的两种报法**：这条路径上已经有东西了。
@@ -1646,7 +1646,7 @@ function createBridgeRuntime({
     try {
       authToken();
     } catch (e) {
-      process.stderr.write(`[agent-in-chrome] 建不出桥接令牌：${String(e?.message || e)}\n`);
+      process.stderr.write(`[stagefinch] 建不出桥接令牌：${String(e?.message || e)}\n`);
     }
   }
 
@@ -1682,7 +1682,7 @@ function createBridgeRuntime({
           // 宽限期里等到新浏览器；主动收了，没人调用就一直不起。代价只是那次调用多等一个
           // 冷启动（1~2s），而不是省下它。
           h.onLost(() => {
-            process.stderr.write("[agent-in-chrome] 浏览器退出了，下一次工具调用时重新拉起\n");
+            process.stderr.write("[stagefinch] 浏览器退出了，下一次工具调用时重新拉起\n");
           });
           // 从会话多半在浏览器起来之前就连上了（起浏览器要 1~2s），那时补发不出东西
           for (const c of peers) sendExtHello(c);
@@ -1692,7 +1692,7 @@ function createBridgeRuntime({
           // 什么线索都没有。留着进程，把原因原样报进每一次工具调用。
           cdpStarting = false;
           cdpError = String(e?.message || e);
-          process.stderr.write(`[agent-in-chrome] 自启浏览器失败：${cdpError}\n`);
+          process.stderr.write(`[stagefinch] 自启浏览器失败：${cdpError}\n`);
         }
       );
   }
@@ -1720,7 +1720,7 @@ function createBridgeRuntime({
     cdp.reconnect().then(
       () => {
         cdpRecovering = false;
-        process.stderr.write(`[agent-in-chrome] 浏览器退出了，已重新拉起（${Date.now() - t0}ms）\n`);
+        process.stderr.write(`[stagefinch] 浏览器退出了，已重新拉起（${Date.now() - t0}ms）\n`);
         // 新的工具层实例（同一个 sw.js，换了脚下的浏览器）要让从会话知道
         for (const c of peers) sendExtHello(c);
       },
@@ -1728,7 +1728,7 @@ function createBridgeRuntime({
         // 失败不锁死：把原因原样报进工具调用，下一次调用会再试一遍。
         cdpRecovering = false;
         cdpError = String(e?.message || e);
-        process.stderr.write(`[agent-in-chrome] 浏览器重新拉起失败：${cdpError}\n`);
+        process.stderr.write(`[stagefinch] 浏览器重新拉起失败：${cdpError}\n`);
       }
     );
   }

@@ -1,5 +1,5 @@
 /*
- * 本机运行时（~/.agent-in-chrome/agent-in-chrome）的后台静默自动更新。
+ * 本机运行时（~/.stagefinch/runtime）的后台静默自动更新。
  *
  * 设计约束：
  *   - 不阻塞：全部异步/后台子进程，绝不拖慢 MCP 握手或任何工具调用；
@@ -7,7 +7,7 @@
  *   - 不改客户端配置：只传 `--yes --no-agents`，同步运行时、native host 与 skill，不擅自改动各客户端 MCP 配置；
  *   - 不跨主版本：major 升级（如 0.x → 1.0）只提示不自动装，防破坏性变更；
  *   - 防并发与防风暴：原子排他锁文件 + 24h 启动节流 + 15min 失败退避；
- *   - 可关闭：AGENT_IN_CHROME_NO_AUTO_UPDATE=1 / AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1 / CI，或本地 git 检出自动跳过。
+ *   - 可关闭：STAGEFINCH_NO_AUTO_UPDATE=1 / STAGEFINCH_NO_UPDATE_NOTIFIER=1 / CI，或本地 git 检出自动跳过。
  */
 
 import fs from "node:fs";
@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 
 import { cleanVersion, isNewer } from "./update-notice.mjs";
 import { defaultDataDir, execArgs, readInstalledRuntimeVersion } from "./update-cli.mjs";
+import { readEnv } from "./env.mjs";
 
 const NPM = process.platform === "win32" ? "npm.cmd" : "npm";
 const DEFAULT_THROTTLE_MS = 24 * 60 * 60 * 1000;
@@ -31,8 +32,8 @@ function envTruthy(v) {
 
 /* 任一关闭开关生效即跳过自动更新 */
 export function autoUpdateDisabled(env = process.env) {
-  if (envTruthy(env.AGENT_IN_CHROME_NO_AUTO_UPDATE)) return true;
-  if (envTruthy(env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER)) return true;
+  if (envTruthy(readEnv("NO_AUTO_UPDATE", env))) return true;
+  if (envTruthy(readEnv("NO_UPDATE_NOTIFIER", env))) return true;
   if (env.CI) return true;
   return false;
 }
@@ -45,7 +46,7 @@ export function isMajorJump(latest, current) {
   return Number(a.split(".")[0]) > Number(b.split(".")[0]);
 }
 
-/* 判断当前代码是否直接运行在开发者的 git 检出目录里（而非 ~/.agent-in-chrome 运行时副本） */
+/* 判断当前代码是否直接运行在开发者的 git 检出目录里（而非 ~/.stagefinch/runtime 运行时副本） */
 export function isRunningFromGitCheckout(moduleUrl = import.meta.url) {
   try {
     const dir = path.dirname(fileURLToPath(moduleUrl));
@@ -108,7 +109,7 @@ function defaultSpawnUpdater({ cmd, args, logPath, onExit }) {
       stdio,
       detached: true,
       windowsHide: true,
-      env: { ...process.env, AGENT_IN_CHROME_NO_AUTO_UPDATE: "1" },
+      env: { ...process.env, STAGEFINCH_NO_AUTO_UPDATE: "1", AGENT_IN_CHROME_NO_AUTO_UPDATE: "1" },
     });
   } catch (e) {
     if (fd !== null) {
@@ -141,7 +142,7 @@ function defaultSpawnUpdater({ cmd, args, logPath, onExit }) {
  *
  * @param {object} opts
  * @param {string} opts.current 当前进程运行的版本号
- * @param {string} [opts.dataDir] 数据目录（默认 ~/.agent-in-chrome）
+ * @param {string} [opts.dataDir] 数据目录（默认 ~/.stagefinch）
  * @param {boolean} [opts.isGitCheckout] 是否处于本地 git 源码目录
  * @param {object} [opts.env] 环境变量对象（测试注入点）
  * @param {()=>number} [opts.now] 时钟（测试注入点）
@@ -242,7 +243,7 @@ export function createAutoUpdater({
       return { started: false, ...snapshot() };
     }
 
-    // 另一进程可能已经把新版落盘到 ~/.agent-in-chrome：读一眼磁盘版本，免重复拉包
+    // 另一进程可能已经把新版落盘到 ~/.stagefinch：读一眼磁盘版本，免重复拉包
     const onDisk = cleanVersion(readRuntimeVersion());
     if (onDisk && !isNewer(safe, onDisk)) {
       setState({ status: "updated", targetVersion: safe, updatedTo: onDisk, reason: "already-staged" });

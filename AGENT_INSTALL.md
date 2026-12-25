@@ -33,12 +33,12 @@ npx stagefinch@latest install --yes
 
 What this single command does (all reversible, all edited files backed up automatically):
 
-1. Installs the local runtime (`host.mjs`, `server.mjs`, `auto-update.mjs`, launchers) into `~/.agent-in-chrome/agent-in-chrome/` and installs `~/.local/bin/stagefinch` + `~/.local/bin/agent-in-chrome` on macOS/Linux.
-2. Writes the Native Messaging Host manifest (`org.liangai.agent_in_chrome`) for all detected Chromium browsers, whitelisting the official **Chrome Web Store** extension ID (`menddiogpdbejmgoeikokenecambioml`) and dev ID (`eknmigackgheebnojadpjepdoebpfnil`).
-3. Detects and registers the `stagefinch` MCP server (touching **only** that key and auto-cleaning legacy `agent-in-chrome` entries) across **19 supported clients**:
+1. Installs the local runtime (`host.mjs`, `server.mjs`, `auto-update.mjs`, launchers) into `~/.stagefinch/runtime/` and installs `~/.local/bin/stagefinch` on macOS/Linux.
+2. Writes the Native Messaging Host manifest (`dev.stagefinch.host`) for all detected Chromium browsers, whitelisting the official **Chrome Web Store** extension ID (`menddiogpdbejmgoeikokenecambioml`) and dev ID (`eknmigackgheebnojadpjepdoebpfnil`).
+3. Detects and registers the `stagefinch` MCP server (touching **only** that key and automatically migrating/cleaning legacy `agent-in-chrome` configs, wrappers, and data if upgrading from an older install) across **19 supported clients**:
    - `claude-code`, `claude-desktop`, `cursor`, `windsurf`, `codex`, `antigravity`, `gemini`, `opencode`, `kimi`, `trae`, `trae-cn`, `qoder-cli`, `qoder-cli-cn`, `qoder-ide`, `qoder-ide-cn`, `workbuddy`, `workbuddy-ai`, `zcode`, `deepseek-harness`.
-4. Copies the `stagefinch` skill (and all 7 workflow reference guides) into `~/.agent-in-chrome/skills/` and symlinks it into detected client skill directories (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/config/skills`, `~/.gemini/skills`, `~/.config/opencode/skills`, `~/.workbuddy/skills`, `~/.workbuddy-ai/skills`), skipping any non-managed existing directory.
-5. Generates a per-machine connection token (`~/.agent-in-chrome/token`, mode `0600`).
+4. Copies the `stagefinch` skill (and all 7 workflow reference guides) into `~/.stagefinch/skills/` and symlinks it into detected client skill directories (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/config/skills`, `~/.gemini/skills`, `~/.config/opencode/skills`, `~/.workbuddy/skills`, `~/.workbuddy-ai/skills`), skipping any non-managed existing directory.
+5. Generates a per-machine connection token (`~/.stagefinch/token`, mode `0600`).
 
 > Optional flags:
 > - Only register specific clients: `npx stagefinch@latest install --yes --agents=claude-code,cursor,codex`
@@ -74,7 +74,7 @@ Check the `2. Chrome 扩展` section in Step 2's output:
 <details>
 <summary>Offline / China fallback (only if the user cannot access the Chrome Web Store)</summary>
 
-Run `npx stagefinch check --print-config=json` and read `extension.dir` (typically `~/.agent-in-chrome/extension`). Then ask the user to:
+Run `npx stagefinch check --print-config=json` and read `extension.dir` (typically `~/.stagefinch/extension`). Then ask the user to:
 1. Open `chrome://extensions` and turn on **Developer mode** (top right).
 2. Click **Load unpacked** and choose the exact `extension.dir` path (on macOS press `⌘⇧G` to paste hidden paths).
 3. Verify the extension ID matches `extension.id` (`eknmigackgheebnojadpjepdoebpfnil`) and pin it to the toolbar.
@@ -107,7 +107,7 @@ Tell the user:
    - *"Check console errors and failed network requests on my current page"*
    - *"Capture the next API request on this page and export it as a runnable cURL command"*
 5. How updates & maintenance work:
-   - **Automatic updates**: Chrome updates the store extension automatically; the local MCP bridge auto-updates same-major versions silently in the background (opt-out with `AGENT_IN_CHROME_NO_AUTO_UPDATE=1`).
+   - **Automatic updates**: Chrome updates the store extension automatically; the local MCP bridge auto-updates same-major versions silently in the background (opt-out with `STAGEFINCH_NO_AUTO_UPDATE=1`).
    - Manual update: `npx stagefinch@latest update`
    - Self-check (run when no agent holds the bridge socket): `npx stagefinch check`
    - Uninstall (fully reversible): `npx stagefinch uninstall`
@@ -116,6 +116,6 @@ Tell the user:
 
 ## Security Rules for Installing Agents
 
-- Never read, copy, or print `~/.agent-in-chrome/token`, exported cookies, or unrelated API keys in client config files.
+- Never read, copy, or print `~/.stagefinch/token`, exported cookies, or unrelated API keys in client config files.
 - Never overwrite or delete unrelated MCP servers or user-managed skills.
 - Never silently restart the user's Chrome or IDE.

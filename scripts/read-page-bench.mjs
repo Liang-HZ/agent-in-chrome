@@ -14,8 +14,8 @@
 // 加 --sites 才会联网，那部分结果本来就不稳定，只用来看耗时量级。
 //
 // 环境变量：
-//   AGENT_IN_CHROME_E2E_LAUNCHER  MCP 启动器路径（默认 ~/.agent-in-chrome/agent-in-chrome/mcp-launcher.sh，Windows 是 .bat）
-//   AGENT_IN_CHROME_SOCK   桥接 socket（默认 ~/.agent-in-chrome/agent-in-chrome.sock）
+//   STAGEFINCH_E2E_LAUNCHER  MCP 启动器路径（默认 ~/.stagefinch/runtime/mcp-launcher.sh，Windows 是 .bat）
+//   STAGEFINCH_SOCK   桥接 socket（默认 ~/.stagefinch/bridge.sock）
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -23,16 +23,17 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { defaultMcpLauncher, spawnMcpLauncher } from "./launcher-spawn.mjs";
+import { readEnv } from "../mcp/env.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const LAUNCHER = process.env.AGENT_IN_CHROME_E2E_LAUNCHER || defaultMcpLauncher();
-const OUT_DIR = process.env.AGENT_IN_CHROME_BENCH_DIR || path.join(os.tmpdir(), "aic-read-page-bench");
+const LAUNCHER = readEnv("E2E_LAUNCHER") || defaultMcpLauncher();
+const OUT_DIR = readEnv("BENCH_DIR") || path.join(os.tmpdir(), "stagefinch-read-page-bench");
 
 const args = process.argv.slice(2);
 const saveAs = args.includes("--save") ? args[args.indexOf("--save") + 1] : null;
 const diffPair = args.includes("--diff") ? [args[args.indexOf("--diff") + 1], args[args.indexOf("--diff") + 2]] : null;
 const withSites = args.includes("--sites");
-const ROUNDS = Number(process.env.AGENT_IN_CHROME_BENCH_ROUNDS || 5);
+const ROUNDS = Number(readEnv("BENCH_ROUNDS") || 5);
 
 // ------------------------------------------------------------------ 对比模式
 
@@ -173,7 +174,7 @@ fixture.on("exit", (code, sig) => {
 process.on("exit", () => { fixtureStopping = true; try { fixture.kill(); } catch {} });
 
 function client(sessionId) {
-  const p = spawnMcpLauncher(LAUNCHER, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, AGENT_IN_CHROME_SESSION_ID: sessionId } });
+  const p = spawnMcpLauncher(LAUNCHER, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, STAGEFINCH_SESSION_ID: sessionId } });
   let buf = "";
   const w = new Map();
   let n = 0;

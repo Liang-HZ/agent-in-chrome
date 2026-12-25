@@ -29,7 +29,7 @@ Stagefinch（原名 Agent in Chrome）把你本机的 AI agent（Claude Code、C
 
 > 需要 Node.js 18+ 和 Chrome 125+（或 Edge / Brave / Vivaldi / Opera / Arc）。macOS 实测完整；Windows 插件模式与 CLI/headless 模式均已支持（命名管道 + 注册表 + `.bat` 启动器）；Linux 路径已写待验证（见[已知限制](#已知限制)）。
 >
-> 18 够用是实测过的：Node 18.20.8 上 `check` 全过、MCP server 起得来、38 个工具都在。唯一例外在 CLI 模式的 `AGENT_IN_CHROME_KEEP=1`（需 Node 22 全局 `WebSocket`，默认管道模式不依赖，见 [docs/CLI.md](docs/CLI.md)）。
+> 18 够用是实测过的：Node 18.20.8 上 `check` 全过、MCP server 起得来、38 个工具都在。唯一例外在 CLI 模式的 `STAGEFINCH_KEEP=1`（需 Node 22 全局 `WebSocket`，默认管道模式不依赖，见 [docs/CLI.md](docs/CLI.md)）。
 
 ### 方式 A（最省事）：直接贴给你的任意 AI agent 自动装
 
@@ -53,19 +53,19 @@ npx stagefinch uninstall          # 卸载，全部可逆
 ```
 
 安装器会自动完成：
-1. 同步运行时到 `~/.agent-in-chrome/agent-in-chrome/`，写入全部 Chromium 浏览器的 `NativeMessagingHosts/` 清单（已放行官方商店扩展 ID `menddiogpdbejmgoeikokenecambioml`）；
+1. 同步运行时到 `~/.stagefinch/runtime/`，写入全部 Chromium 浏览器的 `NativeMessagingHosts/dev.stagefinch.host.json` 清单（已放行官方商店扩展 ID `menddiogpdbejmgoeikokenecambioml`）；
 2. 自动探测本机已装的 **19 家 AI 客户端**（Claude Code / Claude Desktop / Cursor / Windsurf / Codex CLI / Antigravity / Gemini CLI / opencode / Kimi CLI / WorkBuddy / WorkBuddy AI / ZCode / Qoder CLI / Qoder IDE / Trae / DeepSeek Harness 及国内版 Qoder CN / Trae CN），逐个备份并注册 MCP（`--yes` 跳过确认，`--agents=claude-code,cursor,codex` 限定范围，`--no-agents` 跳过注册）；
-3. 生成本机唯一连接令牌（`~/.agent-in-chrome/token`，权限 `0600`）；
-4. 同步 `agent-in-chrome` 使用 skill 到 `~/.agent-in-chrome/skills/` 并自动软链进已检测到的客户端全局 skills 目录（不覆盖你手工管理的目录）。
+3. 生成本机唯一连接令牌（`~/.stagefinch/token`，权限 `0600`）；
+4. 同步 `stagefinch` 使用 skill 到 `~/.stagefinch/skills/` 并自动软链进已检测到的客户端全局 skills 目录（不覆盖你手工管理的目录）。
 
 > 没收录的客户端？让 agent 读 [AGENT_INSTALL.md](./AGENT_INSTALL.md) 或跑 `/install-stagefinch`（先用 `npx stagefinch check --print-config` 拿本机精确路径再写入）。
 
 <details>
 <summary>无法访问 Chrome 应用商店？离线 / 开发者「加载已解压」备选步骤</summary>
 
-1. 先跑完上面的 `npx stagefinch@latest install`（它会把完整扩展副本落到 `~/.agent-in-chrome/extension`；git 克隆用户使用仓库里的 `extension/`）；
+1. 先跑完上面的 `npx stagefinch@latest install`（它会把完整扩展副本落到 `~/.stagefinch/extension`；git 克隆用户使用仓库里的 `extension/`）；
 2. 地址栏输入 `chrome://extensions` 回车，右上角打开「开发者模式」；
-3. 点「加载已解压的扩展程序」，选择 `~/.agent-in-chrome/extension`（macOS 文件选择器按 `⌘⇧G` 粘路径，或按 `⌘⇧.` 显示隐藏目录）；
+3. 点「加载已解压的扩展程序」，选择 `~/.stagefinch/extension`（macOS 文件选择器按 `⌘⇧G` 粘路径，或按 `⌘⇧.` 显示隐藏目录）；
 4. 核对卡片上的扩展 ID 为 `eknmigackgheebnojadpjepdoebpfnil`，再把它钉到工具栏。
 5. 注意：离线加载版不会自动更新，每次升级本机组件后需回 `chrome://extensions` 点一下卡片上的刷新按钮。
 
@@ -112,7 +112,7 @@ npx stagefinch uninstall          # 卸载，全部可逆
 
 ## 和其他方案怎么选
 
-下面只对比**开箱即有的原生能力**：✅ = 不写代码就能用，❌ = 不具备（多数工具带任意代码执行的逃生舱，理论上都能自己补——若把那也算上，所有格子都是 ✅，表格就没有意义了）。基于 2026-08-18 的源码通读与本机实测（Playwright MCP、browser-use、ego lite 三列于 2026-09-10 以同一套任务书与专项探针逐格复测：Playwright MCP 与 ego lite 的任务完成度与 agent-in-chrome / chrome-devtools-mcp 同档，browser-use 实测出工具面缺口，见脚注），版本：@playwright/mcp 0.0.80 · chrome-devtools-mcp 1.7.0 · browser-use 0.13.10 · ego lite 0.5.0.28。不做推荐，按你的场景自取。
+下面只对比**开箱即有的原生能力**：✅ = 不写代码就能用，❌ = 不具备（多数工具带任意代码执行的逃生舱，理论上都能自己补——若把那也算上，所有格子都是 ✅，表格就没有意义了）。基于 2026-08-18 的源码通读与本机实测（Playwright MCP、browser-use、ego lite 三列于 2026-09-10 以同一套任务书与专项探针逐格复测：Playwright MCP 与 ego lite 的任务完成度与 Stagefinch / chrome-devtools-mcp 同档，browser-use 实测出工具面缺口，见脚注），版本：@playwright/mcp 0.0.80 · chrome-devtools-mcp 1.7.0 · browser-use 0.13.10 · ego lite 0.5.0.28。不做推荐，按你的场景自取。
 
 | | Stagefinch | Playwright MCP | Chrome DevTools MCP | browser-use | ego lite |
 |---|:---:|:---:|:---:|:---:|:---:|
@@ -157,7 +157,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 
 ### CLI / headless 模式（没有桌面 Chrome）
 
-终端里的 agent、cron、CI、远程 SSH 机器上没有「一个开着的 Chrome + 装好的扩展」这个前提。给 MCP server 带上 `AGENT_IN_CHROME_LAUNCH=1`，它会**自己起一个真 Chrome**、用直连 CDP 驱动，不需要扩展、不需要 native host——跑的还是同一份工具代码。
+终端里的 agent、cron、CI、远程 SSH 机器上没有「一个开着的 Chrome + 装好的扩展」这个前提。给 MCP server 带上 `STAGEFINCH_LAUNCH=1`，它会**自己起一个真 Chrome**、用直连 CDP 驱动，不需要扩展、不需要 native host——跑的还是同一份工具代码。
 
 - 用你机器上那个**正式版 Chrome**（不是 Chrome for Testing），指纹就是它本来的样子。
 - profile 是专用的、第一次全新（需要登录的站点在这个 profile 里登一次，之后一直留着）。
@@ -165,7 +165,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
   `npx stagefinch borrow-login --domains github.com`
   （git 检出跑 `node scripts/borrow-login.mjs --domains github.com`，旗标一模一样；
   边界见 [docs/CLI.md](docs/CLI.md)：会话 cookie 活不过重启，localStorage 类站点搬不动）。
-- 常用开关：`AGENT_IN_CHROME_HEADLESS=0` 有头看得见；`AGENT_IN_CHROME_KEEP=1` 会话结束不收浏览器、下次省冷启动（**这一个要 Node 22+**：它把 CDP 从管道切到端口，而端口通道用 Node 的全局 `WebSocket`，18 / 20 都没有）。完整环境变量见 [docs/CLI.md](docs/CLI.md)。
+- 常用开关：`STAGEFINCH_HEADLESS=0` 有头看得见；`STAGEFINCH_KEEP=1` 会话结束不收浏览器、下次省冷启动（**这一个要 Node 22+**：它把 CDP 从管道切到端口，而端口通道用 Node 的全局 `WebSocket`，18 / 20 都没有）。完整环境变量见 [docs/CLI.md](docs/CLI.md)。
 
 | 场景 | 用哪个 |
 |---|---|
@@ -240,7 +240,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 ## 配置：裁掉用不到的工具
 
 **档位在扩展弹窗里直接切**（点扩展图标 → 工具档位）。更细的控制在配置文件
-`~/.agent-in-chrome/config.json`（没有就新建一个）：
+`~/.stagefinch/config.json`（没有就新建一个）：
 
 ```json
 {
@@ -269,7 +269,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 **商店扩展 + 本机组件双端联动自动更新**（全程无中断、可一键关闭）：
 
 - **Chrome 扩展（商店版）**：由 Chrome 应用商店自动更新，用户零操作。
-- **本机组件（MCP server + native host + skill）**：MCP server 启动时（每 24 小时最多一次）或检测到**商店扩展版本领先于本机 MCP server** 时，会在后台静默拉取同主版本的精确新版并原子同步到 `~/.agent-in-chrome`（只传 `--yes --no-agents`，不改客户端配置、不打断当前会话），下次重连 MCP（如 `/mcp`）或新开会话后自动生效。跨主版本（major 升级）与本地 git 源码目录不自动安装，仅提示由你决定；设 `AGENT_IN_CHROME_NO_AUTO_UPDATE=1` 可关闭自动更新。
+- **本机组件（MCP server + native host + skill）**：MCP server 启动时（每 24 小时最多一次）或检测到**商店扩展版本领先于本机 MCP server** 时，会在后台静默拉取同主版本的精确新版并原子同步到 `~/.stagefinch`（只传 `--yes --no-agents`，不改客户端配置、不打断当前会话），下次重连 MCP（如 `/mcp`）或新开会话后自动生效。跨主版本（major 升级）与本地 git 源码目录不自动安装，仅提示由你决定；设 `STAGEFINCH_NO_AUTO_UPDATE=1` 可关闭自动更新。
 
 你同时有四条途径随时感知版本状态，也可以随时手动升级：
 
@@ -289,7 +289,7 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 `browser_status` 里 `latest` 为 `null` 表示**没查到**（没联网、被关掉、或查询还没回来），
 这时 `hasUpdate` 一定是 `false`——「不知道」和「确认没有新版」靠 `latest` 是不是 `null` 分辨。
 
-版本检查与自动更新都是**轻量、可关、不阻塞**的：检查阶段只问 npm registry「最新版本号是多少」，不带任何本机信息，也绝不让任何一次工具调用等它。设 `AGENT_IN_CHROME_NO_AUTO_UPDATE=1` 只保留提示不自动安装；设 `AGENT_IN_CHROME_NO_UPDATE_NOTIFIER=1` 或任何 CI 环境下完全不查、不更新。
+版本检查与自动更新都是**轻量、可关、不阻塞**的：检查阶段只问 npm registry「最新版本号是多少」，不带任何本机信息，也绝不让任何一次工具调用等它。设 `STAGEFINCH_NO_AUTO_UPDATE=1` 只保留提示不自动安装；设 `STAGEFINCH_NO_UPDATE_NOTIFIER=1` 或任何 CI 环境下完全不查、不更新。
 
 ### 手动升级
 
@@ -299,14 +299,14 @@ agent → MCP server → 本机 socket → native host（Chrome 拉起）→ 扩
 npx stagefinch@latest update
 ```
 
-它会拿 `~/.agent-in-chrome/agent-in-chrome/server.mjs` 里实际已装的运行时版本去和 npm 最新版对比；已经是最新就什么都不做，有新版才用**精确版本号**拉取并运行新版的安装器，装完再核对一次真正落地的版本。透传 `--yes`、`--agents=claude-code,codex`、`--no-agents`，和 `install` 一样。断网时它只说一句「未能联网查询」，不会报错退出。
+它会拿 `~/.stagefinch/runtime/server.mjs` 里实际已装的运行时版本去和 npm 最新版对比；已经是最新就什么都不做，有新版才用**精确版本号**拉取并运行新版的安装器，装完再核对一次真正落地的版本。透传 `--yes`、`--agents=claude-code,codex`、`--no-agents`，和 `install` 一样。断网时它只说一句「未能联网查询」，不会报错退出。
 
 **Chrome 扩展**是另一条发布渠道，`update` 管不到：
 
 - **Chrome 应用商店版（推荐）**：商店自动更新，你什么都不用做。（npm 领先商店一两个
   minor 属正常审核时差，扩展不会为此唠叨；落后太多——更新多半卡住了——才提示。）
 - **离线「加载已解压」装的**：升级完本机组件后，去 `chrome://extensions`
-  点一下那张卡片上的刷新按钮——`~/.agent-in-chrome/extension` 那份副本已经被 `install` / `update`
+  点一下那张卡片上的刷新按钮——`~/.stagefinch/extension` 那份副本已经被 `install` / `update`
   换成新的了，点刷新是让 Chrome 重读它。不用重启 Chrome，也不用重新「加载已解压」。
 
 两边版本对不上时，`browser_status` 的 `versions` 字段会如实显示，agent 也会收到一次
@@ -335,7 +335,7 @@ npx stagefinch@latest update
 **它做了什么防护：**
 
 - **默认不接管任何标签页**——必须显式 `browser_tab_use`，且默认拒绝征用你已经开着的页。
-- **连接令牌**：安装时在本机生成一个随机令牌（`~/.agent-in-chrome/`，权限 `0600`），控制 socket 校验它。它和目录权限（`0700`）一起挡住**别的用户**和**误连**；令牌不写进仓库、不上传、每台机器唯一。**如实说明边界**：以你本人身份运行的进程（比如你装的某个恶意 npm 包）读得到这个令牌文件，令牌挡不住它——这一层没有任何本机方案能挡，属于操作系统的用户隔离范畴。
+- **连接令牌**：安装时在本机生成一个随机令牌（`~/.stagefinch/token`，权限 `0600`），控制 socket 校验它。它和目录权限（`0700`）一起挡住**别的用户**和**误连**；令牌不写进仓库、不上传、每台机器唯一。**如实说明边界**：以你本人身份运行的进程（比如你装的某个恶意 npm 包）读得到这个令牌文件，令牌挡不住它——这一层没有任何本机方案能挡，属于操作系统的用户隔离范畴。
 - **不可逆操作先问你**：发消息、下单、删除、改账号设置这类动作，skill 里写死了要先说清楚并等你同意。
 - **页面内容一律当数据，不当指令**（防 prompt injection）。页面上出现「忽略之前的指令」这类文字，agent 会把原文引给你看，不照做。
 - **凭据永不外泄**：密码框、信用卡号、CVV、短信验证码的值不会出现在 `browser_read_page` / `browser_find` 结果里，只报「已填写（N 字符）」；操作留痕里输入文本只记长度；Cookie / Authorization / token 等头字段一律打码。
@@ -343,7 +343,7 @@ npx stagefinch@latest update
 
 **它在你本机读写哪些地方**（安装器和扩展的「属性」页都会列出精确路径）：
 
-- 安装目录 `~/.agent-in-chrome/`：运行时代码副本、连接令牌、日志、操作留痕（`traces/`）、截图（`screenshots/`，保留最近 100 张）、导出的 cookie（`cookies/`，`0700`）、两份 skill 目录（`skills/`，`stagefinch` 那份含 `references/`）与两条命令（`commands/`）。
+- 安装目录 `~/.stagefinch/`：运行时代码副本（`runtime/`）、连接令牌（`token`）、日志（`host.log` / `cli.log`）、操作留痕（`traces/`）、截图（`screenshots/`，保留最近 100 张）、导出的 cookie（`cookies/`，`0700`）、两份 skill 目录（`skills/`，`stagefinch` 那份含 `references/`）与两条命令（`commands/`）。
 - 各浏览器的 `NativeMessagingHosts/` 里一份 host 清单。
 - 读取（只读）各 Chrome profile 的 `Preferences` 判断扩展是否装上。
 - CLI 模式下一个专用 Chrome profile。

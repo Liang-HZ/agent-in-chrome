@@ -817,7 +817,7 @@ const TOOLS = [
 ];
 
 /**
- * 开发者工具：只在 AGENT_IN_CHROME_DEV=1 时注册进 tools/list。
+ * 开发者工具：只在 STAGEFINCH_DEV=1 时注册进 tools/list。
  *
  * 为什么单拎出来，而不是跟其他工具一起常驻：
  *   · 它只对**正在开发这个扩展的人**有用，对正常浏览任务零价值；
@@ -826,14 +826,14 @@ const TOOLS = [
  *     agent 手一滑就弄断了别的会话正在做的事。
  *
  * 扩展侧（extension/sw.js 的 reload_extension 处理器）照旧保留：这里关掉的只是
- * 「通过 MCP 暴露给模型」，开发时仍可用 AGENT_IN_CHROME_DEV=1 起 server，或者直接点扩展弹窗
+ * 「通过 MCP 暴露给模型」，开发时仍可用 STAGEFINCH_DEV=1 起 server，或者直接点扩展弹窗
  * 里的「重载扩展」按钮。
  */
 const DEV_TOOLS = [
   {
     name: "browser_reload_extension",
     description:
-      "[Dev-only, AGENT_IN_CHROME_DEV=1] Reload the Chrome extension to pick up code changes. The bridge " +
+      "[Dev-only, STAGEFINCH_DEV=1] Reload the Chrome extension to pick up code changes. The bridge " +
       "drops for 1-2s and ALL sessions' taken-over tabs are released — use only when you yourself are " +
       "developing this extension. Verify the version changed with browser_status afterwards.",
     inputSchema: obj({}),

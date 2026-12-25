@@ -280,7 +280,7 @@ process.stdin.on("data", (c) => {
     fs.writeFileSync(launcher, `#!/bin/sh\nexec ${process.execPath} ${stub} "$@"\n`);
   }
   fs.chmodSync(launcher, 0o755);
-  const env = { ...process.env, AGENT_IN_CHROME_E2E_LAUNCHER: launcher, AGENT_IN_CHROME_SOCK: path.join(tmp, "s.sock") };
+  const env = { ...process.env, STAGEFINCH_E2E_LAUNCHER: launcher, STAGEFINCH_SOCK: path.join(tmp, "s.sock") };
   const dry = spawnSync(process.execPath, [path.join(HERE, "e2e-sweep.mjs"), "--dry-run"], { encoding: "utf8", env, timeout: 30000 });
   check("`--dry-run` 退出码 0", dry.status === 0, String(dry.status) + (dry.stderr || ""));
   check("`--dry-run` 报出了那个游离会话", /e2e-stray-424242-zz/.test(dry.stdout || ""), dry.stdout);

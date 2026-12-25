@@ -1,6 +1,6 @@
 // 操作留痕（action trace）——**记录，不重放**。把每次工具调用的输入 / 成败 / 耗时 /
 // 结果摘要 / 当时的页面按序号记下来，让人和模型能回看断在哪、断掉的那一步前面干了什么。落点是
-// MCP server 进程内存（权威）+ ~/.agent-in-chrome/traces/<session>.jsonl（副本），
+// MCP server 进程内存（权威）+ ~/.stagefinch/traces/<session>.jsonl（副本），
 // 每会话一个文件（一个文件只有一个进程写）。**它明确不做自动恢复**：浏览器状态基本
 // 不可重放——ref 一定失效、页面可能已经导航走、点过的「提交」再点一次就是重复下单，
 // 所以判断权留给模型，不交给自动化。
@@ -21,7 +21,7 @@
 // 判断「从哪儿接着做、接着做之前要先确认什么」，判断权不交给自动化。
 //
 // 落在哪、为什么：
-//   · **MCP server 进程内存（权威）+ ~/.agent-in-chrome/traces/<session>.jsonl（副本）**
+//   · **MCP server 进程内存（权威）+ ~/.stagefinch/traces/<session>.jsonl（副本）**
 //   · 不用 chrome.storage.session：浏览器一关就没，而且 SW 随时被回收，写入会丢；
 //     要读还得过一趟桥接。
 //   · 不只用进程内存：agent 重启 / MCP server 崩溃就全没了，那正是用户说的
@@ -36,6 +36,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { looksLikeSecret, describe } from "./secret-shape.mjs";
+import { readEnv } from "./env.mjs";
 
 // ---------------------------------------------------------------- 体积上限
 //
@@ -351,7 +352,7 @@ export function fileNameFor(sessionId) {
 }
 
 export function defaultTraceDir() {
-  return process.env.AGENT_IN_CHROME_TRACE_DIR || path.join(os.homedir(), ".agent-in-chrome", "traces");
+  return readEnv("TRACE_DIR") || path.join(os.homedir(), ".stagefinch", "traces");
 }
 
 /*

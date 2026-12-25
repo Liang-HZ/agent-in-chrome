@@ -10,7 +10,7 @@ package-lock.json
 # 安装时按本机路径生成
 native-host/launcher.sh
 # 前台归还 helper 的本机编译产物（源码在同目录，装机时现编）
-native-host/mac-foreground/aic-fg
+native-host/mac-foreground/stagefinch-fg
 
 # 本地 IDE / 工具配置与临时文件
 *.log

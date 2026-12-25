@@ -8,12 +8,14 @@
     "node": ">=18"
   },
   "bin": {
-    "stagefinch": "bin/agent-in-chrome.mjs"
+    "stagefinch": "bin/stagefinch.mjs"
   },
   "files": [
     "bin/",
     "mcp/",
     "native-host/",
+    "!native-host/mac-foreground/stagefinch-fg",
+    "!native-host/launcher.sh",
     "extension/",
     "scripts/",
     "!scripts/e2e-browser.mjs",

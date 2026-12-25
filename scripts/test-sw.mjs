@@ -13251,7 +13251,8 @@ const framePageMock = (url, extra = {}) =>
   /** 起一个真的 MCP server，握手后问它 tools/list，拿到工具名列表就杀掉 */
   const listTools = (extraEnv) =>
     new Promise((resolve, reject) => {
-      const env = { ...process.env, AGENT_IN_CHROME_SOCK: path.join(TMP, `${sockN++}.sock`), AGENT_IN_CHROME_TRACE: "off", AGENT_IN_CHROME_SESSION_ID: "devtools-test" };
+      const env = { ...process.env, STAGEFINCH_SOCK: path.join(TMP, `${sockN++}.sock`), STAGEFINCH_TRACE: "off", STAGEFINCH_SESSION_ID: "devtools-test" };
+      delete env.STAGEFINCH_DEV;
       delete env.AGENT_IN_CHROME_DEV; // 别让跑测试的人自己的环境变量影响结论
       Object.assign(env, extraEnv);
       const p = spawn(process.execPath, [path.join(ROOT, "mcp", "server.mjs")], { stdio: ["pipe", "pipe", "pipe"], env });
@@ -13285,14 +13286,18 @@ const framePageMock = (url, extra = {}) =>
     });
 
   const def = await listTools({});
-  const dev = await listTools({ AGENT_IN_CHROME_DEV: "1" });
-  const off = await listTools({ AGENT_IN_CHROME_DEV: "0" });
+  const dev = await listTools({ STAGEFINCH_DEV: "1" });
+  const off = await listTools({ STAGEFINCH_DEV: "0" });
+  const legacyDev = await listTools({ AGENT_IN_CHROME_DEV: "1" });
+  const overrideOff = await listTools({ STAGEFINCH_DEV: "0", AGENT_IN_CHROME_DEV: "1" });
 
   check("默认不注册 browser_reload_extension", !def.includes("browser_reload_extension"), JSON.stringify(def.filter((n) => /reload/.test(n))));
   check("默认工具表照常给出正常浏览工具", def.includes("browser_new_tab") && def.includes("browser_trace"), `${def.length} 个`);
-  check("AGENT_IN_CHROME_DEV=1 时才注册 browser_reload_extension", dev.includes("browser_reload_extension"), JSON.stringify(dev.filter((n) => /reload/.test(n))));
+  check("STAGEFINCH_DEV=1 时才注册 browser_reload_extension", dev.includes("browser_reload_extension"), JSON.stringify(dev.filter((n) => /reload/.test(n))));
   check("开发者工具是加法：默认那些一个不少", def.every((n) => dev.includes(n)) && dev.length === def.length + 1, `默认 ${def.length} / dev ${dev.length}`);
-  check("AGENT_IN_CHROME_DEV=0 不算打开", !off.includes("browser_reload_extension"), JSON.stringify(off.filter((n) => /reload/.test(n))));
+  check("STAGEFINCH_DEV=0 不算打开", !off.includes("browser_reload_extension"), JSON.stringify(off.filter((n) => /reload/.test(n))));
+  check("旧前缀 AGENT_IN_CHROME_DEV=1 静默回落仍可打开", legacyDev.includes("browser_reload_extension"));
+  check("STAGEFINCH_DEV=0 压过旧前缀 AGENT_IN_CHROME_DEV=1", !overrideOff.includes("browser_reload_extension"));
   check("工具名不重复", new Set(dev).size === dev.length, `${dev.length} 个名字，去重后 ${new Set(dev).size}`);
 
   fs.rmSync(TMP, { recursive: true, force: true });
@@ -14821,10 +14826,13 @@ const askKeys = (st) => Object.keys(st.localStorage).filter((k) => k.startsWith(
   check("extension/update-check.js 的 PKG 与 package.json 的 name 一致", extPkg === pkgName, `ext=${extPkg} package=${pkgName}`);
   check("mcp/update-notice.mjs 的 PKG 与 package.json 的 name 一致", noticePkg === pkgName, `notice=${noticePkg} package=${pkgName}`);
   check("BIN 就是 package.json 的 bin 键，且不带 scope", noticeBin === Object.keys(JSON.parse(read("../package.json")).bin)[0] && !String(noticeBin).includes("/"), String(noticeBin));
-  // 存量标识不许跟着包名走 scope
+  // 纯 Stagefinch 落盘标识 + 存量迁移兼容守卫
   check(
-    "native host 名没变（改了 = 已装用户的浏览器再也找不到 host）",
-    read("../scripts/install.mjs").includes('const HOST_NAME = "org.liangai.agent_in_chrome";')
+    "native host 主名已切为 dev.stagefinch.host（同时保留 LEGACY_HOST_NAME 过渡迁移）",
+    read("../scripts/install.mjs").includes('const HOST_NAME = "dev.stagefinch.host";') &&
+      read("../scripts/install.mjs").includes('const LEGACY_HOST_NAME = "org.liangai.agent_in_chrome";') &&
+      read("../extension/sw.js").includes('const HOST_NAME = "dev.stagefinch.host";') &&
+      read("../extension/sw.js").includes('const LEGACY_HOST_NAME = "org.liangai.agent_in_chrome";')
   );
   check(
     "MCP 配置里那个键已统一为 stagefinch，且 OUR_NAMES 保留 agent-in-chrome 自动迁移清理",
@@ -14833,9 +14841,69 @@ const askKeys = (st) => Object.keys(st.localStorage).filter((k) => k.startsWith(
       read("../scripts/agents.mjs").includes('"agent-in-chrome"')
   );
   check(
-    "数据目录没变（改了 = 令牌、留痕、扩展稳定副本全部失联）",
-    read("../scripts/install.mjs").includes('path.join(HOME, ".agent-in-chrome")')
+    "数据目录与运行时目录已统一为 ~/.stagefinch 与 ~/.stagefinch/runtime",
+    read("../scripts/install.mjs").includes('path.join(HOME, ".stagefinch")') &&
+      read("../scripts/install.mjs").includes('path.join(DATA_DIR, "runtime")')
   );
+}
+
+// --- extension/sw.js connectNative D1 单次回落：dev.stagefinch.host -> org.liangai.agent_in_chrome
+{
+  const makeConnectEnv = () => {
+    const calls = [];
+    const ports = [];
+    const st = freshState();
+    const ch = makeChrome(st);
+    const origConnect = ch.runtime.connectNative;
+    ch.runtime.connectNative = (name) => {
+      calls.push(name);
+      const p = origConnect(name);
+      ports.push(p);
+      return p;
+    };
+    return { st, ch, calls, ports };
+  };
+
+  // 1) 主名 not-found（旧版 host 未装新清单）→ 立刻单次回落到 org.liangai.agent_in_chrome
+  {
+    const { st, ch, calls, ports } = makeConnectEnv();
+    loadSw(st, ch);
+    check("首次 connectNative 连主名 dev.stagefinch.host", calls.length === 1 && calls[0] === "dev.stagefinch.host", JSON.stringify(calls));
+    ch.runtime.lastError = { message: "Specified native messaging host not found." };
+    ports[0].onDisconnect._fire();
+    ch.runtime.lastError = undefined;
+    check(
+      "主名 not-found 且尚未收到过 host 消息时单次回落 org.liangai.agent_in_chrome",
+      calls.length === 2 && calls[1] === "org.liangai.agent_in_chrome",
+      JSON.stringify(calls)
+    );
+    // 回落那条也 not-found 时不再无限递归
+    ch.runtime.lastError = { message: "Specified native messaging host not found." };
+    ports[1].onDisconnect._fire();
+    ch.runtime.lastError = undefined;
+    check("回落名也 not-found 时停手不死循环", calls.length === 2, JSON.stringify(calls));
+  }
+
+  // 2) 非 not-found 错误（如 forbidden / exited）不回落旧名
+  {
+    const { st, ch, calls, ports } = makeConnectEnv();
+    loadSw(st, ch);
+    ch.runtime.lastError = { message: "Access to the specified native messaging host is forbidden." };
+    ports[0].onDisconnect._fire();
+    ch.runtime.lastError = undefined;
+    check("forbidden 不触发旧名回落", calls.length === 1 && calls[0] === "dev.stagefinch.host", JSON.stringify(calls));
+  }
+
+  // 3) 主名已经收到过消息（说明新清单存在且连通）后再断开 → 不回落旧名
+  {
+    const { st, ch, calls, ports } = makeConnectEnv();
+    loadSw(st, ch);
+    ports[0].onMessage._fire({ type: "pong" });
+    ch.runtime.lastError = { message: "Specified native messaging host not found." };
+    ports[0].onDisconnect._fire();
+    ch.runtime.lastError = undefined;
+    check("主名已连通收到消息后再断开时不回落旧名", calls.length === 1 && calls[0] === "dev.stagefinch.host", JSON.stringify(calls));
+  }
 }
 
 // --- 等桥接的宽限必须罩得住起浏览器的预算
@@ -17738,7 +17806,7 @@ console.log("\n\x1b[1m冷启动路径：别冻事件循环、别重复 spawn、�
       );
     const n = count(BL);
     check("200 行日志的 statSync 次数远少于 200（原来是每行一次）", n <= 5, `stat 了 ${n} 次`);
-    check("日志本身照写", fs.existsSync(path.join(tmp, ".agent-in-chrome", "agent-in-chrome.log")) || fs.readdirSync(path.join(tmp, ".agent-in-chrome")).length > 0);
+    check("日志本身照写", fs.existsSync(path.join(tmp, ".stagefinch", "cli.log")) || fs.readdirSync(path.join(tmp, ".stagefinch")).length > 0);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
@@ -17797,10 +17865,10 @@ console.log("\n\x1b[1mcli-browser.mjs：默认传输下必须能跑通\x1b[0m");
     !/^import\s[^;]*browser-launch\.mjs/m.test(src),
     (src.match(/^import\s[^;]*browser-launch\.mjs.*/m) || [""])[0]
   );
-  const keepAt = src.indexOf("AGENT_IN_CHROME_KEEP");
+  const keepAt = src.indexOf("STAGEFINCH_KEEP");
   const importAt = src.indexOf('await import("../mcp/cdp/browser-launch.mjs")');
   check("KEEP 的默认值设在 import browser-launch 之前", keepAt > 0 && importAt > keepAt, `keep@${keepAt} import@${importAt}`);
-  check("用 ??= 而不是硬赋值（用户显式指定仍然优先）", /AGENT_IN_CHROME_KEEP\s*\?\?=/.test(src));
+  check("只在 STAGEFINCH_KEEP 与 AGENT_IN_CHROME_KEEP 都未设时赋默认值（用户显式指定仍然优先）", /STAGEFINCH_KEEP === undefined && process\.env\.AGENT_IN_CHROME_KEEP === undefined/.test(src));
   check(
     "连接时两种传输都接得住（管道给 {pipe}，端口给 wsUrl）",
     /Browser\.connect\(info\.pipe \? \{ pipe: info\.pipe \} : info\.wsUrl\)/.test(src),
@@ -17812,10 +17880,12 @@ console.log("\n\x1b[1mcli-browser.mjs：默认传输下必须能跑通\x1b[0m");
   const run = (env) =>
     execFileSync(process.execPath, ["-e", 'import("' + pathToFileURL(path.join(ROOT, "mcp", "cdp", "browser-launch.mjs")).href + '").then((m) => console.log(String(m.USE_PIPE)))'], {
       encoding: "utf8",
-      env: { ...process.env, AGENT_IN_CHROME_CDP_TRANSPORT: "", ...env },
+      env: { ...process.env, STAGEFINCH_CDP_TRANSPORT: "", AGENT_IN_CHROME_CDP_TRANSPORT: "", ...env },
     }).trim();
-  check("默认（不设 KEEP）走管道", run({ AGENT_IN_CHROME_KEEP: "" }) === "true", run({ AGENT_IN_CHROME_KEEP: "" }));
-  check("KEEP=1 走端口（浏览器才留得住，烘热和 e2e 全靠这条）", run({ AGENT_IN_CHROME_KEEP: "1" }) === "false", run({ AGENT_IN_CHROME_KEEP: "1" }));
+  check("默认（不设 KEEP）走管道", run({ STAGEFINCH_KEEP: "", AGENT_IN_CHROME_KEEP: "" }) === "true", run({ STAGEFINCH_KEEP: "", AGENT_IN_CHROME_KEEP: "" }));
+  check("STAGEFINCH_KEEP=1 走端口（浏览器才留得住，烘热和 e2e 全靠这条）", run({ STAGEFINCH_KEEP: "1", AGENT_IN_CHROME_KEEP: "" }) === "false", run({ STAGEFINCH_KEEP: "1", AGENT_IN_CHROME_KEEP: "" }));
+  check("旧前缀 AGENT_IN_CHROME_KEEP=1 静默回落同样走端口", run({ STAGEFINCH_KEEP: undefined, AGENT_IN_CHROME_KEEP: "1" }) === "false");
+  check("STAGEFINCH_KEEP=\"\" 压过旧前缀 AGENT_IN_CHROME_KEEP=1（走管道）", run({ STAGEFINCH_KEEP: "", AGENT_IN_CHROME_KEEP: "1" }) === "true");
 }
 
 console.log("\n\x1b[1m日志轮转\x1b[0m");

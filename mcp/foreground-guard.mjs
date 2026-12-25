@@ -64,6 +64,7 @@ import { spawn as nodeSpawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readEnv } from "./env.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -84,9 +85,9 @@ const SAMPLE_THROTTLE_MS = 250;
 /* helper 二进制的候选位置。装完在运行时目录，仓库里在源码目录旁 */
 export function helperCandidates(base = HERE) {
   return [
-    process.env.AGENT_IN_CHROME_FG_HELPER,
-    path.join(base, "mac-foreground", "aic-fg"), // 装完：RUNTIME_DIR/mac-foreground/aic-fg
-    path.join(base, "..", "native-host", "mac-foreground", "aic-fg"), // 仓库检出
+    readEnv("FG_HELPER"),
+    path.join(base, "mac-foreground", "stagefinch-fg"), // 装完：RUNTIME_DIR/mac-foreground/stagefinch-fg
+    path.join(base, "..", "native-host", "mac-foreground", "stagefinch-fg"), // 仓库检出
   ].filter(Boolean);
 }
 
@@ -122,7 +123,7 @@ export function createForegroundGuard({
   now = Date.now,
   armTtlMs = ARM_TTL_MS,
   log = () => {},
-  enabled = process.env.AGENT_IN_CHROME_NO_FG_GUARD !== "1",
+  enabled = readEnv("NO_FG_GUARD") !== "1",
 } = {}) {
   const stats = {
     mode: "off", // "off" | "helper" | "fallback"
@@ -224,7 +225,7 @@ export function createForegroundGuard({
     helperPath = findHelper(base, exists);
     if (!helperPath) {
       stats.mode = "fallback";
-      log({ t: "mode", mode: "fallback", why: "没找到 aic-fg helper" });
+      log({ t: "mode", mode: "fallback", why: "没找到 stagefinch-fg helper" });
       return;
     }
     try {
@@ -350,7 +351,7 @@ export function createForegroundGuard({
  * 而 helper 的 stdin/stdout 平时是没人抄的。默认关闭，写不出文件就当没有，绝不影响调用。
  */
 function traceLogger() {
-  const f = process.env.AGENT_IN_CHROME_FG_TRACE;
+  const f = readEnv("FG_TRACE");
   if (!f) return () => {};
   return (ev) => {
     try {

@@ -1,6 +1,6 @@
 // 属性页：把「它现在是什么状态、有没有新版」填进静态说明里。
 // 路径类信息不在这里现算——扩展进程看不到文件系统，真实绝对路径让用户跑
-// `npx stagefinch check` 去拿，页面上只写约定位置（~/.agent-in-chrome/…）。
+// `npx stagefinch check` 去拿，页面上只写约定位置（~/.stagefinch/…）。
 
 const $ = (id) => document.getElementById(id);
 
@@ -17,7 +17,7 @@ chrome.runtime.sendMessage({ type: "popup-status" }, (s) => {
 });
 
 // native host 名字写死在 sw.js 里；这里保持同一常量，避免两处漂移时页面说谎
-$("hostname").textContent = "org.liangai.agent_in_chrome.json";
+$("hostname").textContent = "dev.stagefinch.host.json";
 
 (async () => {
   const current = chrome.runtime.getManifest().version;

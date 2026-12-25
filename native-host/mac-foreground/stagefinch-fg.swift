@@ -1,4 +1,4 @@
-// aic-fg —— 「本机侧因果归还前台」的观测/执行 helper（只在 macOS 上存在）。
+// stagefinch-fg —— 「本机侧因果归还前台」的观测/执行 helper（只在 macOS 上存在）。
 //
 // 为什么需要它：页面自开的新页（target=_blank / window.open / 表单 target / 中键 /
 // Cmd 点击）会让 Chrome 把**整个 app** 提到前台。那一行在 Chromium 浏览器进程里写死

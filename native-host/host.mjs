@@ -14,8 +14,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SOCK = process.env.AGENT_IN_CHROME_SOCK || path.join(os.homedir(), ".agent-in-chrome", "agent-in-chrome.sock");
-const LOG = path.join(os.homedir(), ".agent-in-chrome", "agent-in-chrome-host.log");
+const RAW_SOCK = process.env.STAGEFINCH_SOCK !== undefined ? process.env.STAGEFINCH_SOCK : process.env.AGENT_IN_CHROME_SOCK;
+const SOCK = RAW_SOCK || path.join(os.homedir(), ".stagefinch", "bridge.sock");
+const LOG = path.join(os.homedir(), ".stagefinch", "host.log");
 const PING_MS = 20_000;
 const RECONNECT_MS = 1_000;
 /**
@@ -165,7 +166,7 @@ process.stdin.on("error", (e) => {
 /**
  * 令牌模块在哪，取决于这份 host.mjs 是从哪儿跑起来的：
  *   仓库里   native-host/host.mjs  ← 令牌在 ../mcp/token.mjs
- *   装好后   ~/.agent-in-chrome/agent-in-chrome/host.mjs  ← 和 mcp/*.mjs 摊平在同一层，
+ *   装好后   ~/.stagefinch/runtime/host.mjs  ← 和 mcp/*.mjs 摊平在同一层，
  *            所以是 ./token.mjs（见 scripts/install.mjs 的 syncRuntime）
  * 两种布局的相对路径不可能同时成立，所以按「哪一份真的在旁边」来挑。
  * server.mjs 不需要这套：它和 mcp/*.mjs 在两种布局里都是同级的。

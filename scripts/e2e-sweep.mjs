@@ -47,6 +47,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import { defaultMcpLauncher, spawnMcpLauncher } from "./launcher-spawn.mjs";
+import { readEnv } from "../mcp/env.mjs";
 
 /** 只认这个前缀。别的会话（用户真在用的、别的 agent 的）一概不看 */
 export const E2E_PREFIX = "e2e-";
@@ -122,9 +123,10 @@ export function pickStraySessions({ otherSessions, registry = [], isAlive }) {
 // close_all scope:"session"（绝不用 scope:"all"，那会关掉用户正用着的页）。
 /** 登记表的位置：和 e2e-browser.mjs 里的算法必须一致，否则护不住并发跑着的那一轮 */
 function registryPath() {
-  const base = process.env.AGENT_IN_CHROME_SOCK
-    ? path.dirname(path.resolve(process.env.AGENT_IN_CHROME_SOCK))
-    : path.join(os.homedir(), ".agent-in-chrome");
+  const sock = readEnv("SOCK");
+  const base = sock
+    ? path.dirname(path.resolve(sock))
+    : path.join(os.homedir(), ".stagefinch");
   return path.join(base, "e2e-runs.json");
 }
 
@@ -155,10 +157,10 @@ function pidAlive(pid) {
  */
 function sweepClient(sessionId) {
   const launcher =
-    process.env.AGENT_IN_CHROME_E2E_LAUNCHER || defaultMcpLauncher();
+    readEnv("E2E_LAUNCHER") || defaultMcpLauncher();
   const p = spawnMcpLauncher(launcher, {
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, AGENT_IN_CHROME_SESSION_ID: sessionId, AGENT_IN_CHROME_TRACE: "off" },
+    env: { ...process.env, STAGEFINCH_SESSION_ID: sessionId, STAGEFINCH_TRACE: "off" },
   });
   let buf = "";
   const waiters = new Map();

@@ -88,8 +88,13 @@ console.log("\n\x1b[1mP1-2 update-notice 远程版本号提示注入\x1b[0m");
   // update-notice 在 CI 环境（process.env.CI）和用户显式关闭时整个不查——这正是产品
   // 行为，但会让下面四条断言在任何 CI 上必挂而本机全绿。测试关心的是注入剥离逻辑，
   // 不是开关逻辑，所以先把这两个开关摘掉，测完原样放回。
-  const savedEnv = { CI: process.env.CI, AGENT_IN_CHROME_NO_UPDATE_NOTIFIER: process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER };
+  const savedEnv = {
+    CI: process.env.CI,
+    STAGEFINCH_NO_UPDATE_NOTIFIER: process.env.STAGEFINCH_NO_UPDATE_NOTIFIER,
+    AGENT_IN_CHROME_NO_UPDATE_NOTIFIER: process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER,
+  };
   delete process.env.CI;
+  delete process.env.STAGEFINCH_NO_UPDATE_NOTIFIER;
   delete process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER;
   const drive = async (latest) => {
     const n = createUpdateNotice({ current: "0.1.0", fetcher: () => Promise.resolve(latest) });
@@ -201,9 +206,12 @@ console.log("\n\x1b[1mP0 路径守卫：别名（8.3 短名 / 软链）不得绕
     fs.rmSync(dir, { recursive: true, force: true });
   }
 
-  // 往严了改不能把正常用法堵死：数据目录仍须放行
+  // 往严了改不能把正常用法堵死：数据目录仍须放行（同时守护 ~/.stagefinch/runtime 与 ~/.stagefinch/token 不可写）
+  check("新运行时目录写侧被拦", hit(WRITE_DENY, path.join(home, ".stagefinch", "runtime", "server.mjs")));
+  check("新令牌文件写侧被拦", hit(WRITE_DENY, path.join(home, ".stagefinch", "token")));
+  check("新数据目录读侧被拦", hit(SENSITIVE, path.join(home, ".stagefinch", "token")));
   for (const ok of ["screenshots/a.png", "cookies/x.json", "traces/t.jsonl"]) {
-    const p = path.join(home, ".agent-in-chrome", ...ok.split("/"));
+    const p = path.join(home, ".stagefinch", ...ok.split("/"));
     check(`正常写入目标未被误伤：${ok}`, !hit(WRITE_DENY, p));
   }
   check("普通下载目录未被误伤", !hit(WRITE_DENY, path.join(home, "Downloads", "report.html")));
@@ -227,16 +235,16 @@ const waitFor = async (fn, ms = 8000) => {
   }
   return false;
 };
-/** 沙盒：socket、令牌、日志全在临时目录里，绝不碰用户真实的 ~/.agent-in-chrome */
+/** 沙盒：socket、令牌、日志全在临时目录里，绝不碰用户真实的 ~/.stagefinch */
 function sandbox(tag) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `aic-${tag}-`));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `sf-${tag}-`));
   const home = path.join(dir, "home");
-  fs.mkdirSync(path.join(home, ".agent-in-chrome"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".stagefinch"), { recursive: true });
   return {
     dir,
     home,
     sock: path.join(dir, `${tag}.sock`),
-    env: { ...process.env, USERPROFILE: home, HOME: home, AGENT_IN_CHROME_TRACE: "0" },
+    env: { ...process.env, USERPROFILE: home, HOME: home, STAGEFINCH_TRACE: "0" },
     clean: () => {
       try {
         fs.rmSync(dir, { recursive: true, force: true });
@@ -247,7 +255,7 @@ function sandbox(tag) {
 /** 起一个真 MCP server，说 JSON-RPC */
 function mcpServer(box, extraEnv = {}) {
   const p = spawn(process.execPath, [SERVER], {
-    env: { ...box.env, AGENT_IN_CHROME_SOCK: box.sock, ...extraEnv },
+    env: { ...box.env, STAGEFINCH_SOCK: box.sock, ...extraEnv },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let buf = "";
@@ -434,7 +442,7 @@ if (bridgeEndpoint(path.join(os.tmpdir(), "probe.sock")) === path.join(os.tmpdir
   const S = mcpServer(box);
   await S.rpc("initialize", { protocolVersion: "2024-11-05" });
   // 受害者二：真 native host
-  const h = spawn(process.execPath, [HOST], { env: { ...box.env, AGENT_IN_CHROME_SOCK: box.sock }, stdio: ["pipe", "pipe", "pipe"] });
+  const h = spawn(process.execPath, [HOST], { env: { ...box.env, STAGEFINCH_SOCK: box.sock }, stdio: ["pipe", "pipe", "pipe"] });
   const toExt = [];
   let hb = Buffer.alloc(0);
   h.stdout.on("data", (chunk) => {
@@ -532,7 +540,7 @@ console.log("\n\x1b[1mP4-1c host 撞上拿不出反向证明的对端：就地�
   await new Promise((r) => squatter.listen(EP, r));
 
   const h = spawn(process.execPath, [HOST], {
-    env: { ...box.env, AGENT_IN_CHROME_SOCK: box.sock },
+    env: { ...box.env, STAGEFINCH_SOCK: box.sock },
     stdio: ["pipe", "pipe", "pipe"],
   });
   const exited = await new Promise((res) => {
@@ -544,7 +552,7 @@ console.log("\n\x1b[1mP4-1c host 撞上拿不出反向证明的对端：就地�
   });
   check("反向证明对不上时 host 就地退出（原来是留着进程空转，桥接死了没人救）", exited === 1, `exit=${JSON.stringify(exited)}`);
   check("退出之前只握了一次手，没有一轮轮重连上去送机会", helloSeen === 1, `hello ×${helloSeen}`);
-  const hostLog = path.join(box.home, ".agent-in-chrome", "agent-in-chrome-host.log");
+  const hostLog = path.join(box.home, ".stagefinch", "host.log");
   const logText = fs.existsSync(hostLog) ? fs.readFileSync(hostLog, "utf8") : "";
   check("日志里写清了为什么退出（否则表现只是「扩展突然连不上」）", /拿不出令牌的进程占着/.test(logText), oneline(logText.slice(-300)));
   check("撞上去这一趟令牌一个字节都没过线", !got.some((l) => l.includes(getToken(box.dir))), oneline(got.join(" | ")));
@@ -749,7 +757,7 @@ console.log("\n\x1b[1mP4-2b 桥接行为：握手窗口 / 代发记账 / 分块�
   const TOKEN = getToken(box.dir);
   const EP = bridgeEndpoint(box.sock);
   // 代发条目的寿命是 CALL_TIMEOUT_MS + 5s，把超时压到 300ms 才等得起
-  const S = mcpServer(box, { AGENT_IN_CHROME_TIMEOUT_MS: "300" });
+  const S = mcpServer(box, { STAGEFINCH_TIMEOUT_MS: "300" });
   await S.rpc("initialize", { protocolVersion: "2024-11-05" });
   await waitFor(async () => {
     const d = dial(EP);
@@ -910,7 +918,7 @@ console.log("\n\x1b[1mP4-2c 工具管线：截图落盘 / 参数不过桥 / 探�
   check("落盘摘要的行数是这份载荷真实的行数", JSON.parse(evText).lines === 1, evText.slice(0, 120));
 
   // (d) browser_trace：session 和 step 同给时按 step 取一条
-  const traceDir = path.join(box.home, ".agent-in-chrome", "traces");
+  const traceDir = path.join(box.home, ".stagefinch", "traces");
   fs.mkdirSync(traceDir, { recursive: true });
   fs.writeFileSync(
     path.join(traceDir, "old-run.jsonl"),
@@ -948,7 +956,7 @@ console.log("\n\x1b[1mP4-2d 桥接断着时的超时分型：探针发不出去 
   const TOKEN = getToken(box.dir);
   const EP = bridgeEndpoint(box.sock);
   // 超时压到 400ms：这条用例要的是「超时之后怎么分型」，不是真等 60 秒
-  const S = mcpServer(box, { AGENT_IN_CHROME_TIMEOUT_MS: "400" });
+  const S = mcpServer(box, { STAGEFINCH_TIMEOUT_MS: "400" });
   await S.rpc("initialize", { protocolVersion: "2024-11-05" });
   await waitFor(async () => {
     const d = dial(EP);
@@ -985,7 +993,7 @@ console.log("\n\x1b[1mP4-2d 桥接断着时的超时分型：探针发不出去 
   const box = sandbox("probe2");
   const TOKEN = getToken(box.dir);
   const EP = bridgeEndpoint(box.sock);
-  const S = mcpServer(box, { AGENT_IN_CHROME_TIMEOUT_MS: "400" });
+  const S = mcpServer(box, { STAGEFINCH_TIMEOUT_MS: "400" });
   await S.rpc("initialize", { protocolVersion: "2024-11-05" });
   await waitFor(async () => {
     const d = dial(EP);
@@ -1009,7 +1017,7 @@ console.log("\n\x1b[1mP4-3 native host 的缓冲上限\x1b[0m");
   // (a) 长度前缀不做校验 → 流一错位就永远凑不满、每个字节都攒着，再也不吐帧
   const box = sandbox("frame");
   getToken(box.dir);
-  const h = spawn(process.execPath, [HOST], { env: { ...box.env, AGENT_IN_CHROME_SOCK: box.sock }, stdio: ["pipe", "pipe", "pipe"] });
+  const h = spawn(process.execPath, [HOST], { env: { ...box.env, STAGEFINCH_SOCK: box.sock }, stdio: ["pipe", "pipe", "pipe"] });
   let exited = null;
   h.on("exit", (c) => (exited = c));
   h.stdin.on("error", () => {});
@@ -1021,7 +1029,7 @@ console.log("\n\x1b[1mP4-3 native host 的缓冲上限\x1b[0m");
   h.stdin.write(Buffer.alloc(1024 * 64, 0x41));
   const bailed = await waitFor(() => exited !== null, 8000);
   check("离谱的长度前缀会被拒（不再静默攒到内存耗尽）", bailed, `进程还活着，exit=${exited}`);
-  const LOG = path.join(box.home, ".agent-in-chrome", "agent-in-chrome-host.log");
+  const LOG = path.join(box.home, ".stagefinch", "host.log");
   const logText = (() => {
     try {
       return fs.readFileSync(LOG, "utf8");
@@ -1054,9 +1062,9 @@ console.log("\n\x1b[1mP4-3 native host 的缓冲上限\x1b[0m");
     pump();
   });
   await new Promise((r) => flooder.listen(EP, r));
-  const h = spawn(process.execPath, [HOST], { env: { ...box.env, AGENT_IN_CHROME_SOCK: box.sock }, stdio: ["pipe", "pipe", "pipe"] });
+  const h = spawn(process.execPath, [HOST], { env: { ...box.env, STAGEFINCH_SOCK: box.sock }, stdio: ["pipe", "pipe", "pipe"] });
   h.stdout.resume();
-  const LOG = path.join(box.home, ".agent-in-chrome", "agent-in-chrome-host.log");
+  const LOG = path.join(box.home, ".stagefinch", "host.log");
   const capped = await waitFor(() => {
     try {
       return /单行超过/.test(fs.readFileSync(LOG, "utf8"));
@@ -1084,7 +1092,7 @@ console.log("\n\x1b[1mP4-4 Windows 上 CLI/headless 模式可用（0.55.x 的拒
         "file:///" + SERVER.replace(/\\/g, "/")
       )})`;
       const p = spawn(process.execPath, ["--input-type=module", "-e", code], {
-        env: { ...box.env, AGENT_IN_CHROME_SOCK: box.sock, ...env },
+        env: { ...box.env, STAGEFINCH_SOCK: box.sock, ...env },
         stdio: ["pipe", "pipe", "pipe"],
       });
       let err = "";
@@ -1102,8 +1110,8 @@ console.log("\n\x1b[1mP4-4 Windows 上 CLI/headless 模式可用（0.55.x 的拒
 
   // P1-1：CDP 懒启动 —— initialize + tools/list 阶段不触发 findBrowser / 启动浏览器；
   // 直到真正收到 tools/call 才会调 startCdpMode() 并尝试 findBrowser，
-  // 此时找不到浏览器才会在 stderr 报出「自启浏览器失败」并点名 AGENT_IN_CHROME_BIN。
-  const initOnly = await runAs("win32", { AGENT_IN_CHROME_LAUNCH: "1", AGENT_IN_CHROME_BIN: "C:\\nope\\chrome.exe" });
+  // 此时找不到浏览器才会在 stderr 报出「自启浏览器失败」并点名 STAGEFINCH_BIN。
+  const initOnly = await runAs("win32", { STAGEFINCH_LAUNCH: "1", STAGEFINCH_BIN: "C:\\nope\\chrome.exe" });
   check("win32 + LAUNCH=1 照常启动（不再拒绝）", initOnly.code === null, `exit=${initOnly.code} ${oneline(initOnly.err, 200)}`);
   check("拒绝文案不会再出现", !/拒绝启动|不支持 CLI\/headless/.test(initOnly.err), oneline(initOnly.err, 200));
   check("懒启动：仅连入不调工具时不触发自启浏览器报错", !/自启浏览器失败/.test(initOnly.err), oneline(initOnly.err, 200));
@@ -1111,7 +1119,7 @@ console.log("\n\x1b[1mP4-4 Windows 上 CLI/headless 模式可用（0.55.x 的拒
   const callWin = await new Promise((res) => {
     const code = `Object.defineProperty(process,'platform',{value:"win32"});import(${JSON.stringify("file:///" + SERVER.replace(/\\/g, "/"))})`;
     const p = spawn(process.execPath, ["--input-type=module", "-e", code], {
-      env: { ...box.env, AGENT_IN_CHROME_SOCK: box.sock, AGENT_IN_CHROME_LAUNCH: "1", AGENT_IN_CHROME_BIN: "C:\\nope\\chrome.exe" },
+      env: { ...box.env, STAGEFINCH_SOCK: box.sock, STAGEFINCH_LAUNCH: "1", STAGEFINCH_BIN: "C:\\nope\\chrome.exe" },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let err = "";
@@ -1124,12 +1132,12 @@ console.log("\n\x1b[1mP4-4 Windows 上 CLI/headless 模式可用（0.55.x 的拒
   });
   check(
     "真正 tools/call 后起不了浏览器的原因报得出来（点名 BIN，进程不死）",
-    callWin.code === null && /自启浏览器失败/.test(callWin.err) && /AGENT_IN_CHROME_BIN|nope/.test(callWin.err),
+    callWin.code === null && /自启浏览器失败/.test(callWin.err) && /STAGEFINCH_BIN|nope/.test(callWin.err),
     oneline(callWin.err, 300)
   );
 
   // 反向：别的平台从来没被拦过，别让撤闸顺手把谁拦上
-  const mac = await runAs("darwin", { AGENT_IN_CHROME_LAUNCH: "1" });
+  const mac = await runAs("darwin", { STAGEFINCH_LAUNCH: "1" });
   check("非 win32 不受影响（没有被这道闸拦下）", !/不支持 CLI\/headless/.test(mac.err), oneline(mac.err));
   // 桌面模式在任何平台都不该被拦
   const desktop = await runAs("win32", {});
@@ -1545,17 +1553,17 @@ console.log("\n\x1b[1mP4-8 batch 顶层 tabId 只注入 schema 里有 tabId 的�
   box.clean();
 }
 
-// --------------------------------- P4-9 AGENT_IN_CHROME_TIMEOUT_MS 写坏了不许变成 0ms
+// --------------------------------- P4-9 STAGEFINCH_TIMEOUT_MS 写坏了不许变成 0ms
 //
 // `Number("abc")` → NaN → `setTimeout(fn, NaN)` 等价于 0ms，于是每一次调用都在发出去
 // 的那一刻就超时。故障形状是「浏览器明明连着，每条命令都说超时」，而真正的原因在
 // 一个环境变量的拼写上——没人查得到。
-console.log("\n\x1b[1mP4-9 AGENT_IN_CHROME_TIMEOUT_MS 非数字要退回默认值\x1b[0m");
+console.log("\n\x1b[1mP4-9 STAGEFINCH_TIMEOUT_MS 非数字要退回默认值\x1b[0m");
 {
   const box = sandbox("timeout-env");
   const TOKEN = getToken(box.dir);
   const EP = bridgeEndpoint(box.sock);
-  const S = mcpServer(box, { AGENT_IN_CHROME_TIMEOUT_MS: "abc" });
+  const S = mcpServer(box, { STAGEFINCH_TIMEOUT_MS: "abc" });
   await S.rpc("initialize", { protocolVersion: "2024-11-05" });
   await waitFor(async () => {
     const d = dial(EP);
@@ -1582,7 +1590,7 @@ console.log("\n\x1b[1mP4-9 AGENT_IN_CHROME_TIMEOUT_MS 非数字要退回默认�
   clearInterval(pump);
   const text = r?.result?.content?.[0]?.text || JSON.stringify(r || {});
   check("环境变量写坏时调用照常成功（旧代码立刻超时）", /connected/.test(text) && !/超时/.test(text), oneline(text, 300));
-  check("而且在 stderr 上明说这个值被忽略了", /AGENT_IN_CHROME_TIMEOUT_MS/.test(S.errText()), oneline(S.errText(), 300));
+  check("而且在 stderr 上明说这个值被忽略了", /STAGEFINCH_TIMEOUT_MS/.test(S.errText()), oneline(S.errText(), 300));
 
   h.c.destroy();
   S.kill();
@@ -1818,7 +1826,7 @@ console.log("\n\x1b[1mP0-3 / P1-2 / P1-3: fetch 落盘凭据闸、占位符拦�
   const box = sandbox("root-cwd");
   const S = spawn(process.execPath, [SERVER], {
     cwd: "/",
-    env: { ...box.env, AGENT_IN_CHROME_SOCK: box.sock },
+    env: { ...box.env, STAGEFINCH_SOCK: box.sock },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let buf = "";
@@ -1912,19 +1920,19 @@ console.log("\n\x1b[1mSecurity Catches #1–#4 & A-11: browser_set 留痕脱敏�
   );
   fs.rmSync(trDir, { recursive: true, force: true });
 
-  // A-11: AGENT_IN_CHROME_TRACE=0 / false / off / no 真正禁用 trace 落盘，且 e2e-sweep.mjs 显式设 off
+  // A-11: STAGEFINCH_TRACE=0 / false / off / no 真正禁用 trace 落盘，且 e2e-sweep.mjs 显式设 off
   const sweepSrc = fs.readFileSync(path.join(ROOT, "scripts", "e2e-sweep.mjs"), "utf8");
-  check('A-11: scripts/e2e-sweep.mjs 子进程显式注入 AGENT_IN_CHROME_TRACE: "off"', /AGENT_IN_CHROME_TRACE:\s*["']off["']/.test(sweepSrc));
+  check('A-11: scripts/e2e-sweep.mjs 子进程显式注入 STAGEFINCH_TRACE: "off"', /STAGEFINCH_TRACE:\s*["']off["']/.test(sweepSrc));
   {
     const box0 = sandbox("trace-off-zero");
     const trZeroDir = path.join(box0.dir, "traces-zero");
-    const S0 = mcpServer(box0, { AGENT_IN_CHROME_TRACE: "0", AGENT_IN_CHROME_TRACE_DIR: trZeroDir });
+    const S0 = mcpServer(box0, { STAGEFINCH_TRACE: "0", STAGEFINCH_TRACE_DIR: trZeroDir });
     await S0.rpc("initialize", { protocolVersion: "2024-11-05" });
     await S0.rpc("tools/call", { name: "browser_status", arguments: {} });
     const traceRes0 = await S0.rpc("tools/call", { name: "browser_trace", arguments: {} });
     const traceTxt0 = traceRes0?.result?.content?.[0]?.text || "";
     const files0 = fs.existsSync(trZeroDir) ? fs.readdirSync(trZeroDir) : [];
-    check("A-11: AGENT_IN_CHROME_TRACE=0 时 enabled:false 且 0 个 trace 文件落盘", /"enabled":\s*false/.test(traceTxt0) && files0.length === 0, JSON.stringify({ traceTxt0, files0 }));
+    check("A-11: STAGEFINCH_TRACE=0 时 enabled:false 且 0 个 trace 文件落盘", /"enabled":\s*false/.test(traceTxt0) && files0.length === 0, JSON.stringify({ traceTxt0, files0 }));
     S0.kill();
     await sleep(150);
     box0.clean();
@@ -2192,7 +2200,7 @@ console.log("\n\x1b[1mSecurity Catches #1–#4 & A-11: browser_set 留痕脱敏�
     const TOKEN = getToken(boxPin.dir);
     const EP = bridgeEndpoint(boxPin.sock);
     const pinTraceDir = path.join(boxPin.dir, "traces-pin");
-    const SPin = mcpServer(boxPin, { AGENT_IN_CHROME_TRACE: "1", AGENT_IN_CHROME_TRACE_DIR: pinTraceDir });
+    const SPin = mcpServer(boxPin, { STAGEFINCH_TRACE: "1", STAGEFINCH_TRACE_DIR: pinTraceDir });
     await SPin.rpc("initialize", { protocolVersion: "2024-11-05" });
     await waitFor(async () => {
       const d = dial(EP);

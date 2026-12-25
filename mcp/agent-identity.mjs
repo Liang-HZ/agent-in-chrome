@@ -233,7 +233,7 @@ export function readBundleVersion(appDir, { exec = execFileSync } = {}) {
     const out = /\.exe$/i.test(appDir)
       ? exec(
           "powershell.exe",
-          ["-NoProfile", "-NonInteractive", "-Command", "(Get-Item -LiteralPath $env:AIC_EXE).VersionInfo.ProductVersion"],
+          ["-NoProfile", "-NonInteractive", "-Command", "(Get-Item -LiteralPath $env:STAGEFINCH_EXE).VersionInfo.ProductVersion"],
           // 路径经环境变量递进去，不拼进脚本：包名里可以有空格、引号、`$`
           // stderr 丢掉的理由同 proc-win.mjs 的 runChain
           {
@@ -241,7 +241,7 @@ export function readBundleVersion(appDir, { exec = execFileSync } = {}) {
             timeout: 4000,
             windowsHide: true,
             stdio: ["ignore", "pipe", "ignore"],
-            env: { ...process.env, AIC_EXE: appDir },
+            env: { ...process.env, STAGEFINCH_EXE: appDir },
           }
         )
       : exec(
