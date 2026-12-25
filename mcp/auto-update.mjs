@@ -242,12 +242,14 @@ export function createAutoUpdater({
       return { started: false, ...snapshot() };
     }
 
+    // 另一进程可能已经把新版落盘到 ~/.agent-in-chrome：读一眼磁盘版本，免重复拉包
     const onDisk = cleanVersion(readRuntimeVersion());
     if (onDisk && !isNewer(safe, onDisk)) {
       setState({ status: "updated", targetVersion: safe, updatedTo: onDisk, reason: "already-staged" });
       return { started: false, ...snapshot() };
     }
 
+    // 已经在本进程里启动或完成过同一目标版本
     if (state.status === "updating" && state.targetVersion === safe) {
       return { started: false, ...snapshot() };
     }
@@ -255,6 +257,7 @@ export function createAutoUpdater({
       return { started: false, ...snapshot() };
     }
 
+    // 节流与失败退避：失败记录 15min 后允许重试；非失败记录同版本 24h 内只尝试一次（扩展领先可跳过 24h 节流）
     const prev = readJsonSafe(statePath);
     if (prev && prev.lastVersion === safe && typeof prev.lastAt === "number") {
       const elapsed = now() - prev.lastAt;
@@ -277,6 +280,7 @@ export function createAutoUpdater({
     writeJsonSafe(statePath, { lastVersion: safe, lastStatus: "updating", lastAt: now(), trigger });
     setState({ status: "updating", targetVersion: safe, reason: trigger });
 
+    // `--yes --no-agents`：只同步本机运行时、native host 和 skill，不改动任何客户端的 MCP 配置
     const args = execArgs(safe, ["--yes", "--no-agents"]);
     let childPid = null;
     const spawned = spawnUpdater({

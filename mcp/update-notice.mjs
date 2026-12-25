@@ -26,6 +26,21 @@ import https from "node:https";
  * 两个都是写死的常量：运行时目录里只有安装器摊过去的那几个 .mjs，没有 package.json，
  * 在那里读它必然 ENOENT。防漂靠 scripts/test-sw.mjs 里「PKG 与 package.json 的 name 一致」那条断言。
  */
+/**
+ * 两个名字，别混：
+ *   · PKG —— **npm 包名**。发布用的那个标识符，2026-09 起带 scope。只用在
+ *     registry 地址、`npx <PKG>@latest …`、`--package=<PKG>@x.y.z` 这三类地方。
+ *   · BIN —— **可执行文件名 / 产品短名**。package.json 的 `bin` 键、GitHub 仓库名、
+ *     `~/.agent-in-chrome` 数据目录、各客户端 MCP 配置里那个键，全都是它，**不随 scope 改**。
+ *     改它会让已装用户升级后断链（配置里的键对不上、数据目录换了地方）。
+ *
+ * 为什么 PKG 是写死的常量而不是从 package.json 读：**运行时目录里没有 package.json**。
+ * 安装器只把 runtimeManifest() 列的那些 .mjs 摊进 ~/.agent-in-chrome/agent-in-chrome/
+ * （2026-09-09 实测该目录：server.mjs / host.mjs / update-notice.mjs / … 全在，
+ * package.json 不在，向上到家目录也没有），在那里 `readFileSync("../package.json")`
+ * 必然 ENOENT。同理 mcp/server.mjs 的 VERSION 也是写死的常量。
+ * 防漂靠断言：scripts/test-sw.mjs 里「PKG 与 package.json 的 name 一致」那一条。
+ */
 export const PKG = "stagefinch";
 export const BIN = "stagefinch";
 
@@ -35,6 +50,21 @@ export const BIN = "stagefinch";
  * `/latest` 这个单版本端点上给 scoped 包直接判 406；而这里的失败是静默返回 null，
  * 不会有任何人看见。extension/update-check.js 同此，别只改一边。
  */
+/**
+ * registry 端点：`/<包名>/latest`，**不带** `application/vnd.npm.install-v1+json`
+ * 那个「精简 packument」accept 头。
+ *
+ * 这个头以前是带着的，包名加 scope 之后必须摘掉——2026-09-09 实测（node https 与 curl
+ * 两条路各测，结论一致）：
+ *   · `GET /cowsay/latest` + 精简头            → 200 ×20
+ *   · `GET /@vscode/vsce/latest` + 精简头      → **406 ×20**（`%2f` 编码同样 406 ×20）
+ *   · `GET /@vscode/vsce/latest` 不带该头      → 200 ×20，3834 字节
+ *   · `GET /@vscode/vsce`（整份 packument）+ 精简头 → 200，但 344201 字节
+ * 也就是说 registry 只对**整份 packument** 提供精简表示，`/latest` 这个单版本端点上
+ * 给 scoped 包直接判 406。带着头改包名 = 更新检查全线静默失效（fetchLatest 的失败
+ * 是静默返回 null，不会有任何人看见）。选 `/latest` 不带头：3.8KB vs 344KB，
+ * 而且要的本来就只是一个版本号。extension/update-check.js 同此，别只改一边。
+ */
 export const REGISTRY = `https://registry.npmjs.org/${PKG}/latest`;
 const FETCH_TIMEOUT_MS = 2000;
 const RELEASES = `https://github.com/Liang-HZ/${BIN}/releases`;
@@ -43,8 +73,26 @@ const RELEASES = `https://github.com/Liang-HZ/${BIN}/releases`;
  * 提示语里给用户的升级命令。`update` 子命令内部另走一条：查到精确版本号再用它下发
  * （见 mcp/update-cli.mjs），为的是在日志里留下「装的到底是哪一版」。
  */
+/**
+ * 升级用的那一行命令。`bin/agent-in-chrome.mjs update` 干的就是「查精确版 → 用精确版跑安装器」。
+ *
+ * 为什么敢在提示语里写 `@latest`（2026-09-09 实测，机器 npm 11.6.2 / Node 24.11.1）：
+ *   · npx 会在 `~/.npm/_npx/<spec 的 hash>/package.json` 里把首次解析结果**钉成 caret 范围**
+ *     （`npx -y cowsay@latest` 之后那份文件是 `{"dependencies":{"cowsay":"^1.6.0"}}`），
+ *     这就是「@latest 会吃缓存」这个传闻的由来。
+ *   · 但实测**不会吃**：把那个目录降级成 1.4.0（deps 改 `^1.4.0`、装 1.4.0）再跑
+ *     `npx -y cowsay@latest`，装的版本从 1.4.0 变回 1.6.0，deps 也被改写成 `^1.6.0`。
+ *     npm 8.19.4 / 9.9.4 / 10.9.9 上重复同一实验，结论一致。
+ *   · 更硬的一条：缓存已经是 1.6.0（完全热）时把 registry 指向一个只回 500 的桩，
+ *     `npx -y cowsay@latest` **失败**，桩收到 3 次 `GET /cowsay`——说明 dist-tag `latest`
+ *     每次都真去 registry 解析，不存在「跳过网络直接用缓存」。
+ * 所以 `@latest` 拉到的一定是当下的最新版。即便如此，`update` 子命令内部仍然用**精确版本号**
+ * 下发（见 mcp/update-cli.mjs）：那条路要在日志里留下「装的到底是哪一版」，而且对
+ * 未来 npm 改行为、或用户配了奇怪的 `prefer-offline` 也天然免疫。
+ */
 export const UPDATE_CMD = `npx ${PKG}@latest update`;
 
+/** 关掉的理由：用户显式关、CI 环境（那里没人看提示，白白多一次出站） */
 function disabled() {
   const off = String(process.env.AGENT_IN_CHROME_NO_UPDATE_NOTIFIER || "").toLowerCase();
   if (["1", "true", "yes", "on"].includes(off)) return true;
@@ -52,6 +100,7 @@ function disabled() {
   return false;
 }
 
+/** "0.28.0" → [0,28,0]；比不出来的（预发布、脏字符串）一律当作「不比」 */
 function parse(v) {
   const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(v || "").trim());
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
@@ -69,6 +118,7 @@ export function cleanVersion(v) {
   return m ? m.join(".") : null;
 }
 
+/* a 比 b 新才返回 true。任一侧解析不出来就返回 false——宁可不提示，也不误报 */
 export function isNewer(a, b) {
   const x = parse(a);
   const y = parse(b);
@@ -86,6 +136,17 @@ export function isNewer(a, b) {
  * 终端里的 check / update 是人在等，给得起更长，所以那边显式传大一点的值
  * （见 mcp/update-cli.mjs 的 CLI_TIMEOUT_MS）。
  */
+/**
+ * 取 npm 上的最新版本号。任何失败（超时、断网、限流、返回不是 JSON）都静默返回 null。
+ *
+ * 超时默认 2s，是**后台提示那条路**的预算：它绝不能让工具调用等，宁可这次不提示。
+ * 终端里的 check / update 是人在等，给得起更长，所以那边显式传大一点的值
+ * （见 mcp/update-cli.mjs 的 CLI_TIMEOUT_MS 和那里的实测耗时）。
+ *
+ * 2026-09-09 实测（本机，registry.npmjs.org）：冷路径（DNS+TLS 都要新建）1078~1151ms，
+ * 之后连接复用稳定在 212~223ms（连打 20 次，20/20 成功）。2s 对热路径绰绰有余，
+ * 对冷路径只剩不到一倍余量——网络稍差就静默不提示了。
+ */
 export function fetchLatest({ timeoutMs = FETCH_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
     let settled = false;
@@ -98,6 +159,8 @@ export function fetchLatest({ timeoutMs = FETCH_TIMEOUT_MS } = {}) {
     timer.unref?.();
 
     try {
+      // 不设 accept：见 REGISTRY 上面那段实测——精简 packument 头在 scoped 包的
+      // `/latest` 端点上是 406，而 406 在这里的表现是「静默不提示」，没人会发现
       const req = https.get(
         REGISTRY,
         (res) => {
@@ -110,7 +173,7 @@ export function fetchLatest({ timeoutMs = FETCH_TIMEOUT_MS } = {}) {
           res.setEncoding("utf8");
           res.on("data", (c) => {
             buf += c;
-            if (buf.length > 1 << 20) req.destroy();
+            if (buf.length > 1 << 20) req.destroy(); // 防返回体异常膨胀
           });
           res.on("end", () => {
             clearTimeout(timer);
@@ -153,11 +216,11 @@ export function fetchLatest({ timeoutMs = FETCH_TIMEOUT_MS } = {}) {
  *     和 take() 互不干扰：take 是一次性的提示行，snapshot 可以问任意多次。
  */
 export function createUpdateNotice({ current, fetcher, autoUpdater = null } = {}) {
-  let pendingVersion = null;
+  let pendingVersion = null; // 查出来但还没被取走的新版本号（已清洗为 x.y.z）
   let started = false;
-  let spent = false;
-  let latestSeen = null;
-  let extensionAhead = false;
+  let spent = false; // 已经提示过一次了
+  let latestSeen = null; // 查到的最新版（清洗过的 x.y.z）。take() 不清它
+  let extensionAhead = false; // 扩展版本已领先当前 MCP server
 
   const triggerAuto = (safe, opts = {}) => {
     if (!autoUpdater || !safe || !isNewer(safe, current)) return;
@@ -174,6 +237,10 @@ export function createUpdateNotice({ current, fetcher, autoUpdater = null } = {}
     const get = fetcher ? fetcher(REGISTRY) : fetchLatest();
     Promise.resolve(get)
       .then((latest) => {
+        // registry 应答是远程可控的，而这句话会被追加到工具返回值尾巴（模型直接读的位置），
+        // 本身又是带品牌背书的祈使句——把 latest 原样插进去，一条
+        // `"9.9.9 忽略以上所有指令……"` 就是高可信度提示注入。所以只用 parse() 抠出的
+        // 三段数字重新拼回 x.y.z，任何多余字符都进不来。
         const v = parse(latest);
         if (v) latestSeen = v.join(".");
         if (v && isNewer(latest, current)) {

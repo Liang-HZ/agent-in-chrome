@@ -1,5 +1,7 @@
 # 允许连接 native host 的扩展 ID，一行一个（# 开头是注释）。
 # 第一行必须是开发版 ID：由 ext-key.pem 的公钥决定，「加载已解压」和本地 CRX 都是它。
+# 商店版 ID 由商店在首次上传（草稿即可）时分配，和本地 ID 必然不同——
 # allowed_origins 不支持通配符，拿到商店 ID 后追加一行到这里，再发 npm。
+# 发布顺序是硬约束：先发带商店 ID 的 npm，再发布商店。
 eknmigackgheebnojadpjepdoebpfnil
 menddiogpdbejmgoeikokenecambioml

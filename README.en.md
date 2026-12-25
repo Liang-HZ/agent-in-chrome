@@ -354,40 +354,25 @@ Full privacy details in [PRIVACY.md](PRIVACY.md).
 
 ## About this repository
 
-This is the **release mirror**. Day-to-day development happens in a private repository; the public
-tree carries the product, the docs, and the tests. The website (`site/` and its Cloudflare
-Functions) is not here — it deploys from the private repository.
+This is the single open-source repository for Stagefinch, containing the full product code, technical comments, architecture documentation, browser-free CI test suites, and local real-browser regression suites.
 
-- **Comments**: the code keeps its explanatory comments — what a piece does, what the parameters
-  mean, where the boundaries are. What is not published is the other half: why this choice over
-  that one, how a particular trap was discovered, what the measurements were.
-- **Tests**: two layers. **The layer that needs no browser ships with the repository** — `npm test`
-  runs on a clean clone, and that is what CI runs (the badge above). The layer that drives a real
-  Chrome stays on the maintainer's side: end-to-end runs against the real extension, the concurrency
-  suites, and the interop checks against the various MCP SDKs all depend on a locally installed
-  extension and a signed-in browser, so they would not reproduce the same conclusions elsewhere.
-
-So every commit you see here is a complete, working product you can verify yourself — you just
-don't see how it was arrived at.
-
-The dead ends and the trade-offs get written up as articles on
-[liangai.org](https://liangai.org) instead. Turning the process into something readable is worth
-more than checking half-finished notes into a repo.
+- **Architecture & invariants**: see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and inline code comments.
+- **Test layers**:
+  - **Browser-free layer (`npm test`)**: 12 zero-dependency unit and integration suites that run on a clean clone and on CI (Linux / macOS × Node 22 / 24).
+  - **Real-browser layer (`npm run e2e:browser` / `e2e:concurrency` / `e2e:mcp-sdk` / `verify`)**: local regression suites exercising real Chrome, the extension, and multi-session concurrency isolation (excluded from the published npm tarball).
 
 ---
 
 ## Contributing
 
-Architecture, engineering conventions, and the test layering are documented in [CONTRIBUTING.md](CONTRIBUTING.md). The core invariant: **one tool layer (`extension/sw.js`), two transports (native messaging / direct CDP), and exactly one place in the whole project that branches on which.**
+Architecture and invariants are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); engineering conventions and test commands are in [CONTRIBUTING.md](CONTRIBUTING.md). The core invariant: **one tool layer (`extension/sw.js`), two transports (native messaging / direct CDP), and exactly one place in the whole project that branches on which.**
 
 ```bash
-npm test   # every unit and integration test that doesn't need a browser; runs on a clean clone
+npm test              # all 12 browser-free unit and integration suites; runs on a clean clone
+npm run check:privacy # version parity, privacy, and relative link integrity guard
 ```
 
-Issues are welcome any time: bugs, platform differences, a client it won't install into — those are
-exactly what I want to hear about. For a PR, please open an issue first and say what you intend to
-change. The public and private trees have to be kept in sync, and a large unannounced PR is one I
-probably can't merge.
+Issues and PRs are welcome any time — bugs, platform differences, client compatibility, and targeted fixes. For large architectural changes, please open an issue first to align on design before coding.
 
 ---
 

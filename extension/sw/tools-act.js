@@ -207,6 +207,7 @@ function isAtScrollEnd(pos, direction) {
   return pos.x <= 0.5;
 }
 
+
 const actTools = {
   /*
    * 点击。
@@ -228,6 +229,8 @@ const actTools = {
     const tabId = await withTarget(sid, wantTab);
     const ownedBefore = snapshotOwnedTabIds(sid);
     const clickStartedAt = Date.now();
+    // OOPIF 里的目标要整趟握着那条子会话：解析坐标、下发、事后验命中分散在下面好几步，
+    // 中途会话没了就等于验不成，而验不成的样子和「页面导航了」一模一样
     const held = parseNodeRef(ref)?.targetId ? await holdOopifSessions(tabId) : null;
     const wantSettle = Math.min(DOM_SETTLE_MAX_MS, Math.max(0, Number(settleMs) || 0));
     const effSettle = wantSettle > 0 ? wantSettle : snapMode ? POST_ACTION_REACTION_MS : 0;
@@ -239,7 +242,15 @@ const actTools = {
         { ref, selector, role, name, x, y, force },
         "点"
       );
+      // 尽早起步：后面还有 ensureInteractive 和装校验监听器两趟往返，
+      // 箭头趁这段时间往目标滑，落差比放在下发前小。
+      // OOPIF 里的坐标是帧内局部坐标，画在顶层页面上就是画错地方——那个箭头是给人看
+      // 「刚才点了哪儿」的，指错比不画更糟，所以跨进程帧里干脆不画
       if (!hitCtx?.sessionId) cursorTo(tabId, cx, cy, "click", Number(clickCount) > 1 ? "双击" : "点击");
+      // aim 已经在页面上打了见证记号（data-aic-hit + 一个监听器）。从这里往下**任何一条
+      // 出口**都得把它摘掉，尤其是 ensureInteractive 抛出的那条（焦点模拟走不通时它抛）：
+      // 那时记号和监听器就永久留在用户的页面上，页面自己的 CSS 选择器行为都可能跟着变。
+      // hover 的顺序本来就是对的（先清再 ensure），click 这条以前是漏的。2026-09-02
       let cleaned = false;
       try {
         await ensureInteractive(tabId);
@@ -248,12 +259,15 @@ const actTools = {
           settleCleaned = !baseline.armed;
         }
         const opts = { button, clickCount: Number(clickCount), modifiers: modMask(modifiers) };
+        // 这一下自带「在新标签页里打开」的语义时，先记一笔开窗意图再下发——那条路上
+        // 浏览器不发 windowOpen、也不设 opener，事后没有任何东西能把新页绑回这次动作
         noteClickSpawn(sid, tabId, { button, mask: opts.modifiers });
         if (target && !force) {
+          // 按 ref（含 selector 解析出来的那个）点才有「本该命中谁」可比对，裸坐标点击没有这个参照物
           const p = parseRef(target);
           const v = await clickVerified(tabId, p.frameId, p.idx, cx, cy, opts);
           Object.assign(info, v);
-          cleaned = true;
+          cleaned = true; // 走校验的那两条自己会清（clickVerified* 内部的 cdpClearHit）
         } else if (backendNodeId != null && !force) {
           Object.assign(info, await clickVerifiedNode(tabId, backendNodeId, cx, cy, opts, hitCtx));
           cleaned = true;
@@ -345,6 +359,18 @@ const actTools = {
 
   // 把鼠标移过去停住，不按下：一整类内容只有悬停才出现（顶栏下拉菜单、行尾操作按钮、tooltip）。
   // 走和 click 完全同一条寻址与校验管线，只是最后下发的是 mouseMoved 而不是 press+release。
+  /**
+   * 把鼠标移过去停住，不按下。
+   *
+   * 存在的理由：一整类内容只有悬停才出现——顶栏的下拉菜单、表格行尾的操作按钮、
+   * 图表上的数值 tooltip、悬停才显形的「更多」。这些东西在 read_page 里根本不存在
+   * （DOM 里还没有），模型看不见也就无从下手，实测的替代做法是转去 browser_eval
+   * 手写 dispatchEvent('mouseover')——那是合成事件，:hover 伪类不生效，纯 CSS
+   * 驱动的菜单一个都打不开，而且它「跑成功了」，看不出没生效。
+   *
+   * 走和 click 完全同一条寻址与校验管线（ref / selector / x-y、可操作性检查），
+   * 只是最后下发的是 mouseMoved 而不是 press+release。
+   */
   async hover({ ref, selector, role, name, x, y, force = false, settleMs, snapshot, tabId: wantTab } = {}, sid) {
     const snapMode = parseSnapshotMode(snapshot);
     const tabId = await withTarget(sid, wantTab);
@@ -354,17 +380,26 @@ const actTools = {
     try {
       const { cx, cy, what, info, hitCtx } = await aim(tabId, { ref, selector, role, name, x, y, force }, "悬停");
       const sessionId = hitCtx?.sessionId || null;
-      if (!sessionId) cursorTo(tabId, cx, cy, "move", "悬停");
+      if (!sessionId) cursorTo(tabId, cx, cy, "move", "悬停"); // 同 click：帧内坐标画在顶层就是指错
       await cdpClearHit(tabId, hitCtx?.mark, { sessionId });
       await ensureInteractive(tabId);
       if (settleMs === undefined) {
         baseline = await armActionSettle(tabId);
         settleCleaned = !baseline.armed;
       }
+      // 有的站点认「先动到别处再动过来」才算一次真的进入（mouseenter 要有位置变化）。
+      // 先在目标外面点一下位置，再移到目标上。两条一起发，顺序由 CDP 通道保证（同 clickAt）
       await Promise.all([
         cdpSession(tabId, sessionId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0, button: "none" }),
         cdpSession(tabId, sessionId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy, button: "none" }),
       ]);
+      // 悬停出来的东西几乎都有过渡动画/延迟，移完立刻读会读到还没出现的状态——
+      // 那正是「工具报成功、结果是错的」。
+      //
+      // 语义和 read_page / find 的同名参数**一致**：不是死等这么久，是「DOM 连续这么久
+      // 没变才算稳」。同名异义是最坑的一种不一致——调用方按 read_page 的经验给一个 800，
+      // 在 hover 上就变成实打实多花 800ms，而菜单早在 60ms 就画完了。
+      // 上限同样是 DOM_SETTLE_MAX_MS。2026-09-02
       let settle = null;
       if (settleMs === undefined) {
         if (baseline) {
@@ -386,11 +421,13 @@ const actTools = {
       const baseOut = {
         hovered: what,
         at: [cx, cy],
+        // 报**真的等了多久**，不是要求等多久：DOM 早就安静时这一趟几乎不花时间
         waitedMs: settle ? settle.waitedMs : 0,
         ...(settle && !settle.settled
           ? { settleWarning: `等到预算见底 DOM 还在变${settle.noisyFrames?.length ? `（${settle.noisyFrames.join("、")}）` : ""}，读到的可能还是过渡中的状态。` }
           : {}),
         ...info,
+        // 同 click 的 clicked：元素的可访问名/标签由页面写
         _fromPage: ["hovered"],
       };
       if (!snapMode) return baseOut;
@@ -404,6 +441,31 @@ const actTools = {
 
   // 给表单控件设值——按控件类型选对机制，并且**设完回读校验**：checkbox / radio 与 ARIA 控件
   // 走真点击，select 按 value / 文本 / 序号匹配选项再派发 input+change，文本类走可信输入。
+  /**
+   * 给表单控件设值——按控件类型选对机制，并且**设完回读校验**。
+   *
+   * 为什么单有 browser_type 不够：`Input.insertText` 只对文本类控件有效。
+   * `<select>`、`<input type=date|color|range|checkbox|radio>` 收到插入的文字
+   * 什么反应都没有——而工具会「成功」返回。模型于是转去 browser_eval 手写
+   * `el.value = x`，那条路既不派发 input/change（框架的 onChange 收不到，
+   * React/Vue 的状态根本不更新），也不做任何校验。
+   *
+   * 这里按控件分派：
+   *   · checkbox / radio       → **真点击**（CDP 可信事件），带完整点前校验和点后验命中
+   *   · role=switch/checkbox/  → 同样**真点击**，回读 aria-checked / aria-pressed 验证。
+   *     radio 等 ARIA 控件        它们没有 value，走设值那条路只会在 span 上挂个没人读的属性
+   *   · select                 → 按 value / 文本 / 序号匹配选项，设 selectedIndex 再派发 input+change；
+   *                              `multiple` 收一组值（values），这一组就是最终选中集
+   *   · 既不是控件、原型链上也没 value → 直接报错，不假装成功
+   *   · date/time/color/range 等 → 设 value 再派发 input+change（原生输入法对它们不成立）
+   *                              （`number` **不在**这一档：cdpElementInfo 把它归进 text，走可信输入）
+   *   · contenteditable        → 聚焦后 insertText（可信输入）
+   *   · 其余文本类             → 交给 browser_type 那条路，不另起炉灶
+   *
+   * 「设 value 再派发事件」这件事本身和模型手写 eval 做的是同一件事，区别在于：
+   * 我们**每次都派发 input 和 change 两个事件**（少任何一个都有框架收不到），
+   * 而且**设完立刻回读**，值没变就直接报错——而不是报个成功让人以为填上了。
+   */
   async set_value({ ref, selector, role, name, value, values, fields, submit, force = false, snapshot, tabId: wantTab } = {}, sid) {
     const snapMode = parseSnapshotMode(snapshot);
     const submitTarget = normalizeSubmitArg(submit, "设值");
@@ -733,12 +795,17 @@ const actTools = {
           "或者给唯一匹配目标表单控件的 CSS selector（如 \"#status-filter\"）。"
       );
     }
+    // 多值只对 `<select multiple>` 成立。两条入口都收：显式的 values，以及调用方
+    // 直接把数组塞进 value（inputSchema 写的是单值，但真有客户端照传不误）
     const vals = Array.isArray(values) ? values : Array.isArray(value) ? value : null;
     if (vals === null && (value === undefined || value === null))
       throw new Error('需要 value（要设的值）。清空传空字符串；多选下拉用 values: ["甲","乙"]（这一组就是最终选中集，传 [] 清空）。');
+    // 分派用的标量值：单值时就是 value 本身，数组里只有一个时取那一个
     const scalar = vals === null ? value : vals.length === 1 ? vals[0] : undefined;
     if (hasSel) {
       const found = await resolveSelector(tabId, selector, { verb: "设值", tool: "browser_set" });
+      // 设值比点击更容易「悄悄填错同名表单项」：同一页存在多个可见匹配（或全不可见且多于一个）时直接拦下，
+      // 而不是静默挑第一个覆盖；只有一个可见项（其余是折叠/移动端隐藏副本）则按唯一可见目标放行。
       if (found.visibleCount > 1 || (found.visibleCount === 0 && found.matchCount > 1)) {
         throw new Error(
           `selector ${JSON.stringify(String(selector).trim())} 匹配到了多个控件（共 ${found.matchCount} 个，可见 ${found.visibleCount} 个），什么都没设值。` +
@@ -749,9 +816,18 @@ const actTools = {
     } else if (hasRoleName) {
       ref = (await resolveRoleName(tabId, { role, name }, { verb: "设值", tool: "browser_set" })).ref;
     }
+    // 两种 ref 都收：read_page 的 ref_N（含 selector 刚解析出的）在这里桥成 CDP 句柄（见 handleFromRef），
+    // 下游分派一行不用改。以前只认 ref_b，代价是填一张 8 字段的表单要多跑 6 次
+    // browser_find 重新定位——而那些 ref read_page 早就给过了
     const bridged = await handleFromRef(tabId, ref);
     const handle = bridged.handle;
     const nodeId = handle.backendNodeId;
+    // 目标在 OOPIF 里时，下面每一条都必须发到**那条子会话**上：resolveNode 给的
+    // objectId、insertText 认的焦点、回读用的 elementInfo，全是会话本地的东西。
+    // 混着发就是拿一条会话的 id 去另一条会话里解释——静默填到别的控件上。
+    // 整趟握着会话：解析、下发、回读分散在好几步，中途会话没了就成了「报成功但没填进去」。
+    // 桥可能已经替我们握住了（ref_N 落在跨进程帧里那条路，它是在子会话里搜到的节点），
+    // 那就不重复握——两边都靠下面 finally 里那一次 release 归还
     const held = bridged.held || (handle.targetId ? await holdOopifSessions(tabId) : null);
     let baseline = null;
     let settleCleaned = true;
@@ -1022,6 +1098,20 @@ const actTools = {
 
   // 按一个键。**默认打给此刻有焦点的那个**；带 `ref` 时先照 click 那条完整管线把目标聚焦好再发键，
   // 并把聚焦到了谁写进 `focused`。**不在恢复路径里自动聚焦回去**——重新指目标由调用方来做。
+  /**
+   * 按一个键。**默认打给「此刻有焦点的那个」**——对 body 按 j/k、`/`、Escape 是最常见的
+   * 合法用法，不给 ref 时行为一个字都不变。
+   *
+   * 可选的 `ref` 解决的是另一半：焦点不在你以为的地方时，这个工具会安安静静地把键
+   * 打到别处去。真机时间线（2026-09-04，Chrome + Bitwarden）：type 把密码填进密码框 →
+   * 密码管理器的浮层出现 → 下一次调用触发 recoverForeignFrame，第 ① 级把密码框撤了焦点 →
+   * 之后的 Escape 打在 `<body>` 上，而工具照报 `{pressed:"Escape"}`。那次撤焦点现在会由
+   * focusLostToRecovery 如实报出（见 pendingFocusLoss），而这里给出对应的出路：
+   * 带 ref 就先照 click 那条完整管线把目标聚焦好再发键，并把聚焦到了谁写进 `focused`。
+   *
+   * **不在恢复路径里自动聚焦回去**，理由见 pendingFocusLoss：那会把浮层再招回来。
+   * 重新指目标必须由调用方来做——只有它知道现在该操作哪一个。
+   */
   async press_key({ key, ref, selector, force = false, modifiers, snapshot, tabId: wantTab } = {}, sid) {
     const snapMode = parseSnapshotMode(snapshot);
     const tabId = await withTarget(sid, wantTab);
@@ -1080,6 +1170,29 @@ const actTools = {
 
   // 滚动。**滚完要回答「到底滚没滚」**：mouseWheel 的回执只表示事件被派发出去了，落点不可滚、
   // 被 overscroll-behavior 吃掉、或落在 overflow:hidden 的元素上时页面纹丝不动。校验默认开、无开关。
+  /**
+   * 滚动。**滚完要回答「到底滚没滚」**。
+   *
+   * `Input.dispatchMouseEvent{type:"mouseWheel"}` 的回执只表示事件被派发出去了。
+   * 落点不可滚、被 `overscroll-behavior` 吃掉、或者落在 `overflow:hidden` 的元素上时，
+   * 页面纹丝不动而这个工具从前照样返回 `{scrolled:"down", amount:400}`——
+   * 按本项目「报成功即做到」的标准，那是个缺口（审计 6.9d）。
+   *
+   * 那条审计项当时挂着「要不要做取决于 trace 里 scroll 的实际失败形态」。
+   * 后来把本机 41 份 trace（2445 步）统计了一遍：scroll 只被调用 2 次、零报错、
+   * 没有「反复同向滚」的挣扎模式。**这个数字反而把「别给热路径加往返」那条
+   * 成本反驳推翻了**——它根本不是热路径，那两次往返的总代价可以忽略，
+   * 而「报成功即做到」是硬标准。所以校验做成**默认开、无开关**：
+   * 可选的诚实等于不诚实，没人会去打开它。
+   *
+   * 报的是 `movedBy`（顶层视口真实位移）而不是一个 ok 布尔值，因为「没动」有两种
+   * 完全不同的成因，我们分得清其中一种：
+   *   · 已经到底/到顶了 —— `atEnd:true`，这正是模型该停止翻页的信号
+   *   · 其余 —— 如实说「顶层没动」，并点明可能是内层容器滚了（那种情况顶层本来就不动）
+   *
+   * 派发之后要轮询而不是读一次：开了平滑滚动时位移是动画出来的，
+   * 紧挨着读多半还是原值——那会把成功的滚动报成「没动」，比不报更坏。
+   */
   async scroll({ direction = "down", amount = 400, x = 300, y = 300, ref, selector, snapshot, tabId: wantTab } = {}, sid) {
     const snapMode = parseSnapshotMode(snapshot);
     const tabId = await withTarget(sid, wantTab);
@@ -1087,6 +1200,8 @@ const actTools = {
       throw new Error(
         `ref 和 selector 只能给一个，收到了两个（ref=${JSON.stringify(ref)}、selector=${JSON.stringify(selector)}），什么都没滚。`
       );
+    // 点名了目标就滚它所在的那个容器，不滚整页。整页没有滚动量时轮子事件哪儿也去不了，
+    // 而懒加载列表的滚动条本来就在容器上——这条路以前根本没有
     if (ref || selector) {
       const targetOut = await scrollTarget(tabId, { direction, amount, ref, selector });
       return snapMode ? await attachActionSnapshot(tabId, sid, snapMode, targetOut) : targetOut;
@@ -1103,6 +1218,7 @@ const actTools = {
     const arrow = { down: "↓", up: "↑", right: "→", left: "←" }[direction];
     cursorTo(tabId, Number(x), Number(y), "press", `滚动 ${arrow}${d}`);
 
+    // 读位置。拿不到就返回 null——校验是加分项，绝不能因为它失败就让滚动本身失败
     const readPos = async () => {
       try {
         const m = await cdp(tabId, "Page.getLayoutMetrics", {});
@@ -1125,8 +1241,10 @@ const actTools = {
     });
 
     const out = { scrolled: direction, amount: d };
-    if (!before) return snapMode ? await attachActionSnapshot(tabId, sid, snapMode, out) : out;
+    if (!before) return snapMode ? await attachActionSnapshot(tabId, sid, snapMode, out) : out; // 读不到基线就别编造校验结论
 
+    // 动了就立刻返回，没动就再等等（平滑滚动是动画出来的）。
+    // 上限 400ms：超过这个数还没动，多半是真没动，再等只是白等
     const wasAtEnd = isAtScrollEnd(before, direction);
     let after = before;
     for (const wait of [0, 16, 32, 80, 120]) {
@@ -1141,6 +1259,7 @@ const actTools = {
     out.movedBy = { x: dx, y: dy };
     if (dx === 0 && dy === 0) {
       const vertical = direction === "down" || direction === "up";
+      // 到底/到顶：这不是失败，而是「别再翻了」——模型最需要的正是这个信号
       const atEnd = vertical
         ? direction === "down"
           ? after.ch > 0 && after.y + after.vh >= after.ch - 1
@@ -1161,6 +1280,7 @@ const actTools = {
     return snapMode ? await attachActionSnapshot(tabId, sid, snapMode, out) : out;
   },
 
+
   /*
    * 把本机文件放进页面的 <input type=file>。
    *
@@ -1177,6 +1297,8 @@ const actTools = {
         "需要 ref（来自 browser_read_page）或 selector 指出目标 <input type=file>。" +
           "文件输入框常被 display:none 藏起来，read_page 列不出来时直接用 selector，比如 selector: 'input[type=file]'。"
       );
+    // 两个都给的话，实现里 selector 赢、ref 被静默丢掉——「到底放到哪个框里了」
+    // 只有实现自己知道，而这是上传：放错地方比报错严重得多。口径同 aim 的三选一。
     if (ref && selector)
       throw new Error(
         `ref 和 selector 只能给一个，收到了两个（ref=${JSON.stringify(ref)}、selector=${JSON.stringify(selector)}），什么都没上传。` +
@@ -1185,12 +1307,26 @@ const actTools = {
 
     const tabId = await withTarget(sid, wantTab);
     markTabDirty(tabId);
+    // 属性名带随机后缀：页面上可能已经有别的东西在用固定属性名，撞了就会选错元素
     const token = `data-aic-upload-${Math.random().toString(36).slice(2, 10)}`;
 
+    // ---- 先决定往哪个帧下手（0 = 主框架，用的是 chrome.scripting 的数字帧号）
     let frameId = 0;
-    let frameNamed = false;
-    let stamped = null;
+    let frameNamed = false; // 调用方点名了帧，就不要再去别的帧里找
+    let stamped = null; // ref_b 那条路临时打在元素上的属性，收尾要摘掉
     if (ref && parseNodeRef(ref) !== null) {
+      // ---- browser_find / activeDialog 给的 CDP 句柄（ref_b<backendNodeId>）
+      //
+      // 以前这里直接报「ref 格式不对」，只认 read_page 的 ref_N——而 find 是文档里
+      // 推荐的定位方式（比 read_page 便宜一个数量级），且**文件输入框常被
+      // display:none 藏着、read_page 根本列不出来**（本仓库的测试页上就是：6 个
+      // 文件框，read_page 一个都没有）。于是「用 find 找到了、却传不进来」，
+      // 调用方被逼着去跑一次拿不到东西的 read_page（2026-08-31 报出来的就是这条）。
+      //
+      // 接法是把句柄**变成本工具已有的那条 selector 路**，而不是另起一条上传管线：
+      // 拿 backendNodeId 解析出 objectId，在元素上打一个全页唯一的临时属性，
+      // 然后按 `[属性]` 走下面原样的流程——控件类型校验、multiple 校验、
+      // 跨帧寻找、回读验证、change 补发，一项都不少（同 resolveSelector 的理由）。
       const handle = parseNodeRef(ref);
       const { sessionId } = await nodeSendTarget(tabId, handle, ref);
       stamped = `data-aic-ref-${Math.random().toString(36).slice(2, 10)}`;
@@ -1212,6 +1348,8 @@ const actTools = {
       }
       selector = `[${stamped}]`;
       ref = null;
+      // 帧号未知（句柄里没有 chrome.scripting 的数字帧号），所以不点名帧：
+      // 属性全页唯一，下面那轮「去每个帧里找一圈」正好把它定位出来，且不可能撞车。
     } else if (ref) {
       const p = parseRef(ref);
       if (!p)
@@ -1247,6 +1385,9 @@ const actTools = {
           `这个 iframe 可能已经导航或被移除了，重新 browser_read_page 再试。`,
       }));
 
+    // ref_b 那条路在元素上留了个临时属性，**任何一条出口都得把它摘掉**——
+    // 用户的 DOM 上不该留下我们的痕迹（一个属性就够让页面的 CSS 选择器行为变样）。
+    // 幂等：摘过之后置空，重复调用不再发命令。
     const cleanStamp = async () => {
       if (!stamped) return;
       const attr = stamped;
@@ -1260,7 +1401,11 @@ const actTools = {
 
     let mark = await markIn(frameId);
 
+    // 主文档里没找到、调用方又没点名帧：去 iframe 里找一圈。
+    // 「本工具只作用于主文档」这条老限制就是在这里被解除的——setFileInputFiles
+    // 认的是 objectId，元素在哪个帧、哪个进程都无所谓（实测，见 grabMarkedElement）。
     if (mark?.notFound && selector && !frameNamed) {
+      // 探测轮不带 token：只问「哪个帧里有」，不在别人的帧上留属性和监听器
       const probes = await inAllFrames(tabId, markFileInputInPage, [null, String(selector), null]).catch(() => []);
       const hits = probes.filter((r) => r.result?.ok && r.frameId !== 0);
       if (hits.length === 1) {
@@ -1275,6 +1420,7 @@ const actTools = {
             `或者把 selector 写得更具体。`
         );
       } else {
+        // 有帧报「找到了但不是 file input」之类的具体原因，那句比「没匹配到」有用
         const better = probes.map((r) => r.result).find((r) => r && r.error && !r.notFound);
         if (better) await failAfterStamp(better.error);
         const frames = Math.max(0, probes.length - 1);
@@ -1286,6 +1432,8 @@ const actTools = {
       }
     }
     if (!mark || mark.error) {
+      // 点名了帧却没找着：多半是帧号过期（帧号来自上一次 read_page）或者选错了帧，
+      // 这两条建议比光说「没找到」有用
       if (frameNamed && mark?.notFound)
         await failAfterStamp(
           `${mark.error}（找的是帧 f${frameId}${mark.url ? " " + mark.url : ""}）。` +
@@ -1300,8 +1448,12 @@ const actTools = {
         error: `回读 input.files 失败：${String(e?.message || e)}`,
       }));
 
+    // 单选 input 给多个文件时 Chrome 只留第一个且不报错（实测），
+    // 放过去就是「工具说传了 3 个，实际只有 1 个」——必须在这里拦下
     if (!mark.multiple && paths.length > 1) {
       await readBack();
+      // 走 failAfterStamp 而不是裸 throw：ref_b 那条路在元素上留着临时属性，
+      // 上面写着「任何一条出口都得把它摘掉」，这条以前是漏的（2026-09-02）
       await failAfterStamp(
         `目标 <input type=file> 没有 multiple 属性，只能收 1 个文件，但给了 ${paths.length} 个。` +
           `浏览器遇到这种情况会静默只保留第一个、不报任何错，所以这里直接拦下。` +
@@ -1312,8 +1464,11 @@ const actTools = {
     let setErr = null;
     let grabbed = null;
     try {
+      // 按标记把元素捞成 objectId（主文档 / 同进程子帧 / OOPIF 三条通道，见函数注释）
       grabbed = await grabMarkedElement(tabId, token, { frameUrl: mark.url, inMainFrame: !frameId });
       if (!grabbed.objectId) {
+        // 这里是「找到了元素却下发不了」，和「压根没找到」不是一回事，
+        // 报错要说清已经试过哪几条通道，否则没人知道下一步该干嘛
         const e = new Error(
           frameId
             ? `目标已经在帧 f${frameId}（${mark.url}）里标记好了，但 CDP 侧在主文档、` +
@@ -1323,7 +1478,7 @@ const actTools = {
               `稳妥办法：browser_new_tab 直接打开 ${mark.url}，在那个页面里上传。`
             : `标记好的元素在主世界里找不到了，页面可能正在重新渲染。重新 read_page 后重试。`
         );
-        e.aicRaw = true;
+        e.aicRaw = true; // 已经是完整说明，外层不要再套一层「CDP 设置文件失败」
         throw e;
       }
       const send = (m, p) => cdpSession(tabId, grabbed.sessionId, m, p);
@@ -1336,14 +1491,21 @@ const actTools = {
     } catch (e) {
       setErr = e;
     }
+    // OOPIF 的临时会话是 grabMarkedElement **交接过来**的（held:true，见那边的注释）：
+    // objectId 只在那条会话里有意义，所以 hold 必须一直撑到 setFileInputFiles 发完，
+    // 到这里才还。走引用计数还而不是直接断，是因为并发的浮层扫描可能还握着同一批会话。
     if (grabbed && grabbed.held) await releaseOopifSessions(tabId).catch(() => {});
 
+    // 无论成败都要回读——它同时负责把标记属性和监听器从用户页面上清掉
     const back = await readBack();
+    // ref_b 那条路自己额外打了一个临时属性（见上面），也要从用户页面上摘干净。
+    // 用户的 DOM 上不该留下任何我们的痕迹——留一个就够让页面的 CSS 或脚本行为变样。
     await cleanStamp();
 
     if (setErr) throw new Error(setErr.aicRaw ? setErr.message : `CDP 设置文件失败：${setErr.message}`);
     if (back.error) throw new Error(back.error);
 
+    // ---- 验证真的生效了。只报「成功」不验证，正是这个项目栽过的那类 bug
     const got = back.files;
     if (got.length !== paths.length)
       throw new Error(
@@ -1370,6 +1532,7 @@ const actTools = {
     }
 
     return {
+      // 如实列出把本机哪些文件送上了网页——这条会进对话记录，用户看得见
       uploaded: got.map((f, i) => ({
         name: f.name,
         sizeBytes: f.size,
@@ -1383,12 +1546,20 @@ const actTools = {
         name: mark.name || undefined,
         multiple: mark.multiple,
         accept: mark.accept || undefined,
+        // 文件进的是哪个帧。用户看得见这条：同一个 selector 在主文档和 iframe 里
+        // 都可能匹配，说清楚落在哪儿，才不会「以为传给了主页面」
         frame: frameId ? `f${frameId}` : undefined,
         frameUrl: frameId ? mark.url : undefined,
         crossProcessFrame: grabbed?.usedSessions || undefined,
       },
+      // 页面的 onchange 有没有真的跑起来。false 意味着页面还不知道你选了文件，
+      // 多半要再点一下它自己的「上传」按钮，或者这个输入框根本不是页面在用的那个。
       changeFired: back.changeFired,
       changeDispatchedManually: back.changeDispatchedManually || undefined,
+      // 页面在 change 之后把 input 换掉了，所以这次是**在 change 时刻抓拍**验的，
+      // 不是回读当前节点验的。文件数 / 字节数两道校验照样跑（依据是抓拍的那份），
+      // 只是让调用方知道「校验依据换了」——不说的话，下次有人读代码会以为这里
+      // 永远读的是活节点。
       elementReplaced: back.elementReplaced || undefined,
       hint: back.changeFired
         ? undefined

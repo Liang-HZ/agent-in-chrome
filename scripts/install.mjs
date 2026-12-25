@@ -24,14 +24,21 @@ import net from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getToken, tokenPath, ensureDataDir, permStatus, bridgeEndpoint } from "../mcp/token.mjs";
 import { runAgents, buildAgents, agentProblemCount } from "./agents.mjs";
+import { resolveExtKey } from "./pack-crx.mjs";
 import { orphansFrom, pidAlive, readProfileRecord, stopBrowser } from "../mcp/cdp/browser-launch.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = os.homedir();
 const HOST_NAME = "org.liangai.agent_in_chrome";
+// 各客户端 MCP 配置里那个**键**。它不是 npm 包名，也**不许**跟着包名加 scope：
+// 卸载靠 findOurEntries 按这个键名精确匹配，改一次名等于把所有已装用户的条目变成
+// 「别人的东西」——升级后旧键留在配置里没人摘、新键另起一份，同一个 server 挂两遍。
 const MCP_NAME = "stagefinch";
+// npm **包名**（带 scope）。只用在 `npx <包名> …` 这类地方。
+// install.mjs 始终从包根目录跑（git 检出或 npx 解包出来的那份），读得到 package.json。
 const PKG_NAME = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).name;
 
+// run(mode, opts) 进来时赋值；直接跑本文件时由末尾的主守卫解析 argv。
 let MODE = "install";
 
 // 默认走「加载已解压」——改完代码点一下刷新就生效，不用重新打包。
@@ -39,24 +46,55 @@ let MODE = "install";
 // 「往浏览器里自动装扩展」是恶意软件的典型手法，所以做成显式选项而不是默认。
 let WITH_CRX = false;
 
+// .ext-id.txt 是「一行一个 ID」的清单：第一行是开发版 ID（ext-key.pem 决定），
+// 后续行是各商店分配的 ID。native messaging 的 allowed_origins 不支持通配符，
+// 商店版扩展的 ID 必然与开发版不同，host 清单里必须逐个枚举，缺谁谁连不上。
 const EXT_IDS = fs
   .readFileSync(path.join(ROOT, ".ext-id.txt"), "utf8")
   .split("\n")
   .map((l) => l.trim())
   .filter((l) => l && !l.startsWith("#"));
-const EXT_ID = EXT_IDS[0];
+const EXT_ID = EXT_IDS[0]; // 开发版 ID：CRX 签名和「加载已解压」都是它
 // 商店版 ID（.ext-id.txt 第二行）；有商店 ID 时安装引导默认指向 Chrome 应用商店
 const STORE_ID = EXT_IDS[1] || null;
 const STORE_URL = STORE_ID ? `https://chromewebstore.google.com/detail/stagefinch/${STORE_ID}` : null;
 const DATA_DIR = path.join(HOME, ".agent-in-chrome");
 
+// 运行时文件不能留在 ~/Documents 里。
+//
+// macOS TCC 把 ~/Documents、~/Desktop、~/Downloads 列为受保护目录：GUI 应用
+// （Chrome、agent 桌面端）默认读不到里面的东西。Chrome 要 exec native host 的
+// launcher，agent 要 exec MCP server 的 launcher，两个都会被系统悄悄挡掉——
+// 表现就是「扩展一切正常但 host 从没被拉起」和「MCP Connection closed」。
+// ~/.agent-in-chrome 是家目录下的点目录，不受 TCC 管，放这儿两边都能执行。
+//
+// 源码仍以项目目录为准，安装时同步过去。
 const RUNTIME_DIR = path.join(DATA_DIR, "agent-in-chrome");
 const HOST_SRC = path.join(ROOT, "native-host", "host.mjs");
 const FG_SWIFT_SRC = path.join(ROOT, "native-host", "mac-foreground", "aic-fg.swift");
 const SERVER_SRC = path.join(ROOT, "mcp", "server.mjs");
+// bin 入口（agent-in-chrome / borrow-login / cli-browser 这些子命令）也是运行时
+// 的一员：它 import 的 mcp/ 模块同样要装过去——0.55.x 就漏了 update-cli.mjs，
+// launcher-provenance 按 mcp/ 全目录比对时当场红出来。
 const BIN_SRC = path.join(ROOT, "bin", "agent-in-chrome.mjs");
 const HOST_PATH = path.join(RUNTIME_DIR, "host.mjs");
 const SERVER_PATH = path.join(RUNTIME_DIR, "server.mjs");
+/**
+ * server.mjs / host.mjs 会 import 的本仓模块，**从源码里扫出来，不手写清单**。
+ *
+ * 这里原来是一张手维护的表，附言写着「以后 mcp/ 下再加文件记得加进这个表」。
+ * 0.29.0 加 update-notice.mjs 时没人记得，于是装出来的 server 在 import 阶段就崩，
+ * agent 那边只看到一句 Connection closed；而 `--check` 查的是同一张表，报绿。
+ * 一张要靠人记得去改的表，迟早会漏——所以改成从入口文件递归扫真实的 import。
+ *
+ * 扫描规则：
+ *   - 静态 `from "./x"` 和动态 `import("./x")` 都算（server.mjs 对 cdp/bridge.mjs
+ *     就是动态 import 的，漏了它 CLI 模式会在起浏览器那一刻才炸）。
+ *   - 解析不到的相对路径直接跳过：host.mjs 里那句
+ *     `existsSync(HERE/token.mjs) ? "./token.mjs" : "../mcp/token.mjs"`
+ *     写的是**运行时摊平后**的布局，在源码树里不存在，跳过它正好只留下有效的那支。
+ *   - 只收 mcp/ 底下的，返回相对 mcp/ 的路径（= 它们在运行时目录里的位置）。
+ */
 const MCP_DIR = path.join(ROOT, "mcp");
 function scanDeps(entryAbs, out = new Set(), baseDir = MCP_DIR) {
   let src;
@@ -70,9 +108,9 @@ function scanDeps(entryAbs, out = new Set(), baseDir = MCP_DIR) {
   ].map((m) => m[1]);
   for (const spec of specs) {
     const abs = path.resolve(path.dirname(entryAbs), spec);
-    if (!fs.existsSync(abs)) continue;
+    if (!fs.existsSync(abs)) continue; // 运行时布局的那一支，源码树里没有
     const rel = path.relative(baseDir, abs);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    if (rel.startsWith("..") || path.isAbsolute(rel)) continue; // 目标目录之外的不搬
     if (out.has(rel)) continue;
     out.add(rel);
     scanDeps(abs, out, baseDir);
@@ -80,16 +118,46 @@ function scanDeps(entryAbs, out = new Set(), baseDir = MCP_DIR) {
   return out;
 }
 const SERVER_DEPS = [...scanDeps(SERVER_SRC, scanDeps(HOST_SRC, scanDeps(BIN_SRC)))].sort();
+/**
+ * CLI/headless 模式（AGENT_IN_CHROME_LAUNCH=1）会把 extension/sw.js **当模块 import**
+ * 进 MCP server 进程当工具层，所以运行时目录里也要有它。
+ *
+ * 注意这份拷贝**不是 Chrome 加载的那份**：Chrome 加载的是用户当初「加载已解压」
+ * 时指的那个源码目录。改了 extension/ 之后，桌面模式要重载扩展，CLI 模式要
+ * 重跑一次 install.mjs（否则 CLI 模式跑的是旧工具层）。
+ */
 const EXT_DIR = path.join(ROOT, "extension");
 const EXT_FILES = [
   "sw.js",
   "manifest.json",
   ...[...scanDeps(path.join(EXT_DIR, "sw.js"), new Set(), EXT_DIR)].sort(),
 ];
+/**
+ * npx 用户「加载已解压」的稳定目录。npx 下 ROOT 是 ~/.npm/_npx/<hash>/…，两条硬理由：
+ *   · 路径是不可读的 hash，让用户去 chrome://extensions 里指它等于让他抄一串乱码；
+ *   · `npm cache` 清理会把那个目录删掉，Chrome 里的扩展当场变「损坏」。
+ * （曾经这里还写着第三条「npx 解析的是 caret 范围——patch 级新版 @latest 不会真的拉新」。
+ *  那条是**错的**：dist-tag `latest` 每次都回源解析，npm 8/9/10/11 上均已实测复现，
+ *  数据见 mcp/update-cli.mjs 文件头的实验 A/C/D。上面两条与它无关，仍然成立。）
+ * 所以安装时把**完整的** extension/ 复制过来（EXT_FILES 那份只有 sw.js+manifest，
+ * 是给 CLI 模式当工具层用的，不是能加载的扩展，别复用那个列表），指路一律指这里。
+ * git 检出的用户仍指仓库目录：改代码点刷新的开发流不该多一层拷贝。
+ */
 const EXT_STABLE_DIR = path.join(DATA_DIR, "extension");
 const IS_GIT_CHECKOUT = fs.existsSync(path.join(ROOT, ".git"));
+/*
+ * 「重装一遍」这句话该怎么敲，取决于用户是怎么装的——**每一条修复提示都必须用这个常量**。
+ *
+ * 以前所有提示写死 `node scripts/install.mjs`。那是维护者的敲法：npx / npm -g 装的用户
+ * 没有仓库，`scripts/` 这个目录在他机器上根本不存在，照着敲只会得到一句
+ * `Cannot find module`——而这些提示恰恰全长在「已经出问题了」的路径上（server 起不来、
+ * 运行时缺模块、令牌没了），也就是他最需要一条能直接照做的命令的时刻。
+ * 2026-09-10 用一个空 HOME + tarball 全新装一遍时实测撞到：check 的三条 ✗ 里两条这样指路。
+ */
 const REINSTALL_CMD = IS_GIT_CHECKOUT ? "node scripts/install.mjs" : `npx ${PKG_NAME}@latest install`;
 const WIN = process.platform === "win32";
+// Windows 上 Chrome 拉起 native host 走 CreateProcess，认的是 .exe/.bat——
+// Chrome 官方 native messaging 示例在 Windows 用的就是 .bat 包装。
 const LAUNCHER = path.join(RUNTIME_DIR, WIN ? "native-host-launcher.bat" : "native-host-launcher.sh");
 const MCP_LAUNCHER = path.join(RUNTIME_DIR, WIN ? "mcp-launcher.bat" : "mcp-launcher.sh");
 const LOCAL_BIN_DIR = path.join(HOME, ".local", "bin");
@@ -98,10 +166,28 @@ const MANAGED_CLI_PATHS = [
   path.join(LOCAL_BIN_DIR, "stagefinch"),
 ];
 const MANAGED_CLI_MARKER = "# agent-in-chrome-managed-cli";
+// Windows 的 native messaging 注册不走目录，走注册表：
+// HKCU\Software\<厂商>\NativeMessagingHosts\<host名> 的默认值 = manifest JSON 的绝对路径。
+// manifest 文件本身放运行时目录（一份就够，各浏览器的注册表键都指它）。
 const WIN_HOST_MANIFEST = path.join(RUNTIME_DIR, `${HOST_NAME}.json`);
 
+/**
+ * 运行时目录里**不归安装器管**的东西，镜像清扫要绕开它们。
+ * cli-profile 是 CLI 模式那个浏览器的 user-data-dir（见 mcp/cdp/browser-launch.mjs
+ * 的 PROFILE_DIR）：里面是用户的登录态和缓存，清扫碰它就是删用户数据。
+ */
 const RUNTIME_KEEP_DIRS = new Set(["cli-profile"]);
 
+/**
+ * 真的把装好的 MCP server 启动一次，握个手、要一次工具表。
+ *
+ * 为什么不能只查文件在不在：那正是 0.29.0 漏 update-notice.mjs 时的失效方式——
+ * 清单里的文件都在，`--check` 报绿，而 server 在 import 阶段就崩。
+ * 这一次启动同时替我们验了：node 绝对路径可用、依赖齐、语法没坏、
+ * 装的版本和仓库里的一致（版本对不上就是「改完忘了重装」）。
+ *
+ * stdin 关掉之后 server 自己会退出，所以可以同步跑完，不用异步编排。
+ */
 function smokeTestRuntime() {
   const srcVersion = /const VERSION = "([^"]+)"/.exec(fs.readFileSync(SERVER_SRC, "utf8"))?.[1];
   const req =
@@ -109,6 +195,9 @@ function smokeTestRuntime() {
     "\n" +
     JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) +
     "\n";
+  // 用一个**短的临时 socket 路径**跑这一次：我们只想知道「起不起得来、列不列得出工具」，
+  // 不需要真的建桥。不换的话，HOME 很深的机器会撞上 unix socket 104 字节上限，
+  // 于是这条检查报的是环境的事，不是安装的事（e2e 的临时 HOME 就是这种）。
   const smokeSock = path.join(os.tmpdir(), `aic-check-${process.pid}.sock`);
   let out;
   const opts = {
@@ -119,6 +208,13 @@ function smokeTestRuntime() {
     env: { ...process.env, AGENT_IN_CHROME_SOCK: smokeSock },
   };
   try {
+    // Windows 上这里**必须走真的那个 .bat**。
+    //
+    // 以前这里绕开 .bat 直接 `node server.mjs`，理由是「execFileSync 一个 .bat 会被
+    // Node 以 EINVAL 拒掉，.bat 本身只有两行，验的是同一件事」——不是同一件事：
+    // 中文用户名下 .bat 被 cmd 按 GBK 读坏，node 根本找不到 server.mjs（见
+    // winLauncherBody 的注释），而这条检查当时报的是绿的。用户拿到的是「自检全绿 +
+    // 扩展一句 Native host has exited」，无从下手。绕开 .bat 就等于不查启动器。
     out = WIN ? runBat(MCP_LAUNCHER, [], opts) : execFileSync(MCP_LAUNCHER, [], opts);
   } catch (e) {
     const why = String(e.stderr || e.message || "").trim().split("\n").slice(0, 3).join(" ").slice(0, 240);
@@ -153,8 +249,31 @@ function smokeTestRuntime() {
   ok(`装好的 MCP server 真的起得来（v${init.serverInfo?.version}，${tools.length} 个工具）`);
 }
 
+/**
+ * 本机进程快照（pid + 完整命令行），**分得清「没有」和「查不了」**。
+ *
+ * browser-launch.mjs 的 psSnapshot() 把失败咽成了空数组，于是调用方拿到的是
+ * 「干净」而不是「查不了」——Windows 上根本没有 /bin/ps，这条自检因此**结构性失明**：
+ * 实测种一个真孤儿（chrome.exe 带 --aic-owner=<已死的pid>）再跑 --check，
+ * 输出仍是「✓ 没有残留的自启浏览器」。判定逻辑本身没问题（同一个 orphansFrom
+ * 喂 Windows 的进程表立刻命中），缺的只是数据源。
+ *
+ * Windows 用 Get-CimInstance Win32_Process：tasklist 拿不到命令行，wmic 在新版
+ * Windows 上已经不装了，CIM 是 Win8 起就有的那条。用 -EncodedCommand 传脚本，
+ * 免掉引号转义和 .ps1 执行策略两个雷；结果写临时文件而不是 stdout，理由见函数里。
+ * 实测 380~420ms，中文路径的命令行原样带得回来。
+ *
+ * @returns {{procs: {pid:number,cmd:string}[]|null, err: string|null}}
+ */
 export function procSnapshot() {
   if (WIN) {
+    // 结果**写临时文件**，不走 stdout。
+    //
+    // 走 stdout 的话就得让 PowerShell 按 UTF-8 输出，而 PS 5.1 唯一的办法是
+    // `[Console]::OutputEncoding = UTF8` —— 那一句改的是**共享控制台**的输出代码页，
+    // 子进程退出也不会变回来：实测跑完一次 --check，用户终端就永久停在 65001，
+    // 后面 reg.exe 的输出连 MUI 语言都从中文掉成了英文。
+    // Out-File -Encoding utf8 只影响这一个文件，谁的控制台都不碰（BOM 自己剥掉）。
     const tmp = path.join(os.tmpdir(), `aic-ps-${process.pid}-${Math.random().toString(36).slice(2)}.txt`);
     const script = `
 $ProgressPreference = 'SilentlyContinue'
@@ -198,13 +317,40 @@ Get-CimInstance Win32_Process -Property ProcessId,CommandLine | ForEach-Object {
   }
 }
 
+/**
+ * 把快照判成一句话。纯函数，好让测试把「查不了 / 干净 / 有孤儿」三种都喂进来——
+ * 尤其是「查不了」，那正是这条自检以前假装成「干净」的那一种。
+ */
 export function strayStatus({ procs, err }, isAlive = pidAlive) {
   if (!procs) return { kind: "unavailable", err, pids: [] };
+  // 带上账本读取器：KEEP / 接管 / 烘热特意留下的浏览器不是残留，报出来只会
+  // 引着用户去 kill 一个正常服役中的东西。
+  // Windows 的命令行里 --user-data-dir=... 常常整段被引号包着，profileDirFrom
+  // 会把收尾的引号一起带出来（实测），先剥掉再去读账，不然那些保护在 Windows 上全失效。
   const readRecord = (dir) => readProfileRecord(String(dir).replace(/^"|"$/g, ""));
   const pids = orphansFrom(procs, isAlive, { readRecord });
   return { kind: pids.length ? "stray" : "clean", err: null, pids };
 }
 
+/**
+ * 连上桥接端点，看对面**出不出题**。返回 "free" | "modern" | "legacy"。
+ *
+ * 为什么要有这条：0.48.0 把握手换成质询-应答之后，「装完却用不了」多了一种全新的
+ * 失效方式——**升级前就在跑的旧版 server 还占着端点当主**。它不会出题，新 host 于是
+ * 死等到超时、断开、重连，无限循环；新起的 server 抢不到主、降级成从，同样握不上。
+ * 用户看到的只是「更新完反而不能用了」，而要修得去进程表里找一个他压根不知道存在的
+ * 进程。对一个**安全升级**来说，这种体验等于劝人回滚。
+ * （2026-08-19 实测：旧版 0.47.0 当主时新 host 每 10s 一次握手超时、桥接全程不通；
+ *   换成本版当主则 0 次超时、一切正常。）
+ *
+ * 判据故意选「对面出不出题」而不是「进程的版本号是多少」：版本号只能靠猜（进程启动
+ * 时间早于文件 mtime 只是相关、不是因果，跨平台也拿不到统一的启动时间），而出不出题
+ * 是**直接测被破坏的那条不变量本身**。抢占端点名的人同样不出题，一并报出来也正确——
+ * 那两种情况用户要做的事差不多：找出占着端点的那个进程。
+ *
+ * 只连、只读、不发任何东西：我们没有令牌要向对面证明，也不该占着对面的握手名额，
+ * 拿到第一帧就断开。
+ */
 export function probeBridgeOwner(endpoint, ms = 1500) {
   return new Promise((resolve) => {
     let done = false;
@@ -226,7 +372,7 @@ export function probeBridgeOwner(endpoint, ms = 1500) {
     });
     c.on("error", () => {
       clearTimeout(t);
-      finish("free");
+      finish("free"); // 连不上：没人在听
     });
     c.on("close", () => {
       clearTimeout(t);
@@ -235,9 +381,25 @@ export function probeBridgeOwner(endpoint, ms = 1500) {
   });
 }
 
+/**
+ * 进程表里正在跑我们这份 server.mjs 的都有谁。纯函数，测试直接喂快照。
+ *
+ * 匹配**装好的那个绝对路径**，不是文件名：别人家插件里叫 server.mjs 的进程满地都是
+ * （实测本机就有一个 WorkBuddy 的 weixinpay mcp-server.mjs），而这份名单是要拿去
+ * 建议用户结束进程的——按文件名匹配就等于建议他 kill 掉一个支付插件。
+ * 两边都归一化分隔符：命令行里正反斜杠都可能出现。
+ */
 export function serverProcs({ procs, err }, serverPath = SERVER_PATH) {
   if (!procs) return { kind: "unavailable", err, procs: [] };
   const norm = (x) => String(x || "").toLowerCase().split("/").join("\\");
+  // 三种都算「我们的 server」：
+  //   · 装好的那个绝对路径（最强的证据）
+  //   · <仓库>/mcp/server.mjs      —— 开发时直接 node 跑源码的那份
+  //   · <任意>/agent-in-chrome/server.mjs —— 装到了别处的运行时
+  // 注意**带上分隔符**：光看文件名会把别人家的 server.mjs 一起捞进来
+  // （实测本机就有一个 WorkBuddy 的 weixinpay mcp-server.mjs —— 注意它是
+  //   "mcp-server.mjs" 而不是 "mcp\\server.mjs"，带分隔符的判据正好把它排除）。
+  // 这份名单是要拿去建议用户结束进程的，宁可漏报也不能误伤。
   const needles = [norm(serverPath), "\\mcp\\server.mjs", "\\agent-in-chrome\\server.mjs"];
   const hit = procs.filter((p) => {
     const c = norm(p.cmd);
@@ -246,12 +408,15 @@ export function serverProcs({ procs, err }, serverPath = SERVER_PATH) {
   return { kind: hit.length ? "found" : "none", err: null, procs: hit };
 }
 
+/** 桥接端点现在什么状态。install 与 --check 共用一套判定，免得两边说法不一致。 */
 async function bridgeState() {
   const endpoint = bridgeEndpoint(path.join(DATA_DIR, "agent-in-chrome.sock"));
   const owner = await probeBridgeOwner(endpoint);
+  // 只有出问题时才去翻进程表：那一趟在 Windows 上要起 PowerShell，不便宜
   return { endpoint, owner, stale: owner === "legacy" ? serverProcs(procSnapshot()) : null };
 }
 
+/** 把 bridgeState 的结果说成人话。 */
 function reportBridge({ owner, stale }) {
   if (owner === "free") return skip("未建立 —— agent 没在跑，或 MCP server 没起来");
   if (owner === "modern") return ok("已建立，且对面走的是本版握手（agent 侧的 MCP server 在跑）");
@@ -279,9 +444,19 @@ function reportBridge({ owner, stale }) {
   );
 }
 
+/**
+ * 报告「我们自己留下的、主人已经死了的浏览器」。
+ *
+ * 为什么这条要放在自检里：孤儿最实际的危害是**用户的 Chrome 打不开**——它用的是
+ * 同一个浏览器（macOS 只认 app bundle，Windows 上表现为「Chrome 已在运行」），
+ * 于是点图标只会激活这个没有窗口的进程。用户遇到时的第一反应是「Chrome 坏了」，绝不会想到跟这个工具有关。
+ * 所以必须由我们主动说出来，并给一条能照做的命令。
+ */
 function checkStrayBrowsers() {
   const st = strayStatus(procSnapshot());
   if (st.kind === "unavailable")
+    // 「查不了」必须说出来。以前这里是 return，用户看到的是一句「✓ 没有残留」——
+    // 一条永远为真的绿，比没有这条检查更糟。
     return warn(`查不了本机进程表（${st.err}），这条没法判：残留的自启浏览器要靠你自己看`);
   if (st.kind === "clean") return ok("没有残留的自启浏览器");
   warn(
@@ -313,6 +488,7 @@ function replaceAtomically(from, to, mode = 0o644) {
   fs.mkdirSync(path.dirname(to), { recursive: true });
   const tmp = `${to}.incoming-${process.pid}`;
   fs.copyFileSync(from, tmp);
+  // Windows 没有 Unix 权限位（chmod 在那儿只有只读位有意义，能不能跑看扩展名），别调
   if (!WIN) fs.chmodSync(tmp, mode);
   try {
     fs.renameSync(tmp, to);
@@ -337,6 +513,7 @@ function replaceAtomically(from, to, mode = 0o644) {
   try {
     fs.renameSync(tmp, to);
   } catch (e3) {
+    // 顶不上去就把旧文件请回原位：升级失败也不能把运行时留在半拆的状态
     try {
       fs.renameSync(stale, to);
     } catch {}
@@ -350,16 +527,42 @@ function replaceAtomically(from, to, mode = 0o644) {
   } catch {}
 }
 
+/*
+ * 这一次要装进运行时的全部文件：[相对 RUNTIME_DIR 的路径, 源文件, 权限位]。
+ * 它同时是**镜像语义**的依据——不在这张表里的旧文件会被清掉（见 sweepRuntime）。
+ */
 function runtimeManifest() {
   return [
     ["host.mjs", HOST_SRC, 0o755],
     ["server.mjs", SERVER_SRC, 0o755],
     ...SERVER_DEPS.map((d) => [d, path.join(ROOT, "mcp", d), 0o644]),
     ...EXT_FILES.map((f) => [path.join("extension", f), path.join(ROOT, "extension", f), 0o644]),
+    // 前台归还 helper 的**源码**跟着装过去（二进制由 doForegroundHelper 现编，
+    // 见 native-host/mac-foreground/build.mjs 的文件头：为什么不随包发预编译产物）。
+    // 只在 macOS 上有意义，别的平台连源码都不用摊
     ...(process.platform === "darwin" ? [[path.join("mac-foreground", "aic-fg.swift"), FG_SWIFT_SRC, 0o644]] : []),
   ];
 }
 
+/**
+ * 镜像语义：仓库里改名/删掉的模块不许在运行时里残留。
+ *
+ * 以前这里是一张手写的 STALE 表（只有一条 browser-launch.mjs）。要靠人记得去改的表
+ * 迟早会漏，而漏掉的后果不是「多个没用的文件」：运行时里同时躺着新旧两份同名模块时，
+ * 下一个人分不清哪个是活的；真出事的形态是 server.mjs 换了个模块名之后，旧模块还在，
+ * 谁也看不出这台机器跑的到底是哪一份代码。改成从清单反推。
+ *
+ * **只清安装器自己那类文件**，不做「整目录镜像」：运行时目录里还住着 cli-profile
+ * （用户的浏览器数据）、日志、socket，以及用户自己手搓的脚本（本机就有一个
+ * mcp-launcher-headless.sh 是人手工建的）。一刀切的镜像会把这些一并删掉——
+ * 那是删用户的东西，比残留严重得多。所以清扫范围限定在：
+ *   · 任意层级的 *.mjs（= 仓库模块在运行时里的形态，改名/删除的正是这一类）
+ *   · extension/ 目录下的一切（那整个目录就是我们摊出来的）
+ *   · *.incoming-*（上一次替换崩在半路留下的临时文件）
+ *   · *.stale-*（Windows 让位舞步留下的旧文件：被握着时删不掉，进程退出后才真删；
+ *     万一哪次没删成，下一轮安装在这里兜底收走）
+ * 启动器（*.sh / *.bat）不清：它们每次安装都会重写，而按名字清会误伤手工建的那些。
+ */
 function sweepRuntime(keep) {
   const removed = [];
   const owned = (rel, name) =>
@@ -395,8 +598,13 @@ function sweepRuntime(keep) {
 }
 
 function syncRuntime() {
+  // 数据目录从建出来那一刻就得是 0700：以前这里无 mode 递归创建（umask 下 0755），
+  // 到 doToken 才收紧，首次安装有数秒窗口别的用户能进来。ensureDataDir 会对已存在
+  // 的目录再收一遍，这里管住「第一次就建对」。
   ensureDataDir(DATA_DIR);
   fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+  // 运行时目录下的 extension/sw.js 及其子模块是原生静态 ESM：放一份 {"type":"module"}，
+  // 避免 CLI 模式在无仓库根目录的运行时路径下触发 Node 的 MODULE_TYPELESS_PACKAGE_JSON 二次解析告警。
   const rtPkg = path.join(RUNTIME_DIR, "package.json");
   const rtPkgContent = '{"type":"module"}\n';
   if (!fs.existsSync(rtPkg) || fs.readFileSync(rtPkg, "utf8") !== rtPkgContent) {
@@ -404,13 +612,32 @@ function syncRuntime() {
   }
   const manifest = runtimeManifest();
   for (const [rel, src, mode] of manifest) replaceAtomically(src, path.join(RUNTIME_DIR, rel), mode);
+  // npx 用户的「加载已解压」目录：完整拷贝（含 popup/about/icons），路径稳定。
+  // 它在 DATA_DIR 下、不在 RUNTIME_DIR 里，所以不参与上面的镜像清扫。
   if (!IS_GIT_CHECKOUT) {
     fs.rmSync(EXT_STABLE_DIR, { recursive: true, force: true });
     fs.cpSync(path.join(ROOT, "extension"), EXT_STABLE_DIR, { recursive: true });
   }
+  // 清扫放在同步**之后**：拷贝中途抛出来时，运行时至少还是上一版完整的样子
   return sweepRuntime(new Set(manifest.map(([rel]) => rel)));
 }
 
+/**
+ * 运行时清单文件与仓库源码的**内容**漂移。返回 [{ rel, why }]，why 是
+ * "missing"（运行时缺）或 "differ"（内容不一致）；源文件自己读不到的条目跳过
+ * （npx 安装里不随包发的那几个，比如 darwin 限定的 swift 源码）。
+ *
+ * 为什么光有 smokeTestRuntime 不够：它只能证明「起得来、版本号对」，而版本号写在
+ * server.mjs 一处——host.mjs、token.mjs 这些依赖各自漂移时（半截拷贝、手工改动、
+ * npx 缓存升了而运行时没跟），server 照样起来、版本照样报新，跑的却是两套拼出来的
+ * 代码。这正是「同一台机器上主和从行为不一致」那类怪病的一个来源。
+ *
+ * 判据**只用内容，一个字都不看 mtime**：Windows 的 CopyFileW 在拷贝时会保留源文件的
+ * 修改时间，运行时里所有 .mjs 的 mtime 永远等于源文件的 mtime，跟「上次同步是什么
+ * 时候」毫无关系——2026-09-28 排查「双实例」时，它把一次全量同步伪装成了「只更新了
+ * 两个文件的半截部署」（runtime 的 CreationTime 才是拷贝发生的时刻，但跨平台没有
+ * 统一的创建时间可读）。读进来逐字节比，是最笨也最不会说谎的办法。
+ */
 export function runtimeDrift(manifest = runtimeManifest(), runtimeDir = RUNTIME_DIR) {
   const out = [];
   for (const [rel, src] of manifest) {
@@ -445,14 +672,36 @@ const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const ok = (s) => console.log(`  \x1b[32m✓\x1b[0m ${s}`);
 const skip = (s) => console.log(`  \x1b[90m·\x1b[0m ${s}`);
 const warn = (s) => console.log(`  \x1b[33m!\x1b[0m ${s}`);
+/**
+ * ✗ 一律经过这里，并且**计数**——退出码就是从这个计数来的。
+ *
+ * 以前 --check 无论多少条红都退 0：CI、`npm run check`、以及任何 `&&` 串起来的
+ * 命令都看不出失败，人只能靠眼睛读输出。红字必须同时是退出码。
+ */
 let problems = 0;
 const bad = (s) => {
   problems++;
   console.log(`  \x1b[31m✗\x1b[0m ${s}`);
 };
 
+// ------------------------------------------------------------ 卸载的容错
+
+/**
+ * 卸载没收干净的东西，最后统一交代（见 printOutro）。
+ * 「没报错」和「真的清干净了」是两回事，用户有权知道剩了什么、为什么。
+ */
 const LEFTOVERS = [];
 
+/**
+ * 一步失败不许阻断其余步骤。
+ *
+ * 卸载以前是**一条直线**：RUNTIME_DIR 里有 cli-profile（浏览器的 user-data-dir），
+ * Chrome 还开着的时候 rmSync 在 Windows 上抛 EPERM（Chrome 把 profile 里的文件
+ * 映射/锁住了，这一条是 Windows 专属：POSIX 上 unlink 一个开着的文件照样成功）。
+ * 而那一抛的位置**在注册表清理之前**——注册表键、agent 配置、skill/command、
+ * 令牌全都轮不到执行，卸载以一段堆栈收场，用户以为卸干净了，其实几乎什么都没卸。
+ * run() 和 bin/agent-in-chrome.mjs 都没有 try/catch，所以兜底只能在这里。
+ */
 function step(what, fn) {
   try {
     return fn();
@@ -462,6 +711,7 @@ function step(what, fn) {
   }
 }
 
+/** step 的 async 版：同步的 try/catch 兜不住一个 rejected promise（runAgents 是 async 的） */
 async function stepAsync(what, fn) {
   try {
     return await fn();
@@ -477,6 +727,14 @@ function stepFailed(what, e) {
   LEFTOVERS.push({ what, why });
 }
 
+/**
+ * 逐个删，一个删不掉不影响别的。
+ *
+ * fs.rmSync(recursive) 是遇到第一个删不掉的就整棵放弃：Chrome 锁着
+ * cli-profile 里的一个文件，host.mjs / server.mjs / 启动器这些**该删也删得掉的**
+ * 就跟着一起留下了。这里改成自己走一遍，把能删的都删掉，剩下的如实报出来。
+ * maxRetries 交给 Node：Windows 上杀进程之后句柄释放有延迟，重试几次就好了。
+ */
 function removeTree(target) {
   const failed = [];
   const walk = (p) => {
@@ -484,7 +742,7 @@ function removeTree(target) {
     try {
       st = fs.lstatSync(p);
     } catch {
-      return;
+      return; // 本来就没有
     }
     if (st.isDirectory() && !st.isSymbolicLink()) {
       let entries = [];
@@ -506,6 +764,7 @@ function removeTree(target) {
   return failed;
 }
 
+/** 删一棵树并如实汇报：删干净了报 ✓，没删干净报 ✗ 并记进 LEFTOVERS */
 function removeAndReport(label, target, hint = "") {
   if (!fs.existsSync(target)) return skip(`${label}: 本来就没有`);
   const failed = removeTree(target);
@@ -518,6 +777,13 @@ function removeAndReport(label, target, hint = "") {
   LEFTOVERS.push({ what: label, why: `${failed.length} 项残留于 ${target}`, hint });
 }
 
+// ------------------------------------------------------- 浏览器 host 目录
+
+/*
+ * 候选浏览器（名字 + profile 根目录），**不过滤存在性**。
+ * 从 browserDirs 里拆出来，是因为「一个都没找到」那条 ✗ 要把找过哪几家说出来——
+ * 只说「没找到」的话，用户既不知道自己那个浏览器在不在支持之列，也不知道下一步干什么。
+ */
 function browserCandidates() {
   const mac = path.join(HOME, "Library", "Application Support");
   const lin = path.join(HOME, ".config");
@@ -545,6 +811,7 @@ function browserCandidates() {
 }
 
 function browserDirs() {
+  // 只装到真实存在的浏览器配置目录，不给没装的浏览器凭空造目录
   return browserCandidates()
     .filter(([, base]) => fs.existsSync(base))
     .map(([name, base]) => [name, path.join(base, "NativeMessagingHosts")]);
@@ -560,7 +827,30 @@ function hostManifest() {
   };
 }
 
+// ------------------------------------------- Windows：注册表版的 host 注册
+//
+// Windows 上 Chromium 系不扫 NativeMessagingHosts 目录，只查注册表；
+// 每家浏览器一个键，值指向同一份 manifest 文件。reg.exe 在 System32 里，
+// 机器上必然有，用它就不用引原生模块（零依赖是硬约束）。
 const LOCALAPPDATA = process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local");
+/**
+ * 注册表根前缀。默认就是真实的 `HKCU\Software`。
+ *
+ * 之所以做成可换的：Windows 的安装器路径以前**一行自动化测试都没有**——e2e 的 K 段
+ * 靠「HOME 指到临时目录」把安装器关进沙盒，而注册表键是全局的，跟 HOME 无关，
+ * 于是整段在 Windows 上跳过。中文路径那两个必现缺陷就是从这个洞里漏出去的。
+ * 有了这个前缀，测试可以把写入引到自造的 HKCU\Software\aic-e2e-<pid> 上，
+ * 真实的浏览器键一根汗毛都不碰。
+ *
+ * 守卫：只接受 HKCU\Software 下的单层测试键名，别的一律**直接报错退出**，
+ * 不许悄悄回落到真实根。
+ *
+ * 「不合法就当没设」是我第一版的写法，当场就付出了代价：写验收脚本时环境变量的
+ * 反斜杠被 shell 吃掉，值变成了 `HKCUSoftwareaic-fix-scratch`，守卫判定不合法、
+ * 回落到真实根，于是那一轮**把用户当前生效的 Chrome 注册键指到了一个临时目录**
+ * （事后逐字改回来了）。调用方说了「写到别处去」，我们却写回了真实的键——
+ * 这种时候必须炸，不能温柔。
+ */
 const REG_ROOT = (() => {
   const v = process.env.AGENT_IN_CHROME_REG_ROOT;
   if (!v) return "HKCU\\Software";
@@ -579,11 +869,22 @@ function winBrowserKeys() {
     ["Vivaldi", `${REG_ROOT}\\Vivaldi\\NativeMessagingHosts\\${HOST_NAME}`, path.join(LOCALAPPDATA, "Vivaldi", "User Data")],
     ["Chromium", `${REG_ROOT}\\Chromium\\NativeMessagingHosts\\${HOST_NAME}`, path.join(LOCALAPPDATA, "Chromium", "User Data")],
   ];
+  // 和 browserDirs 同一条纪律：只注册到真实存在的浏览器，不凭空写别家的键
   return candidates.filter(([, , userData]) => fs.existsSync(userData)).map(([name, key]) => [name, key]);
 }
 
+// 绝对路径：调用方（agent、测试）给的 PATH 可能极简到没有 System32
 const REG_EXE = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
 
+/**
+ * 从 `reg export` 出来的 .reg 文本里取默认值（@=）。
+ *
+ * 纯函数，好让测试直接喂各种真实形状进来（见 e2e 的 K 段）。认两种写法：
+ *   @="C:\\Users\\张三\\host.json"      普通 REG_SZ，反斜杠和引号都转义过，从不折行（实测 200+ 字符仍是一行）
+ *   @=hex(2):25,00,4c,00,…\ 换行 …     REG_EXPAND_SZ，UTF-16LE 的字节流，续行以 \ 结尾
+ * 我们自己写的永远是前者；后者只会出现在「别人（或早年的自己）写过这个键」的机器上，
+ * 认下来是为了报「已登记但指向 X」而不是误报「未登记」——后者会把人指向一条修不好的路。
+ */
 export function parseRegExport(text) {
   const sz = /^@="((?:[^"\\]|\\.)*)"/m.exec(text || "");
   if (sz) return sz[1].replace(/\\(.)/g, "$1");
@@ -599,18 +900,38 @@ export function parseRegExport(text) {
   return null;
 }
 
+/**
+ * 读一个键的默认值。
+ *
+ * **不能拿 `reg query` 的 stdout 当 utf8 读**：reg.exe 按 OEM/ANSI 代码页输出
+ * （本机 zh-CN 是 GBK），utf8 解出来的中文全是替换字符。实测写进
+ * `C:\Users\张三\...` 再读回来得到 `C:\Users\????\...`，于是自检里
+ * `cur !== WIN_HOST_MANIFEST` 恒成立 → 永久输出「已登记但指向 <乱码>，重装可修」，
+ * 而重装每次都把同一个正确的值写回去，**重装永远修不好**。写入侧不受影响
+ * （Node 走 CreateProcessW，参数是 UTF-16 过去的），所以这是纯误报——但它把人
+ * 送进死循环，比真的坏了更难受。
+ *
+ * 换成 `reg export`：导出的 .reg 是 UTF-16LE 的，跟任何代码页都无关，
+ * 中文/日文/带空格/带 & ^ % 的值全部逐字往返（实测）。代价是落一个临时文件，
+ * 跑完就删。export 本身跑不通时（键不存在，或环境不让导出）再回落到老路子——
+ * 那条路在纯 ASCII 值上一直是对的，而 ASCII 是绝大多数机器的情形。
+ */
 function regQueryDefault(key) {
   const tmp = path.join(os.tmpdir(), `aic-reg-${process.pid}-${Math.random().toString(36).slice(2)}.reg`);
   try {
     execFileSync(REG_EXE, ["export", key, tmp, "/y"], { stdio: "pipe" });
     return parseRegExport(fs.readFileSync(tmp, "utf16le"));
   } catch {
+    // 落到这里有两种：键根本不存在（最常见），或 export 这条路走不通。
+    // 用 query 再问一次就能分清，顺便保住老行为。
     try {
       const out = execFileSync(REG_EXE, ["query", key, "/ve"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      // 输出形如：    (默认)    REG_SZ    C:\path\to.json   ——本地化环境里「(默认)」
+      // 的字样不定，锚 REG_SZ 这个不变量
       const m = /REG_SZ\s+(.+)$/m.exec(out);
       return m ? m[1].trim() : null;
     } catch {
-      return null;
+      return null; // 键不存在
     }
   } finally {
     try {
@@ -628,10 +949,11 @@ function regDeleteKey(key) {
     execFileSync(REG_EXE, ["delete", key, "/f"], { stdio: "pipe" });
     return true;
   } catch {
-    return false;
+    return false; // 本来就没有
   }
 }
 
+/** doHosts 的 Windows 半边：manifest 落一份文件，各浏览器的注册表键指向它 */
 function doHostsWin() {
   const body = JSON.stringify(hostManifest(), null, 2) + "\n";
   if (MODE === "install") fs.writeFileSync(WIN_HOST_MANIFEST, body);
@@ -645,6 +967,7 @@ function doHostsWin() {
       else ok(`host manifest: ${WIN_HOST_MANIFEST}`);
     }
   }
+  // uninstall 不用删 manifest 文件：它在 RUNTIME_DIR 里，doHosts 已整目录移除
 
   const keys = winBrowserKeys();
   if (keys.length === 0) {
@@ -668,6 +991,27 @@ function doHostsWin() {
   }
 }
 
+/**
+ * Windows 启动器（.bat）的正文。
+ *
+ * .bat 的引号规则和 sh 完全两回事：整段用双引号包路径就够了（路径里不会有双引号——
+ * NTFS 不允许文件名带 "）。@echo off 必须有：批处理默认回显每一行，
+ * 回显会混进 stdout，而 stdout 是 native messaging 的协议通道。
+ *
+ * `chcp 65001` 是这个文件里最不能删的一行。cmd 按系统 OEM 代码页（中文机是 GBK）
+ * 逐字节解析批处理，而我们按 UTF-8 落盘；路径来自 os.homedir()，中文用户名在中文
+ * Windows 上极常见。只要路径里有一个中文字，GBK 就会把 UTF-8 的尾字节和后面的
+ * `\`(0x5C) 拼成一个双字节字——**连路径分隔符都被吃掉**：实测
+ * `…\张三的目录\host.mjs` 被 node 收成 `…\寮犱笁鐨勭洰褰昞host.mjs`，报
+ * Cannot find module，而 Chrome 那边只显示一句 "Native host has exited"。
+ * 所以它必须排在**任何含路径的行之前**（cmd 是逐行现读的，chcp 只对它后面的行生效）。
+ *
+ * 实测（本机 zh-CN / GBK / Node 24）：不加 = 中文路径 status=1；加了 = ASCII、
+ * 带空格、中文、中文带空格四种路径全部 status=0 且参数原样透传。
+ * 「把文件存成 GBK」实测同样失败；BOM 在本机能用，但 cmd 对 BOM 的处理没有任何
+ * 文档保证（旧版 Windows 上会把 BOM 当命令的一部分），不押它。
+ * 正文仍然保持纯 ASCII：这样第一行 chcp 之前的字节怎么解都一样。
+ */
 export function winLauncherBody(script) {
   const envLines = Object.entries(RUNTIME.env)
     .map(([k, v]) => `set "${k}=${v}"`)
@@ -686,16 +1030,34 @@ export function winLauncherBody(script) {
 const SYSTEM32 = path.join(process.env.SystemRoot || "C:\\Windows", "System32");
 const CMD_EXE = process.env.ComSpec || path.join(SYSTEM32, "cmd.exe");
 
+/** 当前控制台的输出代码页；没有控制台（GUI 里被拉起）就返回 null */
 function consoleCp() {
   try {
     const out = execFileSync(path.join(SYSTEM32, "chcp.com"), [], { encoding: "latin1", stdio: ["ignore", "pipe", "pipe"] });
-    const n = Number(/(\d{3,5})/.exec(out)?.[1]);
+    const n = Number(/(\d{3,5})/.exec(out)?.[1]); // 「活动代码页: 936」的字样按语言变，数字不变
     return Number.isInteger(n) && n > 0 ? n : null;
   } catch {
     return null;
   }
 }
 
+/**
+ * 通过 cmd.exe 跑一个 .bat，跑法和 Chrome 拉 native host 的那条路一模一样
+ * （native_process_launcher_win.cc：`cmd.exe /d /s /c "<整条命令行>"`）。
+ *
+ * 两个坑都踩过：
+ *   - `/s` 要求整条命令行**外面再包一层引号**，所以只能自己拼 + windowsVerbatimArguments。
+ *     交给 Node 去转义会拼错——实测路径带空格时 cmd 把它截成半截，报「不是内部或外部命令」，
+ *     而那是测试脚本的错，不是启动器的错，很容易误判成「安装坏了」。
+ *   - Node 从 CVE-2024-27980 起拒绝 execFile 一个 .bat（EINVAL），显式走 cmd.exe 是唯一的路。
+ *
+ * 跑完要把控制台代码页还回去。启动器里的 `chcp 65001` 改的是**共享的那个控制台对象**，
+ * 子 cmd 退出也不会自己变回来：实测跑完一次自检之后，同一个窗口里 reg.exe 的输出
+ * 就变成了 UTF-8（连 MUI 语言都从中文掉成了英文）。Chrome 拉 native host 时是它自己的
+ * 隐藏控制台，泄不到用户身上；泄的是我们自己在用户终端里跑的这一次自检。
+ * 顺带：不还回去的话，这条自检自己也会作弊——控制台已经在 65001 了，
+ * 少了 chcp 的旧启动器照样跑得通，于是「查得出中文路径失效」这件事就验不出来了。
+ */
 function runBat(bat, args = [], opts = {}) {
   const line = `/d /s /c ""${bat}"${args.map((a) => ` "${a}"`).join("")}"`;
   const cp = consoleCp();
@@ -710,6 +1072,15 @@ function runBat(bat, args = [], opts = {}) {
   }
 }
 
+/**
+ * 生成启动器：把 node 绝对路径和必需的环境变量都固化进一个 sh 脚本。
+ *
+ * 两个调用方都需要它，原因不同但结论一样——别指望调用方替你把环境准备好：
+ *   - Chrome 以 GUI 应用身份拉起 native host，PATH 里没有 nvm/homebrew
+ *   - agent 桌面端读 config.json 时不一定把 env 传给 MCP server 进程，
+ *     也不会替你解析 PATH；环境缺了，MCP server 起不来，
+ *     只报一句「MCP error -32000: Connection closed」
+ */
 function writeLauncher(dest, script, note) {
   if (WIN) {
     fs.writeFileSync(dest, winLauncherBody(script));
@@ -728,6 +1099,11 @@ exec ${shq(RUNTIME.command)} ${shq(script)} "$@"
   fs.chmodSync(dest, 0o755);
 }
 
+/**
+ * 前台归还 helper（macOS）。装机时**现编**，编不出来不算失败——整套会自动退到
+ * 纯 Node 兜底路径（lsappinfo + `open -b`）。为什么不随包发预编译二进制，
+ * 见 native-host/mac-foreground/build.mjs 的文件头。
+ */
 async function doForegroundHelper() {
   const outDir = path.join(RUNTIME_DIR, "mac-foreground");
   const bin = path.join(outDir, "aic-fg");
@@ -754,6 +1130,8 @@ function doHosts() {
   if (MODE === "install") {
     const swept = syncRuntime();
     ok(`运行时已同步到 ${RUNTIME_DIR}（避开 ~/Documents 的 TCC 限制）`);
+    // 镜像语义的结果要说出来：删了用户机器上的文件，哪怕删的是我们自己上一版留下的，
+    // 也不该悄悄发生——重装时看见这一行，才知道旧模块是被清掉了而不是还躺在那儿。
     if (swept.length) ok(`清掉运行时里已不在清单中的旧文件：${swept.join("、")}`);
     writeLauncher(
       LAUNCHER,
@@ -763,14 +1141,25 @@ function doHosts() {
     ok(`启动器: ${LAUNCHER} → ${RUNTIME.label}`);
   } else if (MODE === "check") {
     if (!fs.existsSync(LAUNCHER)) bad(`启动器 ${path.basename(LAUNCHER)} 不存在，请重新安装`);
+    // Windows 没有可执行位（libuv 按扩展名演一个），存在即可执行
     else if (!WIN && !(fs.statSync(LAUNCHER).mode & 0o111)) bad("启动器没有可执行位");
     else {
       ok(`启动器: ${LAUNCHER}`);
+      // 内容和现在会生成的不一致 = 旧版本装的。0.47 之前的 .bat 没有 chcp 那一行，
+      // 中文路径下它会被 cmd 读坏（见 winLauncherBody），而这种失效在扩展那边
+      // 只表现为一句 "Native host has exited"——所以这里要主动点名。
       if (WIN && fs.readFileSync(LAUNCHER, "utf8") !== winLauncherBody(HOST_PATH))
         warn(`启动器是旧版本生成的（内容和现在会生成的不一致），跑一次 ${REINSTALL_CMD} 覆盖掉它`);
     }
   } else if (MODE === "uninstall") {
+    // 先收自己起的那个浏览器，再删它的 user-data-dir。
+    // cli-profile 就在 RUNTIME_DIR 里面（见 browser-launch.mjs 的 PROFILE_DIR），
+    // 浏览器还开着的时候 Windows 不让删——而且是先崩后清，后面的步骤全轮不到。
+    // stopBrowser 只认 profile 里那本账（aliveBrowser 会核对 profileDir），
+    // 不会碰用户自己的 Chrome。
     step("收掉自启的浏览器", () => {
+      // force：卸载是用户明说要收场，「还有别的进程管着它」不是拦阻的理由——
+      // 留着它就等于 profile 删不掉，卸载走不完（见 stopBrowser 的头注释）
       if (stopBrowser({ force: true })) ok("已收掉本工具自启的浏览器（好让它的 profile 能删）");
     });
     removeAndReport(
@@ -784,6 +1173,9 @@ function doHosts() {
 
   const dirs = browserDirs();
   if (dirs.length === 0) {
+    // 这条以前是个死胡同：只说找不到，不说下一步。而它有一个**很常见且完全无害**的
+    // 成因——Chrome 装了但从没启动过，profile 目录要到第一次启动才建出来。
+    // 用户拿到一句没有出路的 ✗，只会以为装坏了。
     bad(
       `没找到任何 Chromium 系浏览器的配置目录（找过：${browserCandidates().map(([n]) => n).join("、")}）\n` +
         `    → 装了 Chrome 但从没打开过？先启动一次让它建出 profile，再重跑一遍安装器。\n` +
@@ -801,6 +1193,8 @@ function doHosts() {
         const cur = JSON.parse(fs.readFileSync(file, "utf8"));
         if (cur.path !== LAUNCHER) warn(`${name}: 已安装但指向 ${cur.path}`);
         else if (!EXT_IDS.every((id) => cur.allowed_origins?.includes(`chrome-extension://${id}/`)))
+          // every 而不是 some：清单少一个 ID 就有一批用户（比如商店版）连不上，
+          // 「有一个能用」不等于「装好了」——旧版 npm 写的清单正是这种残缺状态
           warn(`${name}: 已安装但扩展 ID 清单不全，重新安装可修`);
         else ok(`${name}: 已安装`);
       }
@@ -819,6 +1213,14 @@ function doHosts() {
   }
 }
 
+// ------------------------------------------------- 通过 External Extensions 装扩展
+
+// macOS 上 Chrome 支持从 External Extensions 目录读取本地 CRX 直接安装
+// （实测有效）。
+// 走这条路就不用让人去开发者模式里点「加载已解压」——重启 Chrome 即可生效，
+// 而 Chrome 本来就必须重启一次去读 native host 配置。
+//
+// 只装 Chrome：把扩展塞进用户所有 Chromium 浏览器太吵，其他浏览器手动装。
 const CHROME_BASE =
   process.platform === "darwin"
     ? path.join(HOME, "Library", "Application Support", "Google", "Chrome")
@@ -834,6 +1236,13 @@ function extVersion() {
   return JSON.parse(fs.readFileSync(path.join(ROOT, "extension", "manifest.json"), "utf8")).version;
 }
 
+/**
+ * 扩展是否已被某个 profile 装载。
+ * 两种安装方式落在完全不同的地方，只查一处会误报：
+ *   - 打包安装（CRX/商店）→ <Profile>/Extensions/<ID>/ 目录
+ *   - 加载已解压        → <Profile>/Secure Preferences 里的 extensions.settings 条目
+ * 商店版与本地版同时存在时优先汇报商店版，并标出 unpackedAlso 提醒移除旧开发版。
+ */
 function extensionLoadedIn() {
   if (!fs.existsSync(CHROME_BASE)) return null;
   let storeHit = null;
@@ -849,6 +1258,8 @@ function extensionLoadedIn() {
     const dir = path.join(CHROME_BASE, p);
     if (!fs.existsSync(path.join(dir, "Preferences")) && !fs.existsSync(path.join(dir, "Secure Preferences")))
       continue;
+    // 遍历全部已知 ID：商店版的 ID 和开发版不同，只查开发版 ID 会对着
+    // 明晃晃挂在工具栏上的商店版扩展报「尚未装载」
     for (const id of EXT_IDS) {
       if (hasRealVersionDir(path.join(dir, "Extensions", id))) {
         if (id === STORE_ID) storeHit ||= { profile: p, how: "Chrome 应用商店", store: true, id };
@@ -862,6 +1273,7 @@ function extensionLoadedIn() {
         const settings = JSON.parse(fs.readFileSync(file, "utf8"))?.extensions?.settings;
         for (const id of EXT_IDS) {
           const s = settings?.[id];
+          // Chrome 卸载扩展后有时会在 Secure Preferences 里留一个空对象 {} 残壳，不算已装载
           if (!s || (s.location == null && !s.path && !s.manifest)) continue;
           if (id === STORE_ID) storeHit ||= { profile: p, how: "Chrome 应用商店", store: true, id };
           else devHit ||= { profile: p, how: s.location === 4 ? "加载已解压" : `location=${s.location}`, store: false, id };
@@ -907,6 +1319,8 @@ function doCrx() {
     return;
   }
   fs.mkdirSync(EXT_EXT_DIR, { recursive: true });
+  // Chrome 启动时扫这个目录，且是**先读清单 JSON 再读 CRX**：原地覆盖会给它一个
+  // 「文件在、内容是半截」的窗口，表现为「已损坏的扩展程序」。原子替换没有这个窗口。
   replaceAtomically(CRX_SRC, CRX_DST, 0o644);
   fs.writeFileSync(
     CRX_JSON,
@@ -915,6 +1329,12 @@ function doCrx() {
   ok(`CRX: ${CRX_DST}`);
   ok(`清单: ${CRX_JSON} (v${extVersion()})`);
 }
+
+// --------------------------------------------------------- agent MCP 注册
+//
+// MCP launcher 在这里生成（GUI 版 agent 桌面端没有终端 PATH，node 绝对路径必须
+// 固化进 wrapper）；往各个 agent 的配置里登记这件事在 scripts/agents.mjs——
+// 探测、逐个确认、备份、只动我们自己的键，都在那边。
 
 function doManagedCli() {
   if (WIN) return;
@@ -996,11 +1416,17 @@ function doMcp() {
     else if (!WIN && !(fs.statSync(MCP_LAUNCHER).mode & 0o111)) bad("MCP 启动器没有可执行位");
     else ok(`启动器: ${MCP_LAUNCHER}`);
     doManagedCli();
+    // 少一个被 import 的模块，server.mjs 会在 import 阶段就死，
+    // agent 那边只报一句 Connection closed，查起来很费劲——这里替它说清楚
     const missing = SERVER_DEPS.filter((d) => !fs.existsSync(path.join(RUNTIME_DIR, d)));
     if (missing.length) {
       bad(`运行时缺少 server.mjs 依赖的模块：${missing.join(", ")}，跑 ${REINSTALL_CMD} 重装`);
     } else {
       ok(`server 依赖模块齐全（${SERVER_DEPS.join(", ")}）`);
+      // 齐全还可能是**旧的**：半截拷贝、手工改动、或包升了运行时没跟——server 照样
+      // 起得来、版本照样报新，跑的却是两套拼出来的代码。判据只用内容（mtime 在
+      // Windows 上是源文件的拷贝遗留物，什么都证明不了，见 runtimeDrift 的注释）。
+      // extension/ 的两件不掺和：CLI 工具层的新旧由上面那条版本比对专门管，口径是 warn。
       const drift = runtimeDrift(runtimeManifest().filter(([rel]) => !String(rel).startsWith("extension")));
       if (drift.length)
         bad(
@@ -1009,8 +1435,11 @@ function doMcp() {
             .join("、")}，跑 ${REINSTALL_CMD} 同步`
         );
     }
+    // 文件齐全**不等于**起得来。0.29.0 的教训：清单漏了一个模块，于是「清单里的都在」
+    // 这条检查报绿，而真跑起来在 import 阶段就崩。所以这里真的把它启动一次。
     smokeTestRuntime();
     checkStrayBrowsers();
+    // CLI/headless 模式要 import 这份 sw.js 当工具层；缺了只有开 AGENT_IN_CHROME_LAUNCH 的人会撞上
     const extMissing = EXT_FILES.filter((f) => !fs.existsSync(path.join(RUNTIME_DIR, "extension", f)));
     if (extMissing.length)
       warn(`运行时没有 extension/${extMissing.join("、")}：CLI/headless 模式（AGENT_IN_CHROME_LAUNCH=1）起不来，重装即可（桌面模式不受影响）`);
@@ -1023,8 +1452,12 @@ function doMcp() {
   }
 }
 
+// ------------------------------------------------------------ skill/command
+
 export const ASSETS = [
   {
+    // 整个技能目录一起拷：SKILL.md 底部的场景索引指向 references/ 里的手册，
+    // 只拷 SKILL.md 的话装完那些链接全是死链，而且只有装过的用户会踩到
     label: "skill",
     from: path.join(ROOT, "skills", "stagefinch"),
     to: path.join(DATA_DIR, "skills", "stagefinch"),
@@ -1035,6 +1468,9 @@ export const ASSETS = [
     from: path.join(ROOT, "commands", "stagefinch.md"),
     to: path.join(DATA_DIR, "commands", "stagefinch.md"),
   },
+  // 安装 skill 也装过去：它最常被用到的两个场合恰恰在**装完之后**——
+  // 接一个安装器没收录的新客户端、以及「装完不通」的排障。npm 包和插件市场那两条
+  // 分发路径覆盖不到「用户换了个客户端才想起来要配」的时刻，本机留一份才随时能用。
   {
     label: "install skill",
     from: path.join(ROOT, "skills", "install-stagefinch"),
@@ -1048,6 +1484,7 @@ export const ASSETS = [
   },
 ];
 
+// 历史品牌名遗留资产路径：升级安装或卸载时自动清理，避免新旧两套 skill/command 重复并存
 const LEGACY_ASSETS = [
   path.join(DATA_DIR, "skills", "agent-in-chrome"),
   path.join(DATA_DIR, "skills", "install-agent-in-chrome"),
@@ -1133,6 +1570,7 @@ function doAgentSkills() {
       else warn(`${t.name} skill 未链接到 ${t.dst}，重跑 ${REINSTALL_CMD} 可自动同步`);
       continue;
     }
+    // 升级迁移：清理本安装器曾写入的旧名 agent-in-chrome 软链/副本（非本安装器托管的绝不碰）
     cleanupManagedSkillPath(t.legacyDst, `旧版 ${t.name} skill 链接`);
     if (kind === "foreign") {
       skip(`${t.name} skill: ${t.dst} 已存在（非本安装器托管，跳过）`);
@@ -1184,6 +1622,24 @@ function doAssets() {
   doAgentSkills();
 }
 
+// --------------------------------------------------------- 桥接令牌与权限
+//
+// 那条 unix socket 能驱动用户登录着的浏览器，而 socket 认不出对端是谁。
+// 所以有两道：目录 0700 + socket 0600（挡同机器上的别的用户），令牌（挡同一个用户下的
+// 别的进程）。这里只做三件事：把令牌建出来、把目录收紧、把现状如实报出来。
+//
+// 令牌的**内容**任何时候都不打印：安装日志会被贴进 issue、粘进聊天窗口。
+// 打路径就够了——要排查的人自己去看，不用它经过第三只眼睛。
+/**
+ * 数据目录里所有桥接 socket。
+ *
+ * 不能写死那两条：CLI 模式的 sock 名是**按 profile 派生**的
+ *（`defaultSockName()`，见 mcp/server.mjs——默认 profile 用不带 hash 的老名字，
+ * 其余是 `agent-in-chrome-cli-<profileDir 的 sha1 前 8 位>.sock`）。
+ * 写死的话，任何用了 AGENT_IN_CHROME_PROFILE 的人 `--check` 都看不到自己那条，
+ * 而这一项检查的正是「它是不是 600」——漏检等于把这道权限体检悄悄跳过。
+ * 按前缀枚举目录，新加的命名规则也自动罩得住。
+ */
 export function listSocks(dir) {
   let names = [];
   try {
@@ -1207,13 +1663,14 @@ function doToken() {
   }
 
   if (MODE === "install") {
-    getToken(DATA_DIR);
+    getToken(DATA_DIR); // 有就用，没有就现建（0600，open 时就带上，不是先写再 chmod）
     const st = permStatus(DATA_DIR);
     ok(`桥接令牌: ${file}（权限 ${(st.tokenMode ?? 0).toString(8).padStart(4, "0")}，内容不打印也不上传）`);
     ok(`数据目录已收到 0700: ${DATA_DIR}`);
     return;
   }
 
+  // check：如实报，不偷偷改——唯一的例外是目录权限，那是这次要修的洞本身
   const before = permStatus(DATA_DIR);
   if (!before.tokenExists) bad(`没有桥接令牌 ${file}，跑 ${REINSTALL_CMD} 生成`);
   else if (WIN) ok(`桥接令牌就位（隔离交给 NTFS ACL，%USERPROFILE% 默认仅本人可读）`);
@@ -1221,7 +1678,7 @@ function doToken() {
     warn(`桥接令牌权限是 ${before.tokenMode.toString(8)}，应为 600：chmod 600 ${file}`);
   else ok(`桥接令牌就位（600）`);
 
-  if (WIN) return;
+  if (WIN) return; // POSIX mode 在 NTFS 上是演的（恒 666/777），按它报警只会误导
 
   if (before.dirMode === null) {
     skip(`数据目录还不存在 ${DATA_DIR}（装一次就有了）`);
@@ -1233,23 +1690,38 @@ function doToken() {
   for (const [label, sock] of listSocks(DATA_DIR)) {
     if (!fs.existsSync(sock)) continue;
     const m = fs.statSync(sock).mode & 0o777;
+    // socket 是活的连接端点，不去动它：改权限对已建立的连接没用，
+    // 而重启一次 MCP server 就会按新逻辑建成 0600
     if (m !== 0o600) warn(`${label} socket 权限是 ${m.toString(8)}（应为 600），重启 MCP server 即可修正`);
     else ok(`${label} socket 600`);
   }
 }
 
+// ------------------------------------------------- 卸载时剩下的那些产物
+//
+// 这些以前**一个都没清**：EXT_STABLE_DIR 只在定义/install/打印三处出现，卸载分支里
+// 一次都没有（npx 用户被留下 894KB / 48 个文件）；两个日志和 traces / screenshots /
+// cookies 在整个安装器里 0 处引用，永远不会被删。
+//
+// 分三类处理，标准是「这东西是谁的」：
+//   - 我们自己的运行时产物（稳定扩展副本、两个日志）→ 直接删，留着只会让人困惑。
+//   - cookies → **必须删**。那是完整会话凭据的明文。用户卸载之后以为清干净了，
+//     盘上却留着一份能直接冒充他登录的东西——这是卸载器唯一不能含糊的一项。
+//   - traces / screenshots → 是用户让我们产出的东西，他可能还要看；不替他做主删，
+//     但必须**点名说它们还在**并给出路径。默默留着才是最坏的那一种。
 const COOKIE_DIR = path.resolve(process.env.AGENT_IN_CHROME_COOKIE_DIR || path.join(DATA_DIR, "cookies"));
 const TRACE_DIR = path.resolve(process.env.AGENT_IN_CHROME_TRACE_DIR || path.join(DATA_DIR, "traces"));
 const SHOT_DIR = path.resolve(process.env.AGENT_IN_CHROME_SHOT_DIR || path.join(DATA_DIR, "screenshots"));
 const LOG_FILES = [
-  path.join(DATA_DIR, "agent-in-chrome-cli.log"),
-  path.join(DATA_DIR, "agent-in-chrome-host.log"),
-  path.join(DATA_DIR, "auto-update.log"),
+  path.join(DATA_DIR, "agent-in-chrome-cli.log"), // browser-launch.mjs
+  path.join(DATA_DIR, "agent-in-chrome-host.log"), // native-host/host.mjs
+  path.join(DATA_DIR, "auto-update.log"), // auto-update.mjs
   path.join(DATA_DIR, "auto-update.log.1"),
   path.join(DATA_DIR, "auto-update.json"),
   path.join(DATA_DIR, "auto-update.lock"),
 ];
 
+/** 目录里有几个文件（递归）；不存在按 0 算 */
 function countFiles(dir) {
   let n = 0;
   const walk = (p) => {
@@ -1265,6 +1737,7 @@ function countFiles(dir) {
   return n;
 }
 
+/** 这个路径在不在我们自己的数据目录里——env 改过位置的，不替用户删他自己指定的目录 */
 const insideDataDir = (p) => {
   const rel = path.relative(DATA_DIR, p);
   return !!rel && !rel.startsWith("..") && !path.isAbsolute(rel);
@@ -1273,6 +1746,7 @@ const insideDataDir = (p) => {
 function doLeftovers() {
   if (MODE !== "uninstall") return;
 
+  // npx 用户「加载已解压」指的就是这个副本，卸载当然要连它一起走
   if (fs.existsSync(EXT_STABLE_DIR))
     removeAndReport(`扩展副本（${countFiles(EXT_STABLE_DIR)} 个文件）`, EXT_STABLE_DIR);
   else skip("扩展副本: 本来就没有（git 检出的用户直接从仓库加载）");
@@ -1290,6 +1764,7 @@ function doLeftovers() {
   else if (cookies)
     warn(`导出的 cookie 还在 ${COOKIE_DIR}（${cookies} 个文件，**完整会话凭据的明文**）：\n    这个位置是你自己用 AGENT_IN_CHROME_COOKIE_DIR 指定的，不替你删，请自己处理。`);
 
+  // 用户产出的东西：不替他删，但要让他知道还在
   for (const [label, dir, env] of [
     ["操作留痕 trace", TRACE_DIR, "AGENT_IN_CHROME_TRACE_DIR"],
     ["截图", SHOT_DIR, "AGENT_IN_CHROME_SHOT_DIR"],
@@ -1298,6 +1773,8 @@ function doLeftovers() {
     if (n) warn(`${label}还留在 ${dir}（${n} 个文件）：那是你让工具产出的东西，卸载不替你删。不要了自己删掉即可。`);
   }
 
+  // 上面都清完之后数据目录常常就空了（只剩它自己）。空了就顺手收掉，
+  // 免得家目录里留一个空的点目录；没空说明还有东西，那更不该删。
   step("移除空的数据目录", () => {
     if (fs.existsSync(DATA_DIR) && fs.readdirSync(DATA_DIR).length === 0) {
       fs.rmdirSync(DATA_DIR);
@@ -1306,6 +1783,26 @@ function doLeftovers() {
   });
 }
 
+// --------------------------------------------------- --print-config 纯输出
+//
+// 谁在用这条：
+//   · 安装 skill（skills/install-stagefinch/）——碰上安装器没收录的客户端时，
+//     agent 拿 `--print-config=json` 的字段去照着那家客户端自己的 schema 改写，
+//     而不是靠猜路径。猜出来的配置指向一个不存在的文件，客户端只报一句
+//     Connection closed，用户完全无从下手。
+//   · 管道：`npx @liang-hz/agent-in-chrome check --print-config | jq -r .mcp.launcher.command`。
+//
+// 所以铁律是 **stdout 只有配置本身，别的一个字都不许有**（提示走 stderr），
+// 而且这条路径**一个字节都不写盘**：它是「给我看配置」，不是「给我装一遍」。
+//
+// 另一条纪律：这里的每个字段都从安装器自己的常量/探测里取，不许现编一份。
+// 现编的那份迟早和真实安装行为漂移，而漂移的表现正是上面那句 Connection closed。
+
+/*
+ * agent 清单里的 target 是**给人看的一句话**，不一定是单个路径：
+ * DeepSeek Harness 是多个 profile 用「、」连起来的，Claude Code 有 CLI 时还带一句
+ * 「（经 claude mcp add，scope: user）」。要拿去读文件就得先还原成路径。
+ */
 export function configPathsOf(target) {
   return String(target || "")
     .split("、")
@@ -1313,6 +1810,7 @@ export function configPathsOf(target) {
     .filter(Boolean);
 }
 
+/** 深度找一个**完全相等**的键名（同 agents.mjs 的 findOurEntries：含而不等的是别人的东西） */
 function hasKeyDeep(node, name) {
   if (!node || typeof node !== "object" || Array.isArray(node)) return false;
   for (const [k, v] of Object.entries(node)) {
@@ -1322,6 +1820,16 @@ function hasKeyDeep(node, name) {
   return false;
 }
 
+/**
+ * 这份配置文件里有没有我们这条登记。
+ *
+ * 只答「在不在」，**不校验形状**——形状对不对是 `check` 的活，它会一条条说清楚
+ * 「已注册但指向 X」。这里要是也去判形状，两处判据迟早说法不一致。
+ *
+ * JSON 走键名精确匹配；Codex 的 TOML 和 dsh 的 YAML 没有零依赖解析器可用，
+ * 退回全文找我们的名字（`[mcp_servers.agent-in-chrome]`、`serverName: agent-in-chrome`、
+ * 以及指向运行时目录的那条 command 路径都会命中）。
+ */
 export function configHasOurEntry(file, name = MCP_NAME) {
   let text;
   try {
@@ -1335,13 +1843,19 @@ export function configHasOurEntry(file, name = MCP_NAME) {
   return text.includes(name);
 }
 
+/** GUI 客户端拉起启动器的那对 command/args —— 形状与 agents.mjs 的 guiEntry 一致（测试钉死） */
 function launcherEntry() {
   return WIN ? { command: "cmd", args: ["/c", MCP_LAUNCHER], env: {} } : { command: MCP_LAUNCHER, args: [], env: {} };
 }
+/** 不依赖安装路径的那条（机器上没装过、或不想固定路径时用） */
 function npxEntry() {
+  // 注意用的是 PKG_NAME 而不是 MCP_NAME：npx 认包名。包只有一个 bin 时 npx 会跑它，
+  // 哪怕 bin 名（agent-in-chrome）和包名（@liang-hz/agent-in-chrome）不同名——
+  // 2026-09-09 用 @vscode/vsce（bin 叫 vsce）实测过，npm 11.6.2 正常跑通。
   return { command: "npx", args: ["-y", PKG_NAME, "serve"], env: {} };
 }
 
+/** 浏览器名当 JSON 键：`Chrome Beta` → `chrome-beta` */
 const browserKey = (n) => n.toLowerCase().replace(/\s+/g, "-");
 
 /* 机器可读的安装事实。纯读，不改任何东西。 */
@@ -1349,6 +1863,7 @@ export function configFacts() {
   const version = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
   const nativeHost = { name: HOST_NAME, manifestPaths: {} };
   if (WIN) {
+    // Windows 上清单只有一份文件，各浏览器的注册表键都指向它（见 doHostsWin）
     nativeHost.registryKeys = {};
     for (const [name, key] of winBrowserKeys()) {
       nativeHost.manifestPaths[browserKey(name)] = WIN_HOST_MANIFEST;
@@ -1361,9 +1876,11 @@ export function configFacts() {
     version,
     runtimeDir: RUNTIME_DIR,
     serverPath: SERVER_PATH,
+    // 装没装过的判据用启动器：它是 install 才会生成的东西，且正是配置里要写进去的那个路径
     installed: fs.existsSync(MCP_LAUNCHER),
     mcp: { name: MCP_NAME, launcher: launcherEntry(), npx: npxEntry() },
     extension: {
+      // git 检出的用户直接从仓库加载，npx 用户加载安装器复制出来的稳定副本（见 EXT_STABLE_DIR）
       dir: IS_GIT_CHECKOUT ? path.join(ROOT, "extension") : EXT_STABLE_DIR,
       id: EXT_ID,
       ids: EXT_IDS,
@@ -1380,7 +1897,7 @@ export function configFacts() {
   };
 }
 
-const tomlStr = (s) => JSON.stringify(String(s));
+const tomlStr = (s) => JSON.stringify(String(s)); // TOML 的基本字符串转义规则和 JSON 的一致
 
 export const PRINT_FORMATS = ["json", "toml", "claude-cli"];
 
@@ -1389,6 +1906,8 @@ export function renderConfig(fmt, facts = configFacts()) {
   if (fmt === "json") return JSON.stringify(facts, null, 2) + "\n";
   const { launcher, npx } = facts.mcp;
   if (fmt === "toml") {
+    // Codex 风格（~/.codex/config.toml）。两段是二选一，所以 npx 那段注释掉——
+    // 同名的表在 TOML 里重复定义是**语法错误**，两段都放开会让整份配置解析失败。
     return (
       `# Stagefinch v${facts.version} — Codex 风格的 MCP 配置\n` +
       `# 本机 launcher 版：路径在安装后稳定，且固化了 node 绝对路径（GUI 客户端没有终端 PATH）\n` +
@@ -1402,6 +1921,8 @@ export function renderConfig(fmt, facts = configFacts()) {
     );
   }
   if (fmt === "claude-cli") {
+    // Claude Code 自己的注册就是这一条（见 agents.mjs 的 claude-code 分支）：
+    // CLI 拿得到终端 PATH，所以直接 node + server.mjs，不用绕启动器。
     return (
       `claude mcp add --scope user ${MCP_NAME} -- node ${facts.serverPath}\n` +
       `\n# 不依赖安装路径的版本（和上面二选一）：\n` +
@@ -1411,6 +1932,12 @@ export function renderConfig(fmt, facts = configFacts()) {
   throw new Error(`未知格式 ${fmt}`);
 }
 
+/**
+ * `--print-config` 的整条路径。返回退出码。
+ *
+ * 无论调用方给的是哪个 mode 都**只读不写**：把它误加在 `install` 后面的人，
+ * 拿到的应该是配置，不是一次真实安装。
+ */
 function doPrintConfig(fmt, mode) {
   if (!PRINT_FORMATS.includes(fmt)) {
     console.error(`--print-config 的格式只认 ${PRINT_FORMATS.join(" / ")}，收到的是 ${JSON.stringify(fmt)}`);
@@ -1423,11 +1950,14 @@ function doPrintConfig(fmt, mode) {
     console.error(`生成配置失败：${String(e?.message || e)}`);
     return 1;
   }
+  // 提示一律 stderr：stdout 要能直接进 jq / 重定向成配置文件
   console.error(`# stagefinch --print-config=${fmt}（只读：没有检查、也没有改动任何文件）`);
   if (mode !== "check") console.error(`# 注意：--print-config 忽略了 ${mode} 这个动作，什么都没装/没卸。`);
   process.stdout.write(text);
   return 0;
 }
+
+// ------------------------------------------------------------------- 主流程
 
 function chmod() {
   if (MODE !== "install") return;
@@ -1448,14 +1978,27 @@ function chmod() {
 export async function run(mode, opts = {}) {
   MODE = mode;
   problems = 0;
+  // --print-config 抢在所有步骤之前：它是纯输出，一个字节都不写盘，也不打任何
+  // 检查输出到 stdout（stdout 归配置本身）。放在这里而不是 check 分支里，是为了
+  // 让 `install --print-config` 这种误用也只是打印，不会真的装一遍。
   if (opts.printConfig) return doPrintConfig(opts.printConfig, mode);
   WITH_CRX = !!opts.withCrx;
+  // --with-crx 要现打 CRX，签名私钥 ext-key.pem 不随 npm 包分发，按
+  // STAGEFINCH_EXT_KEY → ~/.config/stagefinch/ext-key.pem → 仓库根目录 ext-key.pem 顺序查找。
   if (WITH_CRX && !IS_GIT_CHECKOUT) {
-    console.log("\n  \x1b[33m!\x1b[0m --with-crx 只对克隆了仓库的开发者可用（需要 ext-key.pem 私钥，npm 包里不含）。");
+    console.log("\n  \x1b[33m!\x1b[0m --with-crx 只对克隆了仓库的开发者可用（需要本地签名私钥 ext-key.pem，npm 包里不含）。");
+    console.log("    私钥查找顺序：STAGEFINCH_EXT_KEY → ~/.config/stagefinch/ext-key.pem → 仓库根目录 ext-key.pem。");
+    console.log("    已改走默认的手动加载模式（效果一样，只是要你自己在 chrome://extensions 加载一次）。");
+    WITH_CRX = false;
+  }
+  if (WITH_CRX && MODE === "install" && !WIN && !resolveExtKey({ env: process.env, home: HOME, root: ROOT })) {
+    console.log("\n  \x1b[33m!\x1b[0m 未找到签名私钥 ext-key.pem（已依次检查 STAGEFINCH_EXT_KEY、~/.config/stagefinch/ext-key.pem、仓库根目录 ext-key.pem）。");
     console.log("    已改走默认的手动加载模式（效果一样，只是要你自己在 chrome://extensions 加载一次）。");
     WITH_CRX = false;
   }
   if (WITH_CRX && WIN) {
+    // Windows 的 Chrome 从 33 起只装商店托管的扩展，External Extensions 目录里的
+    // 本地 CRX 会被静默拒绝——这条自动装载的路在 Windows 上根本不存在。
     console.log("\n  \x1b[33m!\x1b[0m Windows 上 Chrome 不接受商店外的本地 CRX 自动装载，--with-crx 无效。");
     console.log("    已改走手动加载模式（chrome://extensions 加载已解压）。");
     WITH_CRX = false;
@@ -1466,6 +2009,9 @@ export async function run(mode, opts = {}) {
   console.log(`  插件目录  ${ROOT}`);
   console.log(`  扩展 ID   ${EXT_IDS.join("、")}\n`);
 
+  // 每一段都用 step 兜住。卸载尤其要紧：一段抛出来就把后面的全带走了
+  // （实测 Windows 上 rmSync 撞 EPERM，注册表键和 agent 配置全都轮不到清理），
+  // 而 run() 的两个调用方（bin/agent-in-chrome.mjs 和文件末尾的主守卫）都没有 try/catch。
   console.log("\x1b[1m1. 浏览器 native host\x1b[0m");
   step("浏览器 native host", doHosts);
   await stepAsync("前台归还 helper", doForegroundHelper);
@@ -1521,6 +2067,8 @@ export async function run(mode, opts = {}) {
         noAgents: !!opts.noAgents,
       })
     )) || null;
+  // agents.mjs 有自己的 ✗ 计数（它不共享这里的 bad），在这里并进来——
+  // 不并的话「N 项没过」和屏幕上的 ✗ 条数对不上，退出码也漏掉「客户端没注册」这一整类。
   problems += agentProblemCount();
   console.log("\n\x1b[1m4. skill / command\x1b[0m");
   step("skill / command", doAssets);
@@ -1535,6 +2083,9 @@ export async function run(mode, opts = {}) {
     reportBridge(await bridgeState());
   }
   if (MODE === "install") {
+    // 装完探一眼端点。「装的时候恰好有旧版 server 占着主」是这次升级最容易踩的坑，
+    // 它的表现是「装完一路报绿、用起来死活不通」——必须在这里就说出来。
+    // 没问题就一个字都不多说。
     const st = await bridgeState();
     if (st.owner === "legacy") {
       console.log("\n\x1b[1m桥接通道\x1b[0m");
@@ -1551,6 +2102,12 @@ export async function run(mode, opts = {}) {
   return problems ? 1 : 0;
 }
 
+/**
+ * 装完要交代「注册了哪几家、怎么单独摘掉」。
+ *
+ * agent 代跑时是**默认全装**的（非 TTY 不弹清单），用户没有在那一刻做过任何选择——
+ * 所以这句话是他事后知情和反悔的唯一入口。它不是锦上添花的日志，是那个默认的正当性来源。
+ */
 function printRegistered(res) {
   if (MODE !== "install" || !res) return;
   const { installed = [], skipped = [] } = res;
@@ -1628,6 +2185,8 @@ ${steps}
   } else if (MODE === "check") {
     console.log("\n上面有 ✗ 的项就是没装好的地方。全绿仍连不上：点扩展图标看弹窗里的断开原因，或点「重连」（不用重启 Chrome）。\n");
   } else {
+    // 有没清干净的就如实说，别用一句「卸载完成」盖过去——用户得知道盘上还剩什么、
+    // 为什么剩、以及怎么收尾。以前这里连崩都是一段堆栈，更谈不上交代。
     if (LEFTOVERS.length) {
       console.log(`\n\x1b[33m卸载没能全部完成\x1b[0m，这 ${LEFTOVERS.length} 项没收干净：`);
       for (const l of LEFTOVERS) console.log(`  · ${l.what}：${l.why}${l.hint ? `\n    ${l.hint}` : ""}`);
@@ -1641,9 +2200,14 @@ ${steps}
   }
 }
 
+// --------------------------------------------------------------- 命令行入口
+
 /* bin/agent-in-chrome.mjs 也用它解析旗标，两个入口认同一套写法 */
 export function parseFlags(argv) {
   const agentsArg = argv.find((a) => a.startsWith("--agents="));
+  // `--print-config` 不带值时按 json 算（管道里最常要的就是它）。
+  // 值不合法**不在这里报错**：交给 run()（doPrintConfig）统一说一句「只认这几种」，
+  // 免得它掉进「不认识的旗标」那条通用错误里——那句话会让人以为整个旗标不存在。
   const printArg = argv.find((a) => a === "--print-config" || a.startsWith("--print-config="));
   const KNOWN = new Set(["--uninstall", "--check", "--with-crx", "--yes", "-y", "--no-agents", "--help", "-h", "--print-config"]);
   return {
@@ -1660,6 +2224,14 @@ export function parseFlags(argv) {
           .map((s) => s.trim())
           .filter(Boolean)
       : null,
+    // 认不出的旗标必须报出来而不是当没看见：默认模式是 install（会写盘、改配置），
+    // `--help` 或拼错的 `--agent=kimi` 静默落进「完整安装 / 注册全部」是最糟的意外。
+    //
+    // **裸位置参数同样算认不出**。以前只过滤 `-` 开头的，于是
+    // `node scripts/install.mjs check`（把子命令写法用到脚本上）会被当成一次
+    // 无旗标调用 —— 也就是**完整安装**：想自检的人得到的是一次写盘。
+    // 同理 `--agents kimi`（该用等号却写了空格）里的 `kimi` 也会被吞掉，
+    // 结果是「注册全部客户端」。宁可报错让人重打一次。
     unknown: argv.filter((a) => !KNOWN.has(a) && !a.startsWith("--agents=") && !a.startsWith("--print-config=")),
   };
 }
@@ -1680,9 +2252,10 @@ export const FLAGS_USAGE = `用法：node scripts/install.mjs [--check | --unins
                    只把安装事实（路径、启动方式、扩展目录、各 agent 状态）打到 stdout，
                    一个字节都不写盘。其余提示走 stderr，便于管道接 jq。
                    给安装器没收录的客户端手动登记时用这个，不要凭记忆猜路径。
-  --with-crx       自动装载扩展（仅克隆仓库的开发者，需要签名私钥）
+  --with-crx       自动装载扩展（需本地 ext-key.pem：STAGEFINCH_EXT_KEY → ~/.config/stagefinch/ext-key.pem → 仓库根）
   --help / -h      显示本帮助`;
 
+// 直接 `node scripts/install.mjs` 跑本文件时才执行；被 bin 入口 import 时不执行
 const isMain = (() => {
   try {
     return !!process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
@@ -1698,6 +2271,9 @@ if (isMain) {
     console.error(`不认识的旗标：${flags.unknown.join(" ")}\n\n${FLAGS_USAGE}`);
     process.exit(2);
   } else {
+    // 退出码就是「有没有 ✗」：`npm run check`、CI、以及任何 `&&` 串起来的命令
+    // 才看得出失败（以前一律 0，红字只有人眼看得见）
+    // exitCode 而不是 process.exit()：立刻退会截断还在管道里的 stdout
     process.exitCode = await run(flags.mode, flags);
   }
 }

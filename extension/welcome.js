@@ -132,7 +132,7 @@ const I18N = {
 const state = {
   lang: /^zh\b/i.test(navigator.language || "") ? "zh" : "en",
   step: 1,
-  mode: "agent",
+  mode: "agent", // "agent" | "cli"
   pinned: false,
   nativeInstalled: false,
   connected: false,
@@ -196,6 +196,7 @@ function render() {
   $("step3").hidden = state.step !== 3;
   renderNav();
 
+  // Step 1
   $("s1Eyebrow").textContent = t.s1Eyebrow;
   $("s1Title").textContent = t.s1Title;
   $("s1Desc").textContent = t.s1Desc;
@@ -206,6 +207,7 @@ function render() {
   $("s1FootNote").textContent = t.s1FootNote;
   $("skipPin").textContent = t.skipPin;
 
+  // Step 2
   $("s2Eyebrow").textContent = t.s2Eyebrow;
   $("s2Title").textContent = t.s2Title;
   $("s2Desc").textContent = t.s2Desc;
@@ -241,6 +243,7 @@ function render() {
     $("bridgeStatusText").textContent = t.bridgeWaiting;
   }
 
+  // Step 3
   $("s3Eyebrow").textContent = t.s3Eyebrow;
   $("s3Title").textContent = state.sawCall ? t.s3TitleDone : t.s3Title;
   $("s3Desc").textContent = t.s3Desc;
@@ -352,6 +355,7 @@ function pollBridge() {
     state.nativeInstalled = !!s.nativeInstalled || state.connected;
     state.sawCall = state.sawCall || !!s.sawCall;
 
+    // 首次打开引导页：如果用户已连接或已固定，自动落到最合适的当前步骤
     if (!state.initializedStep && !state.userNavigated) {
       state.initializedStep = true;
       if (state.connected) state.step = 3;
@@ -369,6 +373,7 @@ function pollBridge() {
   });
 }
 
+// Chrome 130+ 原生实时事件：用户刚点下「固定」，毫秒级触发，不等轮询
 if (chrome?.action?.onUserSettingsChanged?.addListener) {
   chrome.action.onUserSettingsChanged.addListener((settings) => {
     const nowPinned = !!settings?.isOnToolbar;

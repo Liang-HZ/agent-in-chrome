@@ -441,6 +441,7 @@ async function attachActionSnapshot(tabId, sid, snapMode, baseOut, opts = {}) {
   return { ...baseOut, snapshot: null, snapshotError: error };
 }
 
+
 function validateExtractSpec(extract) {
   if (!extract || typeof extract !== "object" || Array.isArray(extract)) {
     throw new Error('extract 必须是对象：{ root?: string, limit?: number, fields: { [key]: "selector[@text|@href|@value|@attr:name]" } }。');
@@ -559,6 +560,18 @@ const readTools = {
   // 读页面：所有帧各扫一遍再合并，shadow DOM 也穿进去。
   // container 是给「元素多到装不下」用的逃生舱：只读这棵子树；匹配不到直接报错，不会悄悄读成整页。
   // settleMs 是给「页面还在异步渲染」用的：先等 DOM 连续这么久没变过再快照，默认 0（不等）。
+  /**
+   * 读页面：所有帧各扫一遍再合并，shadow DOM 也穿进去。
+   *
+   * 以前只扫顶层 document，于是 iframe 里的按钮和 Shadow DOM 里的按钮
+   * 「看不见但点得到」——模型根本不知道它们存在。
+   *
+   * container 是给「元素多到装不下」用的逃生舱：只读这棵子树。匹配不到直接报错，
+   * 不会悄悄读成整页。见 pageAgent 里那段注释（海德堡大学选课页的实测数字）。
+   *
+   * settleMs 是给「页面还在异步渲染」用的：先等 DOM 连续这么久没变过再快照。
+   * 默认 0（不等），一次多余的注入都不会发生，行为与以前完全一致。见 settleDom。
+   */
   async read_page(
     {
       maxElements = DEFAULT_MAX_ELEMENTS,
@@ -623,6 +636,34 @@ const readTools = {
   // 按文字找元素：给几个候选 ref，而不是把整页倾倒出来。搜索走 CDP 的 DOM.performSearch
   // （文本 / CSS 选择器 / XPath 都认，**穿 iframe、穿 shadow DOM、没有元素数上限**），
   // 只对命中的那几个再去算坐标和可访问名。返回 ref_b<backendNodeId>，句柄和节点同生命周期。
+  /**
+   * 按文字找元素：给几个候选 ref，而不是把整页倾倒出来。
+   *
+   * **搜索交给 CDP，不再自己扫。** 以前的做法是 read_page 到 maxScan（默认 3000）个
+   * 元素、逐个算可访问名和坐标，再在 SW 里打分——成本随页面大小线性涨，还有个上限，
+   * 上限之外的元素等于不存在。现在用 DOM.performSearch：Chrome 自己在 C++ 里搜，
+   * 文本 / CSS 选择器 / XPath 都认，**穿 iframe、穿 shadow DOM、没有元素数上限**。
+   * 实测本仓库 /frames-hard（12 个文档 + 20 个 shadow root）：一次 4~36ms。
+   *
+   * 然后只对**命中的那几个**付钱：DOM.getContentQuads 拿顶层视口坐标（2ms，顺带
+   * 就是可见性判定——渲染不出矩形的给不出 quads），Accessibility.getPartialAXTree
+   * 拿真正的 role 和可访问名（6ms）。先筛后算，而不是先算后筛。
+   *
+   * 返回的是 ref_b<backendNodeId> —— 这个句柄和节点同生命周期，重新 DOM.getDocument
+   * 也不会失效（实测），click/hover/type 拿它走全程 CDP 的那条路。
+   *
+   * **是文字匹配，不是自然语言理解**——扩展里没有模型。工具描述必须照这个说，
+   * 说成「自然语言」只会换来「页面底部那个蓝色的提交按钮」这种查询和一个空结果。
+   *
+   * **role 是分层排序键，不是硬过滤。** 计算 role 单值折叠了元素的多维语义
+   * （Google 的搜索框是 combobox 同时也能打字），调用方猜的 role 又天然不可靠，
+   * 硬过滤等于拿不确定输入当真值。精确命中排最前；计算 role 不同但功能等价的
+   * （被 roleSelector 捞到的）始终保留并标注实际 role；完全无关但名字强命中的
+   * 只在前两层全空时兜底。降级在返回值里带 roleFallback + roleHint，绝不静默。
+   *
+   * OOPIF（跨进程 iframe）里的元素这条路够不着，performSearch 看不见它们。
+   * 那种情况回落到 read_page 的注入式元素表，返回里会说清楚。
+   */
   async find({ query, role, limit = 8, maxCandidates = 60, minMatches = 0, container, settleMs, tabId: wantTab } = {}, sid) {
     const q = String(query ?? "").trim();
     const wantRole = String(role ?? "").trim();
@@ -632,9 +673,18 @@ const readTools = {
     const wantSettle = Math.min(DOM_SETTLE_MAX_MS, Math.max(0, Number(settleMs) || 0));
     if (wantSettle) await settleDom(tabId, wantSettle);
 
+    // performSearch 返回的 nodeId 要先建好前端节点表才解析得了。
+    // 这一条不写进代码就会以「Could not find node with given id」的形式炸出来，
+    // 而那句报错完全指不到真正的原因
     const primed = await cdpPrimeDom(tabId);
     const rootNodeId = primed?.root?.nodeId;
 
+    // container：只在这棵子树里找。签名一直收着它、函数体却从没读过——read_page 和
+    // refresh_refs 都真用，find 静默忽略，返回值里也看不出（2026-09-02 修）。
+    // 语义和 read_page 的一致：**匹配不到就报错，绝不静默回落到整页**——回落之后
+    // 调用方以为读的是浮层子树，拿到的却是整页，那是最难认的一类错。
+    // 做法：querySelector 定位到它，再把整棵子树（含 shadow root）的 backendNodeId
+    // 收成一张表，后面按表求交。一次往返，而 container 本来就是「把范围收小」。
     let containerIds = null;
     const containerSel = typeof container === "string" && container.trim() ? container.trim() : "";
     if (containerSel) {
@@ -661,14 +711,24 @@ const readTools = {
       })(sub?.node);
     }
 
+    // 查询词直接喂给 performSearch：它同时按纯文本、CSS 选择器、XPath 三种方式搜，
+    // 命中哪种都算。只给 role 时自己拼一个选择器——AX 的 role 查不了全页
+    // （Accessibility.queryAXTree 不跨 iframe 也不进 shadow DOM，实测 12 个文档
+    // 逐个查要 1225ms 还漏 shadow，不如让 performSearch 一次搞定）
     const roleTerm = wantRole ? roleSelector(wantRole) : null;
     const queries = [];
     if (q) queries.push(q);
     if (roleTerm) queries.push(roleTerm);
     const seen = new Set();
+    // 被 role 的功能选择器捞到的候选。这个集合就是「功能上属于这类元素」的判据，
+    // 打分那边靠它区分「计算 role 不同但功能等价」（textarea 之于 textbox）和「完全无关」
     const byRoleSel = new Set();
+    // 查询词当 CSS 选择器用时命中的那些节点（见下面求交那一段）。null = 还没算过。
     let cssHitIds = null;
     const cssHitBackends = new Set();
+    // XPath 只按形态认：CSS 选择器不可能以 `/`、`./`、`//`、`(` 开头，而 XPath 表达式
+    // 必然如此。performSearch 没有「按 XPath 搜到的」这个出口，也没有对应的 CDP 命令
+    // 可以求交，所以这一路只能靠形态——但这个形态判据没有假阳性可言。
     const looksXPath = /^\s*[(./]/.test(q) && /\//.test(q);
     let rawTotal = 0;
     const cand = [];
@@ -689,9 +749,15 @@ const readTools = {
       } catch {
         continue;
       }
+      // 逐个串行问一遍是这里唯一的成本大头：每条 CDP 命令都要过一次桥
+      //（MCP → socket → native host → SW），单次几毫秒，几十条就是几十毫秒。
+      // 这些查询彼此无关，一起发出去等同一批回来，耗时就只剩最慢那一条。
       const described = await Promise.all(
         (ids?.nodeIds || []).map((nodeId) => cdp(tabId, "DOM.describeNode", { nodeId }).catch(() => null))
       );
+      // 文本命中给的是 #text 节点，要的是承载它的那个元素，而每次提升是 3 条串行 CDP
+      // 命令。60 个文本命中串着做就是 180 次往返叠加——候选之间彼此无关，先并发把
+      // 这一批提升做完（按索引对齐，所以下面去重的先后顺序一个字都没变）。2026-09-02
       const promoted = await Promise.all(
         described.map((d) =>
           d?.node && d.node.nodeType !== 1 && d.node.backendNodeId != null
@@ -703,27 +769,47 @@ const readTools = {
         const d = described[di];
         let node = d?.node;
         if (!node) continue;
+        // describeNode 的 parentId 不一定带得回来（取决于前端节点表里有没有那一层），
+        // 所以走 parentElement——这是唯一稳的一条
         let backendNodeId = node?.backendNodeId;
         if (node.nodeType !== 1) {
           const up = promoted[di];
-          if (!up) continue;
+          if (!up) continue; // 上不去就丢掉：交出一个 #text 的 ref，点下去必然打空
           node = up;
           backendNodeId = up.backendNodeId;
         }
         if (!backendNodeId || node?.nodeType !== 1) continue;
+        // container 收窄：不在这棵子树里的直接丢（顶层文档的语义，同 read_page）
         if (containerIds && !containerIds.has(backendNodeId)) continue;
+        // 去重之前记：同一个元素可能先被文字搜到、又被 role 选择器搜到
         if (term === roleTerm) byRoleSel.add(backendNodeId);
         if (seen.has(backendNodeId)) continue;
         seen.add(backendNodeId);
         cand.push(node);
       }
+      // 这一轮是**用户给的那个查询词**时，顺手记下「它当 CSS 选择器用命中了谁」。
+      // performSearch 一次同时按纯文本 / CSS / XPath 三种方式搜，而返回值里
+      // 没有任何字段说命中的是哪一种——于是 CSS 和 XPath 的命中一律落进
+      // 「属性值命中（名字上看不出来）」那句兜底文案，调用方看不出自己的选择器
+      // 到底生效没有（2026-08-31 报出来的就是这条）。
+      //
+      // 判定方式是**集合求交**，不是猜查询词的形状：`DOM.querySelectorAll` 和
+      // `DOM.getSearchResults` 回的是同一套前端 nodeId，直接对得上。选择器非法时
+      // 这条命令自己会报错，catch 掉就等于「这个查询不是 CSS」，不用另外判断。
+      // 代价是**每次 find 一条额外的 CDP 命令**，而且只在有 query 时才发。
       if (term === q && cssHitIds === null) {
         cssHitIds = new Set();
         try {
+          // 用**上面 cdpPrimeDom 已经拿到的**那个根节点，绝不在这里再 getDocument 一次：
+          // `DOM.getDocument` 会重置前端节点表，刚从 getSearchResults 拿到的那批 nodeId
+          // 当场作废，求交就永远是空集（实测：加了这一句之后 CSS 命中一条都认不出来）。
           const hit = await cdp(tabId, "DOM.querySelectorAll", { nodeId: rootNodeId, selector: term });
           for (const id of hit?.nodeIds || []) cssHitIds.add(id);
         } catch {
+          // 不是合法 CSS 选择器（多半是纯文字或 XPath）：留空集
         }
+        // nodeId → 这一批搜索结果里的哪些命中了 CSS。文本节点被提升成父元素的那些
+        // 天然对不上——CSS 选择器本来就选不中文本节点，对不上正是对的。
         for (let i = 0; i < (ids?.nodeIds || []).length; i++) {
           const nodeId = ids.nodeIds[i];
           const bn = described[i]?.node?.backendNodeId;
@@ -735,8 +821,33 @@ const readTools = {
       } catch {}
     }
 
+    // 只对命中的这几个付坐标和可访问名的钱，而且全部并发发出去——
+    // 串行的话候选一多就是几十次过桥往返叠加，那才是这条路真正的成本
+    // 量矩形之前先把布局刷一次。
+    //
+    // 下面那句 `if (!c) continue` 的前提是「量不出矩形 = 不可见」——**刚插进 DOM、
+    // 还没轮到布局的元素不满足这个前提**。2026-08-31 逐条量过（Chrome 151，CLI 模式）：
+    //
+    //   建一个可见的 <input> 之后立刻 getContentQuads → `{quads: []}`
+    //   随便刷一次布局（Page.getLayoutMetrics / DOM.getBoxModel / 读 offsetHeight 都行）
+    //     → 同一个节点 quads 有了
+    //   于是 find 的表现是：searchHits=1、matched=0，note 还写着「一个都没匹配上，
+    //   换成页面上真实出现的字样再试」——**明明搜到了却说没找到，并且把人往查询词上引**。
+    //   同一个元素**第二次** find 就正常了（中间那次调用顺手刷了布局）。
+    //
+    // 用 Page.getLayoutMetrics 而不是往页面里塞一句 offsetHeight：三种手段实测等效，
+    // 而这个是 CDP 原生的、不认节点、也不用注入（同 find 全程「能交给浏览器算的就别注入」）。
+    // 只在真有候选时才发，miss 的那条路一次往返都不多花。
+    // display:none 那类**真**不可见的元素刷完照样没有 quads，照旧被丢掉（实测确认）。
     if (cand.length) await cdp(tabId, "Page.getLayoutMetrics").catch(() => {});
 
+    // 候选之间早就是并发的，候选**内部**这两条却还串着（对象字面量按序求值），
+    // 于是每个候选都是两次往返的深度而不是一次。它们互不依赖，一起发。2026-09-02
+    // 量矩形**报错**的次数（和「量出来没有 quads」不是一回事，见 cdpCenter）。
+    // 全部候选都因为报错被丢掉时，这条路必须报错而不是回「一个都没匹配上」——
+    // 2026-09-07 桌面模式实测：密码管理器的浮层让 Chrome 整页拒绝挂调试器的那一瞬，
+    // `find #tel` 回的是 `searchHits:1, matched:0`，而 `#tel` 是这一页写死的静态元素。
+    // 那句「一个都没匹配上，换成页面上真实出现的字样再试」把人往查询词上引，方向全错。
     let measureErrs = 0;
     let measureErrMsg = "";
     const onMeasureError = (e) => {
@@ -757,13 +868,15 @@ const readTools = {
     );
     const items = [];
     for (const { node, c, ax } of details) {
-      if (!c) continue;
+      if (!c) continue; // 渲染不出矩形 = 不可见 = 点不了，列出来只会误导
       const axNode = (ax?.nodes || []).find((x) => !x.ignored) || (ax?.nodes || [])[0];
       const axRole = axNode?.role?.value || "";
       const axName = axNode?.name?.value || "";
       const attrs = {};
       for (let i = 0; i < (node.attributes || []).length; i += 2) attrs[node.attributes[i]] = node.attributes[i + 1];
       items.push({
+        // find 这条路只在标签页会话里搜（OOPIF 是它记在案的边界），所以不带帧标识。
+        // 仍然走 nodeRefOf：句柄的形状只该有一处说法
         ref: nodeRefOf(node.backendNodeId),
         role: axRole || (node.nodeName || "").toLowerCase(),
         name: axName || cdpNodeLabel(node),
@@ -772,10 +885,12 @@ const readTools = {
         ...(attrs.disabled !== undefined || attrs["aria-disabled"] === "true" ? { disabled: true } : {}),
         tag: (node.nodeName || "").toLowerCase(),
         _byRole: byRoleSel.has(node.backendNodeId),
-        _bn: node.backendNodeId,
+        _bn: node.backendNodeId, // 打分时要按它查「是不是 CSS 选择器命中的」，返回前摘掉
       });
     }
 
+    // 候选一个都没留下，而且**全是量矩形报错**丢的：这不是「没找到」，是这一页此刻
+    // 碰不了。报错，并且把出路说清——静默回空是这个项目明令禁止的失败方式。
     if (cand.length && !items.length && measureErrs >= cand.length)
       throw new Error(
         `找到了 ${cand.length} 个候选，但一个都量不出位置（${measureErrMsg}）——这一页此刻碰不了，` +
@@ -788,6 +903,17 @@ const readTools = {
     const nq = norm(q);
     const tokens = nq ? nq.split(" ").filter(Boolean) : [];
     const ACTIONABLE = new Set(["button", "link", "textbox", "checkbox", "radio", "combobox", "menuitem", "tab", "option"]);
+    // role 不做硬过滤，做三层匹配。计算 role（ARIA computed role）是单值的：
+    // Google 的搜索框「是 combobox」和「能打字」同时为真，AX 树却只报 combobox——
+    // 把调用方**猜**的 role 串当过滤真值，会把已经名字精确命中、排第一的目标
+    // 整个抹掉（Google / GitHub 的搜索框都实测中过招）。所以：
+    //   第 0 层：计算 role 或标签名精确相等——现状不变，排最前；
+    //   第 1 层：计算 role 不同，但被这个 role 的功能选择器（roleSelector）捞到，
+    //           即功能上就是这类元素（textarea 之于 textbox）——始终保留，标注实际 role；
+    //   第 2 层：与要的 role 无关、仅名字级强命中——只在前两层全空时兜底，
+    //           弱命中（属性值/链接串）不进兜底，免得 role 失去过滤价值。
+    // 层内按分排序，层间第 0 层永远压过第 1 层。降级（第 1/2 层打头）必须在返回值里
+    // 一眼看得出来：条目标注实际 role，顶层带 roleFallback + roleHint。
     const scoreOf = (el) => {
       const name = norm(el.name);
       let s = 0;
@@ -800,6 +926,9 @@ const readTools = {
         else {
           const other = norm([el.href, el.role, el.tag].filter(Boolean).join(" "));
           if (other.includes(nq)) ((s = 34), (how = "链接/role/标签名里含这串"));
+          // performSearch 已经判定这个节点命中了查询（可能是命中了某个属性值），
+          // 名字上看不出来也不能当成没命中——那正是「明明搜到了却说没找到」。
+          // 命中方式说得出来就说出来：调用方据此判断「我的选择器按预期生效了没有」。
           else if (cssHitBackends.has(el._bn)) ((s = 30), (how = "CSS 选择器命中"));
           else if (looksXPath) ((s = 30), (how = "XPath 命中"));
           else ((s = 30), (how = "属性值命中（名字上看不出来）"));
@@ -808,7 +937,7 @@ const readTools = {
       }
       let tier = 0;
       if (wantRole) {
-        const textScore = s;
+        const textScore = s; // role 加成之前的纯文字得分
         if (norm(el.role) === norm(wantRole) || norm(el.tag) === norm(wantRole)) {
           if (!nq) ((s = 50), (how = "按 role 匹配"));
           else s += 6;
@@ -818,6 +947,7 @@ const readTools = {
           else ((s += 3), (how += `；实际 role=${el.role}，不是要的 ${wantRole}`));
         } else {
           tier = 2;
+          // 47 = 名字级命中的下限 55 减去最大长度罚分 8
           if (!nq || textScore < 47) return { s: -1, how: "", tier, queryHit: textScore > 0 };
           how += `；实际 role=${el.role}，不是要的 ${wantRole}`;
         }
@@ -828,6 +958,8 @@ const readTools = {
     };
 
     const scored = [];
+    // 查询命中了、却因 role 对不上被丢掉的候选的实际 role——空手而归时要在 note 里
+    // 报出来，不能让调用方以为页面上什么都没有
     const nearRoles = new Set();
     for (const el of items) {
       if (FIND_DOC_META_TAGS.has(el.tag) && !cssHitBackends.has(el._bn) && !looksXPath && !el._byRole) continue;
@@ -835,6 +967,7 @@ const readTools = {
       if (s > 0) scored.push({ ...el, _s: s, _tier: tier, matchedBy: how });
       else if (queryHit && el.role) nearRoles.add(el.role);
     }
+    // 有精确或功能等价的命中时，第 2 层兜底不出场
     const hasCore = scored.some((x) => x._tier <= 1);
     let kept = hasCore ? scored.filter((x) => x._tier <= 1) : scored;
     if (kept.some((x) => x._s >= 55)) {
@@ -866,10 +999,13 @@ const readTools = {
       url: tab?.url,
       query: q || undefined,
       role: wantRole || undefined,
+      // 收窄到了哪棵子树要说出来：调用方看返回值就知道这次搜的范围（同 read_page）
       container: containerSel || undefined,
       matches: out,
       matched: kept.length,
       searchHits: rawTotal,
+      // 命中项里的 name（可访问名）和 href 是网页自己写的，和顶层的 roleHint / note
+      // 同层——同 read_page，标出来别让页面文案冒充我方指示。
       _fromPage: ["matches"],
       ...(roleFellBack
         ? {
@@ -893,6 +1029,8 @@ const readTools = {
         ? {}
         : rawTotal > 0 && cand.length && items.length === 0
           ? {
+              // 「查询压根没命中」和「命中了但那些元素渲染不出矩形」是两件事，
+              // 混成同一句「换个字样再试」会把人往查询词上引，而问题根本不在那儿。
               note:
                 `查询命中了 ${rawTotal} 处，但命中的元素**一个都渲染不出矩形**——` +
                 `display:none、尺寸为 0、在折叠起来的 <details>/未展开的浮层里，都是这样。` +
@@ -918,6 +1056,24 @@ const readTools = {
 
   // 截图。三种取景：默认可视区域；fullPage:true 整页；ref 只截那一个元素（在视口外会先滚进来）。
   // 都走 CDP 一条命令，没有注入。
+  /**
+   * 截图。三种取景，各解决一类问题：
+   *
+   * · 默认——可视区域。
+   * · fullPage:true——整页。用 Page.getLayoutMetrics 量出内容尺寸，再让
+   *   captureBeyondViewport 把折线以下的部分一起渲出来。这以前根本做不到：
+   *   模型只能一屏一屏截再自己拼，而每滚一次页面都可能重排。
+   * · ref——只截那一个元素。clip 直接由 DOM.getContentQuads 给的顶层视口坐标算出来，
+   *   不用模型自己去凑 region；元素在视口外会先滚进来。
+   *
+   * 都走 CDP 一条命令，没有注入。
+   *
+   * 「Detached while handling command」自愈：MV3 的 service worker 随时被回收，
+   * 回收会带走调试器连接，而截图往往正好跟在一串等待之后（那正是最容易被回收的
+   * 时间点）。实测这个错误占了 screenshot 失败的一半。withTarget 里的 attach
+   * 只保证「发命令之前是连着的」，管不住命令**执行期间**掉线，所以这里补一次重连重试。
+   * 只对截图这么做：它幂等、只读，重放一次没有副作用。
+   */
   async screenshot(
     {
       format = "png",
@@ -935,6 +1091,12 @@ const readTools = {
     sid
   ) {
     const tabId = await withTarget(sid, wantTab);
+    // 最小化的窗口先挡下：最小化 = 窗口被判遮挡，合成器停摆，那个窗口里的标签页
+    // 一帧都不产——Page.captureScreenshot 对着它挂满 60s 超时（2026-09-28 本机
+    // 实证：息屏只是点亮一下就恢复，最小化是稳定复现；fullPage 的
+    // captureBeyondViewport 同样拿不到帧）。与其让调用方等一分钟再看到一句语焉
+    // 不详的「浏览器未响应」，不如当场说清原因和出路。恢复窗口不必切过去：点一下
+    // 任务栏图标就行。
     try {
       const tab = await chrome.tabs.get(tabId);
       const win = await chrome.windows.get(tab.windowId);
@@ -944,12 +1106,28 @@ const readTools = {
         );
       }
     } catch (e) {
+      // 只有我们自己的那条挡下话要往外抛；标签页/窗口刚被关掉这类查不到的错，
+      // 不在这条管——后面正常的取表流程会报它自己的错
       if (/最小化的窗口/.test(String(e?.message || e))) throw e;
     }
+    // 截图**不走 ensureInteractive**：这条路一个输入事件都不发，而
+    // cdpPrepareScreenshot 紧接着还要把焦点模拟关掉（关它正是为了不画文本光标）。
+    // 以前这句是死的（attach 已经把焦点模拟开好了，进去第一行就返回）；焦点模拟改成
+    // 按需开之后它会活过来，变成「为了截一张图，把密码管理器的浮层招进后台标签页」——
+    // 那正是 ensureInteractive 里那段注释要避免的事。后台标签页不带焦点模拟照样截得到
+    // （实测 25~51ms 正常返回），这条链上本来就不需要它。
     const given = [region ? "region" : null, ref ? "ref" : null, selector ? "selector" : null, fullPage ? "fullPage" : null].filter(Boolean);
     if (given.length > 1) {
       throw new Error(`region / ref / selector / fullPage 只能给一个，收到了 ${given.join(" 和 ")}，什么都没截。`);
     }
+    // selector 先解析成一个真 ref，然后**原样走下面 ref 那条路**——和 click 里
+    // resolveSelector 的理由一字不差（见那个函数的头注释）：多一条平行的取景路径，
+    // 两条迟早分叉，而分叉出去的那半没有校验。
+    //
+    // 补这个参数的直接原因是它以前**被静默忽略**：click / type / hover 都收 selector，
+    // 唯独截图不收，而未知参数不会报错——传了 selector 只会拿回一张整视口的图，
+    // 返回值里没有任何迹象说明取景没按你说的来（2026-08-31 实测：selector 那张和
+    // 不带任何参数那张字节数完全相同）。「按要求做不到就得说」，不能默默换一件事做。
     if (selector) ref = (await resolveSelector(tabId, selector, { verb: "截", tool: "browser_screenshot" })).ref;
     const params = { format, captureBeyondViewport: false };
     if (format === "jpeg" && quality) params.quality = Number(quality);
@@ -959,9 +1137,20 @@ const readTools = {
     let prep = null;
 
     if (ref) {
+      // 元素截图：先把它滚进来（不滚的话视口外的元素 captureBeyondViewport:false
+      // 下压根渲不出来，截出来是一片空白，比截不到更误导），再拿它的矩形当 clip。
+      //
+      // 单独发一次 scrollIntoViewIfNeeded，而不是把 force 改成 false：
+      // 截图不需要遮挡/禁用那套可操作性检查（截一个被遮住的元素是完全正当的需求），
+      // 但**滚进视口**是必须的。这两件事以前捆在 force 上，于是一起被跳过了。
       const h = parseNodeRef(ref);
       let box;
       if (h !== null && h.targetId) {
+        // 目标在跨进程 iframe 里：它的矩形是**那一帧的局部坐标**，直接当顶层 clip 用
+        // 会截到画面上完全不相干的一块（而且看不出错）。截图的 clip 只认顶层坐标，
+        // 而局部坐标要换算成顶层就得自己合成父帧的变换——旋转/缩放的帧上必然算歪。
+        // 所以改截**承载它的那个 iframe**：那是一个货真价实的顶层矩形，
+        // 而跨进程 iframe 里的浮层几乎总是铺满整帧，看到的就是它。
         const { ownerBackendNodeId } = await nodeSendTarget(tabId, h, ref);
         if (ownerBackendNodeId == null) {
           throw new Error(
@@ -979,6 +1168,9 @@ const readTools = {
         box = r.box;
       } else {
         const r = await resolveRef(tabId, ref, { force: true });
+        // resolveRef 现在把**顶层视口坐标下的矩形**一起带回来了（见那里的注释），
+        // 所以注入式的 ref_N 和 selector 也能精确框到元素本身。
+        // 只有极少数量不出矩形的情况才退回「中心点周围一小块」那个老办法。
         if (Array.isArray(r.box) && r.box[2] > 0 && r.box[3] > 0) {
           box = r.box;
         } else {
@@ -986,7 +1178,9 @@ const readTools = {
           note = "量不出这个元素的矩形，框的是它中心点周围的一小块。";
         }
       }
-      const pad = 4;
+      const pad = 4; // 留一点边，元素紧贴边框时看得出上下文
+      // clip 对外一律用**视口坐标**（和 read_page 的 box、click 的 x/y 同一套），
+      // 只有真正下发给 CDP 的那一份换成页面坐标
       clip = {
         x: Math.max(0, box[0] - pad),
         y: Math.max(0, box[1] - pad),
@@ -1005,6 +1199,7 @@ const readTools = {
       const h = Math.min(Math.round(cs.height), cap);
       clip = { x: 0, y: 0, width: Math.round(cs.width), height: h, scale: Math.min(8, Math.max(0.1, Number(scale) || 1)) };
       params.clip = clip;
+      // 折线以下的内容默认不参与渲染，不开这个就只会得到一张下半截全白的图
       params.captureBeyondViewport = true;
       if (cs.height > cap) {
         note =
@@ -1023,6 +1218,9 @@ const readTools = {
             "坐标可以直接用 browser_read_page 里元素的 box；只想截某个元素的话给 ref 更省事。"
         );
       }
+      // 给进来的是**视口坐标**（工具描述就是这么说的，read_page 的 box 也是视口坐标），
+      // 而 CDP 的 clip 要页面坐标——加回滚动量。差这一步的表现是：页面滚动过之后
+      // 截出来的是页面上**另一块**内容，看着像模像样，一句错都不报
       clip = {
         x: Number(r.x) || 0,
         y: Number(r.y) || 0,
@@ -1035,14 +1233,27 @@ const readTools = {
       throw new Error("scale 只在给了 region / ref / fullPage 时有意义（整屏放大只会更大更糊，不会更清楚）。");
     }
 
+    // 截之前先把页面按住：动画/过渡停在原地、光标不闪、字体加载完。
+    // 不做这一步，同一个页面连截两张都不一样——动画中间帧、字体还没换、光标一闪一闪。
+    // Playwright 专门有一段 _preparePageForScreenshot 做这件事，是它的截图看着「干净」的原因。
+    //
+    // stabilize:false 时这一趟也要走：藏操作光标那一半跟稳定化无关，是每张图都得做的。
     prep = await cdpPrepareScreenshot(tabId, { stabilize });
 
     let res;
     try {
       res = await cdp(tabId, "Page.captureScreenshot", params);
     } catch (e) {
+      // **「掉线就重连重截」那一套已经收口到 cdpSession**（命令级恢复：清账 → 重挂 →
+      // 非 Input 命令重发一次，见 cdpAfterFailure）。这里原来自己写了一遍 detach +
+      // attach + 重发，留着就是两套并行的自愈逻辑，迟早分叉。走到这个 catch 说明
+      // 咽喉层重发也没成，这里只剩它做不到的那一件事：
       if (!/Detached while handling command|Debugger is not attached/i.test(String(e?.message || e))) throw e;
       {
+        // 最后一条退路：chrome.tabs.captureVisibleTab **完全不经过调试器**，
+        // 所以 SW 被回收、调试器掉线这一整类问题它天生免疫。代价是它只拍
+        // 「当前窗口里正在显示的那一张」，所以只在目标恰好就是活动标签页时可用——
+        // 我们不为了截图去抢用户的前台，够不着就如实说。
         res = { data: await captureVisibleFallback(tabId, format, quality) };
         fallback = "chrome.tabs.captureVisibleTab（调试器掉线，改走不经过调试器的那条路）";
       }
@@ -1050,10 +1261,14 @@ const readTools = {
       await cdpFinishScreenshot(tabId, prep);
     }
 
+    // 体积兜底：整页截图很容易几 MB，base64 之后直接把模型上下文挤爆。
+    // Playwright 不管这件事（它把图交给磁盘），但我们的图是要进上下文的，必须自己收着。
+    // 只在超了才重截一次，正常路径一次都不多花。
     const budget = Math.max(50_000, Number(maxBytes) || 1_500_000);
     if (res?.data && res.data.length > budget) {
       const shrink = Math.max(0.15, Math.sqrt(budget / res.data.length) * 0.95);
       const retryParams = { ...params, format: "jpeg", quality: 70 };
+      // 用下发过的那份（页面坐标），不是对外回报的视口坐标那份
       retryParams.clip = { ...(params.clip || (await autoClip(tabId))), scale: (clip?.scale || 1) * shrink };
       const smaller = await cdp(tabId, "Page.captureScreenshot", retryParams).catch(() => null);
       if (smaller?.data && smaller.data.length < res.data.length) {
@@ -1064,6 +1279,8 @@ const readTools = {
           `要原始清晰度就调大 maxBytes，或改成只截你真正要看的那块（给 ref 或 region）。`;
         res = smaller;
         format = "jpeg";
+        // 对外那份仍然是视口坐标，只有 scale 变了。
+        // 直接把 retryParams.clip（页面坐标）抄过来的话，回报的坐标系就悄悄换了一套
         clip = clip
           ? { ...clip, scale: retryParams.clip.scale }
           : { ...retryParams.clip };
@@ -1075,6 +1292,9 @@ const readTools = {
       mimeType: format === "jpeg" ? "image/jpeg" : "image/png",
       ...(clip ? { clip } : {}),
       ...(fullPage ? { fullPage: true } : {}),
+      // 正常情况什么都不说。stabilized 只在**没能按住**时才出现——
+      // 「字体没加载完」会让图里是后备字体，模型据此才知道版式看起来不对不是页面的问题；
+      // 「一切正常」这条消息删掉不影响任何判断，那它就不该每次都占位置
       ...(prep?.degraded ? { stabilizeWarning: prep.degraded } : {}),
       ...(fallback ? { via: fallback } : {}),
       ...(note ? { note } : {}),

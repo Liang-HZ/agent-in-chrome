@@ -357,34 +357,25 @@ npx stagefinch@latest update
 
 ## 关于本仓库
 
-这里是**发布镜像**。日常开发在一个私有仓库里进行，公开树带的是产品代码、文档和测试。
-官网（`site/` 与它的 Cloudflare Functions）不在这里——那部分从私有仓库部署。
+这里是 Stagefinch 的唯一开源源码仓库，包含完整的产品代码、技术注释、架构文档、无浏览器单测与本地真浏览器回归套件。
 
-- **注释**：代码保留说明性注释——这段是什么、参数怎么传、边界在哪，读代码要用的都在。
-  不随代码发布的是另一半：为什么这么选、哪个坑是怎么踩出来的、实测数据是多少。
-- **测试**：分两层。**不需要浏览器的那一层随仓库发布**——干净克隆下来敲 `npm test` 就能跑，
-  CI 上跑的也是它（顶上那枚徽章）。要真 Chrome 的那一层留在维护者侧：真扩展的 e2e、
-  并发场景、以及各家 MCP SDK 的互操作验证，都依赖本机装好的扩展和已登录的浏览器，
-  搬到别人机器上跑不出同样的结论。
-
-所以你在这里看到的每一次提交都是完整可用、可自行验证的产品，但看不到它是怎么被推导出来的。
-
-踩过的坑和取舍会陆续以文章形式发在 [liangai.org](https://liangai.org)——
-把过程写成能读的东西，比把半成品笔记塞进仓库有用。
+- **架构与设计不变量**：见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与源码注释。
+- **测试分层**：
+  - **无浏览器层（`npm test`）**：12 个零依赖单测与链路测试套件，干净克隆即可运行，CI（Linux / macOS × Node 22 / 24）每次 PR 与推送自动跑通。
+  - **真浏览器层（`npm run e2e:browser` / `e2e:concurrency` / `e2e:mcp-sdk` / `verify`）**：针对真实 Chrome、真实扩展与多会话并发隔离的本地回归套件（npm 发包时自动排除出 tarball，不影响包体积）。
 
 ---
 
 ## 参与贡献
 
-架构设计、工程约定、测试分层都在 [CONTRIBUTING.md](CONTRIBUTING.md)。核心不变量：**一个工具层（`extension/sw.js`），两个传输层（native messaging / 直连 CDP），全项目只有一处按模式分流。**
+架构设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，工程约定与本地测试说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。核心不变量：**一个工具层（`extension/sw.js`），两个传输层（native messaging / 直连 CDP），全项目只有一处按模式分流。**
 
 ```bash
-npm test   # 不需要浏览器的全部单测 + 链路测试，干净克隆就能跑
+npm test              # 不需要浏览器的全部 12 个套件，干净克隆就能跑
+npm run check:privacy # 版本一致、隐私与文档链接完整性检查
 ```
 
-Issue 欢迎随时开：bug、平台差异、某家客户端装不上，都是我想知道的。
-PR 请先开一个 issue 说清楚要改什么再动手——公开树和私有树之间要做同步，
-一个没打过招呼的大 PR 我多半合不进去。
+欢迎直接提 Issue 与 PR：bug 复现、平台差异、客户端适配、小改动修复都欢迎直接提 PR；涉及核心架构的大改动建议先开 Issue 对齐设计再动手。
 
 ---
 

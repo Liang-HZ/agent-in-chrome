@@ -5,6 +5,7 @@
 const $ = (id) => document.getElementById(id);
 
 $("extid").textContent = chrome.runtime.id;
+// manifest 的版本是「装进浏览器的这份代码」的版本，比 popup-status 更不依赖 SW 活着
 $("version").textContent = chrome.runtime.getManifest().version;
 
 chrome.runtime.sendMessage({ type: "popup-status" }, (s) => {
@@ -15,6 +16,7 @@ chrome.runtime.sendMessage({ type: "popup-status" }, (s) => {
   $("state").textContent = s.connected ? "已连接 agent" : "未连接（agent 未运行或链路未通）";
 });
 
+// native host 名字写死在 sw.js 里；这里保持同一常量，避免两处漂移时页面说谎
 $("hostname").textContent = "org.liangai.agent_in_chrome.json";
 
 (async () => {
@@ -35,10 +37,12 @@ $("hostname").textContent = "org.liangai.agent_in_chrome.json";
     el.append(b, " ", a);
     el.classList.remove("muted");
   } else if (latest && channel === "store") {
+    // 商店版落后 npm 一两个 minor 属正常审核时差——别显示「有新版你却什么也做不了」
     el.textContent = `当前 ${current}（商店版，自动更新）。`;
   } else if (latest) {
     el.textContent = `当前 ${current}，已是最新。`;
   } else {
+    // 查不到 = 3 秒内没从 registry.npmjs.org 拿到版本号（离线/代理拦截/超时），说清楚，别让人猜
     el.textContent = `当前 ${current}。（没查到最新版本号：联不上 npm，可能是离线或代理拦截；重开这页会再试）`;
   }
 })();

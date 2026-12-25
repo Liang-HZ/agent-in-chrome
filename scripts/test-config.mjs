@@ -1,4 +1,15 @@
 #!/usr/bin/env node
+// 配置真源 + 热更新。
+//
+// 这里守的是三件「错了不会报错、只会悄悄放宽」的事：
+//   1. 坏配置必须**失败关闭**——保住上一份好的，绝不回落成默认值。默认比用户的设置宽松，
+//      静默回落等于替他把关掉的工具打开，而且没人会发现。
+//   2. 关掉的工具被调用时报「关掉了」，不是「不存在」。后者会让模型以为自己记错名字，
+//      换着法子重试；前者它才会改道。
+//   3. 每个工具都得在档位表里登记。漏登记的工具会从所有 observe 用户的工具表里消失，
+//      而 tools/list 少一个工具是不会有人报 bug 的。
+//
+//   node scripts/test-config.mjs
 
 import fs from "node:fs";
 import os from "node:os";
@@ -25,6 +36,7 @@ const check = (name, cond, extra = "") => {
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** 轮询等条件成立，最多 timeout 毫秒。等到就立刻返回——固定 sleep 既慢又赌运气 */
 const waitUntil = async (cond, timeout = 3000, step = 20) => {
   const t0 = Date.now();
   while (Date.now() - t0 < timeout) {
@@ -33,6 +45,8 @@ const waitUntil = async (cond, timeout = 3000, step = 20) => {
   }
   return cond();
 };
+
+// ------------------------------------------------------------ 校验与默认值
 
 console.log("\n\x1b[1m配置校验\x1b[0m");
 {
@@ -43,6 +57,9 @@ console.log("\n\x1b[1m配置校验\x1b[0m");
   check("顶层不是对象 → value 为 null（交给调用方失败关闭）", cfg.normalize([1, 2]).value === null);
   check("顶层是 null 也一样", cfg.normalize(null).value === null);
 
+  // 认不出的档位名 = **致命**，和「顶层不是对象」同级（2026-09-06 修）。
+  // 以前这里只记一条 problem 就让 value 停在默认的 full 上，于是 "nonsense" /
+  // "Observe"（大写 O）这类手抄错误一律**静默放宽成完全档**——铁律 1 说的就是这件事。
   const bad = cfg.normalize({ tools: { profile: "superuser" } });
   check("不认识的档位 = 致命，value 为 null（绝不静默回落成更宽松的 full）", bad.value === null, JSON.stringify(bad.value));
   check("并且说清楚了哪里不对", bad.problems.some((p) => p.includes("profile")));
@@ -60,6 +77,9 @@ console.log("\n\x1b[1m配置校验\x1b[0m");
   check("不认识的字段被忽略而不是整份作废（老 server 读新配置）", future.value.tools.profile === "observe");
   check("但会指出来", future.problems.some((p) => p.includes("somethingNew")));
 
+  // 旧三档配置的迁移：readonly → observe（同能力换名），standard → full（放宽——
+  // 静默削减用户已有的能力比多给一点危险更糟）。迁移是 note 不是 problem：
+  // host 的 config-set 见到 problems 会整个拒收，老 popup 发旧值必须仍然存得进去
   const ro = cfg.normalize({ tools: { profile: "readonly" } });
   check("旧档位 readonly 迁移到 observe", ro.value.tools.profile === "observe", JSON.stringify(ro.value.tools));
   const std = cfg.normalize({ tools: { profile: "standard" } });
@@ -67,9 +87,12 @@ console.log("\n\x1b[1m配置校验\x1b[0m");
   check("迁移不算 problem（老 popup 发旧值仍能存盘）", ro.problems.length === 0 && std.problems.length === 0, JSON.stringify(ro.problems));
   check("但有 note 说明改名（server 会打进 stderr）", ro.notes.some((n) => /旧档位/.test(n)) && std.notes.some((n) => /旧档位/.test(n)), JSON.stringify(ro.notes));
 
+  // 配置文件比任何一版工具表活得久：写了个还没实现/已删除的工具名不该让整份配置作废
   const ghost = cfg.normalize({ tools: { disable: ["browser_not_a_real_tool"] } });
   check("不存在的工具名不让配置作废", ghost.value !== null && ghost.value.tools.disable.length === 1);
 }
+
+// ---------------------------------------------------------------- 读写与原子性
 
 console.log("\n\x1b[1m读写\x1b[0m");
 {
@@ -105,6 +128,8 @@ console.log("\n\x1b[1m读写\x1b[0m");
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
+// ---------------------------------------------------------------- 目录级 watch
+
 console.log("\n\x1b[1m热更新（watch）\x1b[0m");
 {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aic-cfg-"));
@@ -113,10 +138,16 @@ console.log("\n\x1b[1m热更新（watch）\x1b[0m");
   const w = cfg.watch((loaded) => seen.push(loaded), { file, debounceMs: 30 });
   check("watch 起得来", w.ok);
 
+  // 文件一开始不存在——「第一次创建配置」正是最该被监听到的时刻，
+  // 而 watch 文件在这里会直接 ENOENT，所以盯的是目录
   cfg.saveSync({ tools: { profile: "observe" } }, file);
+  // 固定等待改成轮询等条件：macOS 上 fs.watch 的 FSEvents 流是异步建的，
+  // 事件什么时候到（甚至到不到）是环境说了算，写死 250ms 就是在赌 CI 机器的负载
   await waitUntil(() => seen.at(-1)?.value?.tools.profile === "observe");
   check("文件从无到有能被监听到", seen.length >= 1 && seen.at(-1)?.value?.tools.profile === "observe");
 
+  // saveSync 是临时文件 + rename：被 watch 的 inode 压根没被改过。
+  // 这一条就是「必须 watch 目录」的理由，盯文件的写法在这里会一声不响地失灵
   cfg.saveSync({ tools: { profile: "observe", disable: ["browser_find"] } }, file);
   await waitUntil(() => seen.at(-1)?.value?.tools.disable?.includes("browser_find"));
   check("原子写（rename 换 inode）也能被监听到", seen.at(-1)?.value?.tools.disable?.includes("browser_find"));
@@ -130,14 +161,25 @@ console.log("\n\x1b[1m热更新（watch）\x1b[0m");
   w.stop();
   const after = seen.length;
   cfg.saveSync({ tools: { profile: "full" } }, file);
+  // 负向断言：等的是「什么都别发生」，只能固定等
   await sleep(250);
   check("stop() 之后不再回调", seen.length === after);
 
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
+// -------------------------------------------------- 引导轮询（macOS 的 fs.watch 竞争）
+//
+// libuv 在另一个线程里异步建 FSEvents 流（sinceWhen = SinceNow）：fs.watch() 已经返回、
+// 流还没建好的这段时间里发生的写入，事件**永久丢失**，不是延迟。实测（Node 24.11.1）
+// 空闲 60 次 0 丢，8 个 CPU 忙循环压着时 60 次丢 1 次（等满 2000ms 仍无回调）。
+// CI 的 macOS Node 24 job 就红在上面「文件从无到有能被监听到」那条上。
+// 所以 watch() 起步时带一段有界引导轮询。下面用 _watchImpl 注入假 watcher，
+// 把「原生事件一条都不来」这个最坏情况**确定性**地造出来——真机上它是概率事件，
+// 撞不撞得上要看当天负载，那种断言等于没有。
 console.log("\n\x1b[1m引导轮询（fs.watch 建流窗口）\x1b[0m");
 {
+  // 永不回调的假 watcher = 「原生事件一条都不来」
   const deadWatch = () => ({ close() {}, unref() {} });
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aic-boot-"));
@@ -167,6 +209,8 @@ console.log("\n\x1b[1m引导轮询（fs.watch 建流窗口）\x1b[0m");
 }
 
 {
+  // 可手动触发的假 watcher：验证「收到第一个原生事件就把轮询停掉」——
+  // 引导轮询必须是**有界**的，永久轮询等于把 stat 成本永远背在身上
   let fire = null;
   const manualWatch = (_dir, _opts, cb) => {
     fire = cb;
@@ -188,6 +232,7 @@ console.log("\n\x1b[1m引导轮询（fs.watch 建流窗口）\x1b[0m");
   await waitUntil(() => seen.length >= 1);
   check("手动触发的原生事件能回调", seen.length >= 1 && seen.at(-1)?.value?.tools.profile === "observe");
 
+  // 原生事件已经证明流活了 → 轮询该停了。再改文件但不触发原生事件，应当收不到回调
   const after = seen.length;
   cfg.saveSync({ tools: { profile: "full" } }, file);
   await sleep(600);
@@ -198,6 +243,8 @@ console.log("\n\x1b[1m引导轮询（fs.watch 建流窗口）\x1b[0m");
 }
 
 {
+  // 真机复现：watch() 之后**立刻**写，这正是建流窗口。修之前在负载下会丢，修之后必须 0 丢。
+  // 这一条不依赖注入，跑的是本机真正的 fs.watch + 引导轮询两条路合起来的效果。
   let lost = 0;
   const N = 40;
   for (let i = 0; i < N; i++) {
@@ -216,9 +263,14 @@ console.log("\n\x1b[1m引导轮询（fs.watch 建流窗口）\x1b[0m");
   check(`watch() 后立刻写 ${N} 次，一次都不丢`, lost === 0, `丢了 ${lost} 次`);
 }
 
+// ------------------------------------------------------------------ 跑 server
+
+/** 起一个 server，配置目录指到临时目录，说 JSON-RPC */
 function startServer(dir) {
   const p = spawn(process.execPath, [SERVER], {
     stdio: ["pipe", "pipe", "ignore"],
+    // 配置目录跟着 socket 走（同令牌的口径），所以重定向 socket 就重定向了一切，
+    // 测试不会去碰用户真实的 ~/.agent-in-chrome
     env: { ...process.env, AGENT_IN_CHROME_SOCK: path.join(dir, "agent-in-chrome.sock"), AGENT_IN_CHROME_TRACE: "0" },
   });
   let buf = "";
@@ -277,6 +329,7 @@ function startServer(dir) {
   };
 }
 
+/** 用给定配置起一个 server，拿到它的 tools/list，然后收摊 */
 async function withConfig(config, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aic-cfg-"));
   if (Object.keys(config).length) cfg.saveSync(config, path.join(dir, "config.json"));
@@ -292,6 +345,8 @@ async function withConfig(config, fn) {
 const listTools = (config) => withConfig(config, async (s) => (await s.rpc("tools/list")).tools);
 const callTool = (config, name, args) => withConfig(config, (s) => s.raw("tools/call", { name, arguments: args }));
 
+// ---------------------------------------------------------------- 档位表完整
+
 console.log("\n\x1b[1m档位表\x1b[0m");
 const allTools = await listTools({});
 {
@@ -306,6 +361,9 @@ const allTools = await listTools({});
   check("档位只有两档（三档已砍，见 tool-tiers.mjs 头注释）", new Set(Object.values(TOOL_TIER)).size <= 2);
   check("每个档位名都认识", Object.values(TOOL_TIER).every((t) => t in TIER_RANK));
 
+  // 档位说明不许再出绝对承诺：上一版 readonly 写着「绝不会替用户发消息、下单、点提交」，
+  // 而 navigate 的 GET 就能退订/注销——一道会漏的边界比没有边界更糟。
+  // 这里断言所有用户可见的档位文案（popup）里不出现兑现不了的绝对措辞。
   {
     const popup = fs.readFileSync(path.join(ROOT, "extension", "popup.html"), "utf8");
     const hints = [...popup.matchAll(/class="thint">([^<]*)</g)].map((m) => m[1]);
@@ -313,6 +371,8 @@ const allTools = await listTools({});
     check("观察档文案如实写了导航会发 GET", hints.some((h) => /GET/.test(h)), JSON.stringify(hints));
   }
 }
+
+// ---------------------------------------------------------------- server 集成
 
 console.log("\n\x1b[1mserver 按配置裁剪工具表\x1b[0m");
 {
@@ -328,15 +388,18 @@ console.log("\n\x1b[1mserver 按配置裁剪工具表\x1b[0m");
   check("observe 里没有 tab_use/close_tab（碰用户的标签页）", !names(ob).has("browser_tab_use") && !names(ob).has("browser_close_tab"));
   check("full 里有 eval/cdp", names(allTools).has("browser_eval") && names(allTools).has("browser_cdp"));
 
+  // 旧档位值走同一个 server 也能用（配置层迁移）
   const legacyRo = await listTools({ tools: { profile: "readonly" } });
   const legacyStd = await listTools({ tools: { profile: "standard" } });
   check("老配置 readonly 等价于 observe", legacyRo.length === ob.length, `${legacyRo.length} vs ${ob.length}`);
   check("老配置 standard 迁移到 full（放宽方向）", legacyStd.length === full, `${legacyStd.length} vs ${full}`);
 
+  // 用户举的那个例子：关掉 batch，batch 就真的不在工具表里
   const noBatch = await listTools({ tools: { disable: ["browser_batch"] } });
   check("单独 disable 一个工具，它就真的不出现在 tools/list", !names(noBatch).has("browser_batch"));
   check("disable 只影响点名的那个", noBatch.length === full - 1);
 
+  // disable 压过 enable：两个都写时，更保守的那个赢
   const conflict = await listTools({ tools: { profile: "observe", enable: ["browser_eval"], disable: ["browser_eval"] } });
   check("同时 enable 和 disable 时，disable 赢", !names(conflict).has("browser_eval"));
 
@@ -347,9 +410,44 @@ console.log("\n\x1b[1mserver 按配置裁剪工具表\x1b[0m");
   console.log(`  \x1b[90m·\x1b[0m tools/list 载荷：full ${bytes(allTools)}B → observe ${bytes(ob)}B`);
 }
 
+// ------------------------------------------------------------ tools/list 字节预算
+//
+// 整份 tools/list 躺在**每个** agent 会话的系统提示里，每次请求都重发一遍。所以它是
+// 常驻开销，不是一次性开销——多一句话就乘以「所有人 × 所有请求」。
+//
+// 为什么要钉一个数：这项开销没有任何人会主动发现。加一个工具、给一个参数补一句说明，
+// 单看每次都很划算，累计起来才是钱。2026-09-04 的一次无模型确定性基准量到
+// **37,471 B / 36 个工具**，同一把尺子下 playwright/mcp 是 18,502 B / 24 个工具——
+// 每个会话开场就多背 19 KB。那一轮把文案按统一口径收了一遍（只留
+// 「干什么 / 什么时候用 / 会导致静默做错事的那一条坑」，删掉重复的教学段落和
+// inputSchema 里与 description 重复的话），收到 30 KB 以内。
+//
+// 预算定在 30 KiB 而不是更低：再往下就只能开始删「会导致报成功但结果是错的」那类句子，
+// 那是这份文案存在的理由本身。**工具没删**（websocket / as_curl / tab_release /
+// press_key / refresh_refs / tab_group 都是承诺过的能力），省的全是话。
+//
+// 同日新增了第 37 个工具 browser_emulate（视口/暗色/限速/定位/权限仿真，一个工具收下
+// cdp 直通里 8/11 的 Emulation 需求），连同 set 的 values、scroll 的 ref/selector、eval 的
+// timeoutMs 三处新参数，文案压到最紧仍要 ~1.4 KB，预算随之放到 32 KiB。
+//
+// 加新工具或给参数补说明时这一条会红。红了不是叫你删掉新工具，是叫你在同一份预算里
+// 腾出位置——按口径逐条问：删掉这句话，模型会不会做出「看起来成功
+// 但其实错了」的操作？不会就挪进 skills/stagefinch/。
 console.log("\n\x1b[1mtools/list 字节预算\x1b[0m");
 {
   const B = (o) => Buffer.byteLength(JSON.stringify(o));
+  // 0.54.0 起预算拆成两笔，**文案那一笔一个字节没放松**。
+  //
+  // 为什么要拆：这一版给 37 个工具都补了 annotations（readOnlyHint / destructiveHint /
+  // idempotentHint / openWorldHint），实测多出 3,844 B（约 104 B/工具）。它不是文案，
+  // 是协议规定的结构化元数据——客户端拿它区分「browser_status 可以自动批准」和
+  // 「browser_close_all 要问人」，协议里没有第二个地方能表达这件事。
+  // 把它和文案混在一个数里，只会出现两种坏结果：要么为了塞下它去删「删了模型就会
+  // 做出看起来成功其实错了的操作」的句子（那是文案存在的理由本身），要么把总预算
+  // 一提了之、连带把文案的纪律也放掉。所以：
+  //   · PROSE_BUDGET：name + description + inputSchema，仍是 32 KiB，判据一字不变；
+  //   · ANNO_BUDGET：annotations 单独 4 KiB，它是有上限的（每个工具四个布尔量），
+  //     超了只可能是有人往 annotations 里塞了 title 之类的字符串。
   const PROSE_BUDGET = 23 * 1024;
   const ANNO_BUDGET = 4 * 1024;
   const TOTAL_BUDGET = 27_000;
@@ -377,6 +475,7 @@ console.log("\n\x1b[1mtools/list 字节预算\x1b[0m");
     allTools.filter((t) => String(t.description || "").length < 30).map((t) => t.name).join(",")
   );
 
+  // 排行榜不是断言，是给下一个人看的：超预算时第一眼就知道该去哪一条文案上腾地方。
   const rank = allTools
     .map((t) => ({
       name: t.name,
@@ -395,6 +494,10 @@ console.log("\n\x1b[1mtools/list 字节预算\x1b[0m");
   }
 }
 
+// ---------------------------------------------------------------- schema ↔ sw.js 签名
+
+// 工具层支持、schema 里却没写的参数 = 能力被藏起来了：模型看不见就永远不会传，
+// 而它一个字都不会报错。这里按 sw.js 的解构签名逐个对，抓的是「藏起来」这一类。
 console.log("\n\x1b[1mschema 要暴露 sw.js 真收的参数\x1b[0m");
 {
   const sw = [
@@ -402,6 +505,7 @@ console.log("\n\x1b[1mschema 要暴露 sw.js 真收的参数\x1b[0m");
     ...fs.readdirSync(path.join(ROOT, "extension", "sw")).filter((f) => f.endsWith(".js")).sort().map((f) => path.join(ROOT, "extension", "sw", f)),
   ].map((f) => fs.readFileSync(f, "utf8")).join("\n");
   const byName = new Map(allTools.map((t) => [t.name, t]));
+  /** 从 sw.js 里抠出 `async 工具名({ a, b = 1, ... })` 的参数名 */
   const swParams = (tool) => {
     const re = new RegExp(`async ${tool}\\(\\s*\\{([^}]*)\\}`, "m");
     const m = re.exec(sw);
@@ -412,6 +516,7 @@ console.log("\n\x1b[1mschema 要暴露 sw.js 真收的参数\x1b[0m");
       .filter(Boolean)
       .map((s) => (s === "tabId" ? "tabId" : s));
   };
+  // 三条实测缺口（I2）：sw.js 早就收，schema 里没有；外加 browser_set selector 对称性
   for (const [name, tool, param] of [
     ["browser_find", "find", "container"],
     ["browser_eval", "eval_js", "awaitPromise"],
@@ -426,6 +531,7 @@ console.log("\n\x1b[1mschema 要暴露 sw.js 真收的参数\x1b[0m");
   const setSchema = byName.get("browser_set")?.inputSchema || {};
   check("browser_set 不再强绑 required:['ref']（可单独用 selector）", !Array.isArray(setSchema.required) || !setSchema.required.includes("ref"), JSON.stringify(setSchema.required));
   check("browser_set 的 value 不锁死单 type（跨端兼容 string/bool/number）", setSchema.properties?.value?.type === undefined, JSON.stringify(setSchema.properties?.value));
+  // 默认值也要说对：说错了比不说更糟（模型会按错的默认值决定传不传）
   const desc = (n, p) => String(byName.get(n)?.inputSchema?.properties?.[p]?.description || "");
   check("awaitPromise 的默认值和 sw.js 一致（true）", /default true/i.test(desc("browser_eval", "awaitPromise")), desc("browser_eval", "awaitPromise"));
   check("pollMs 的默认值和 sw.js 一致（150）", /150/.test(desc("browser_network_wait", "pollMs")), desc("browser_network_wait", "pollMs"));
@@ -436,6 +542,7 @@ console.log("\n\x1b[1mschema 要暴露 sw.js 真收的参数\x1b[0m");
   );
 }
 
+// 参数说明写错的那几处：模型只读得到这几行字，写错等于给它一份假地图
 console.log("\n\x1b[1m工具说明要和实现对得上\x1b[0m");
 {
   const byName = new Map(allTools.map((t) => [t.name, t]));
@@ -444,6 +551,8 @@ console.log("\n\x1b[1m工具说明要和实现对得上\x1b[0m");
     ...fs.readdirSync(path.join(ROOT, "extension", "sw")).filter((f) => f.endsWith(".js")).sort().map((f) => path.join(ROOT, "extension", "sw", f)),
   ].map((f) => fs.readFileSync(f, "utf8")).join("\n");
   const click = byName.get("browser_click")?.description || "";
+  // sw.js 里 verified 的取值是 hit / navigated / moved / unknown，
+  // 「导航了」是 navigated，unknown 是「验不出来」——说反了模型会以为点击生效了
   check("sw.js 的 verified 确实有 navigated 这个取值（判据没跑偏）", sw.includes('verified: "navigated"'));
   check("click 说明不再把 unknown 说成「页面导航了」", !/unknown'?\s*=\s*the page navigated/i.test(click), click.slice(0, 200));
   check("click 说明点出了 navigated 这个取值", /navigated/.test(click), click.slice(0, 200));
@@ -455,11 +564,16 @@ console.log("\n\x1b[1m工具说明要和实现对得上\x1b[0m");
   const traceStep = String(byName.get("browser_trace")?.inputSchema?.properties?.step?.description || "");
   check("trace 的 step 说明交代了和 session 同给时的行为", /session/.test(traceStep), traceStep);
 
+  // 步骤对象的键名是 batch 最贵的一个坑：写成别的键名，无必填参数的步骤会「成功」地什么都不做。
+  // sw/server 侧已经在 plan 阶段拦下未知键（KNOWN_STEP_KEYS），描述得把这条规矩说出来，
+  // 否则模型只能靠踩一次才知道。
   const steps = String(byName.get("browser_batch")?.inputSchema?.properties?.steps?.description || "");
   check("batch 的 steps 说明点明了步骤形状 {tool, args}", /\btool\b/.test(steps) && /\bargs\b/.test(steps), steps);
   check("batch 的 steps 说明交代了 params/arguments 也收（和 KNOWN_STEP_KEYS 一致）", /params/.test(steps) && /arguments/.test(steps), steps);
   check("batch 的 steps 说明交代了别的键名会被整批拒掉", /reject|refus/i.test(steps), steps);
 
+  // activeDialog 的完整用法（container 怎么用、OOPIF 怎么办）是 read_page 的说明书内容。
+  // 三个工具各贴一整段的时候，同一段话在每次会话里进三遍上下文。
   const rp = byName.get("browser_read_page")?.description || "";
   const rr = byName.get("browser_refresh_refs")?.description || "";
   const clk = byName.get("browser_click")?.description || "";
@@ -468,6 +582,8 @@ console.log("\n\x1b[1m工具说明要和实现对得上\x1b[0m");
   check("那一整段不再重复贴进 refresh_refs / click", !/OOPIF overlays get refs/.test(rr) && !/OOPIF overlays get refs/.test(clk), (rr.match(/OOPIF[^.]*/) || [""])[0]);
   check("refresh_refs / click 给出了去哪看细节", /see browser_read_page/.test(rr) && /see browser_read_page/.test(clk));
 
+  // 「别用 eval 绕过工具」原来在 find / hover / set 三处各写一遍。留在 set 上：
+  // 写 el.value 是三种误用里最像「等价替代」的那个。另两处交给 SKILL.md 的跨工具章节。
   const evalWarnings = ["browser_find", "browser_hover", "browser_set"].filter((n) => /\beval\b/.test(byName.get(n)?.description || ""));
   check("「别用 eval 绕过工具」只留一处，且留在 set 上", evalWarnings.length === 1 && evalWarnings[0] === "browser_set", evalWarnings.join("、"));
 }
@@ -475,11 +591,17 @@ console.log("\n\x1b[1m工具说明要和实现对得上\x1b[0m");
 console.log("\n\x1b[1m关掉的工具被调用时\x1b[0m");
 {
   const err = await callTool({ tools: { profile: "observe" } }, "browser_click", { ref: "ref_1" });
+  // 0.54.0 起走 Tool Execution Error（isError:true 的**内容**）而不是协议错误。
+  // 理由是 SEP-1303 / 2026-07-28 server/tools「Error Handling」：协议错误多数客户端
+  // 渲染成「MCP 报错」不喂回模型，而这段文案的全部意图就是让模型读到「现在能用哪些」
+  // 并改道。用协议错误发它，等于写了一段模型看不见的话。
   check("报的是错误而不是假装成功", err.result?.isError === true, JSON.stringify(err).slice(0, 200));
   check("走的是 isError 的内容，不是协议错误（模型才读得到）", !err.error && !!err.result?.content?.[0]?.text);
   const msg = err.result.content[0].text;
   check("说的是「关掉了」，不是「未知工具」", /关掉了/.test(msg) && !/未知工具/.test(msg));
   check("告诉它重试没用", /重试不会回来/.test(msg));
+  // 全景一次给够：能用的名单本身就是「别的都别试」。只说这一个不能用，
+  // 模型会挨个去试别的，试一个撞一次，最后还是跑不通
   check("一次给出当前可用的全集", msg.includes("当前可用的工具") && ["browser_read_page","browser_find","browser_navigate"].every((n)=>msg.includes(n)));
   check("被关掉的不在可用名单里", !msg.split("当前可用的工具")[1].includes("browser_type"));
   check("不掺内部机制解释（档位/disable 是我们的概念，模型不需要懂）", !/档|disable|config\.json/.test(msg));
@@ -487,9 +609,11 @@ console.log("\n\x1b[1m关掉的工具被调用时\x1b[0m");
   const unknown = await callTool({}, "browser_no_such_thing", {});
   check("真不存在的工具仍然报「未知工具」（两者要分得开）", /未知工具/.test(unknown.error.message));
 
+  // 同一份配置每次报错文本要相同，否则模型会以为工具表在抖
   const again = await callTool({ tools: { profile: "observe" } }, "browser_click", { ref: "ref_1" });
   check("同样的配置给同样的文本（工具顺序稳定）", again.result?.content?.[0]?.text === msg);
 
+  // 批量里也得拦住，而且要在开跑之前
   const batch = await callTool({ tools: { disable: ["browser_click"] } }, "browser_batch", {
     steps: [{ tool: "browser_navigate", args: { url: "https://example.com" } }, { tool: "browser_click", args: { ref: "ref_1" } }],
   });
@@ -500,6 +624,8 @@ console.log("\n\x1b[1m关掉的工具被调用时\x1b[0m");
 
 console.log("\n\x1b[1mrevealSecrets 档位闸\x1b[0m");
 {
+  // request_detail / as_curl 登记在观察档，但 revealSecrets:true 会吐出网络层原始
+  // Cookie / Authorization——不拦这条，「观察」和从前的 readonly 一样是假的（审计 2.5）
   const denied = await callTool({ tools: { profile: "observe" } }, "browser_as_curl", { requestId: "r1", revealSecrets: true });
   const dt = JSON.stringify(denied);
   check("观察档下 as_curl + revealSecrets 被拒", /revealSecrets/.test(dt) && /完全/.test(dt), dt.slice(0, 220));
@@ -508,6 +634,7 @@ console.log("\n\x1b[1mrevealSecrets 档位闸\x1b[0m");
   const denied2 = await callTool({ tools: { profile: "observe" } }, "browser_request_detail", { requestId: "r1", revealSecrets: true });
   check("request_detail 同样被拒", /revealSecrets/.test(JSON.stringify(denied2)));
 
+  // batch 里藏着也要拦，且整批不跑（与 disable 的拦法同一条规矩）
   const b = await callTool({ tools: { profile: "observe" } }, "browser_batch", {
     steps: [
       { tool: "browser_navigate", args: { url: "https://example.com" } },
@@ -518,6 +645,13 @@ console.log("\n\x1b[1mrevealSecrets 档位闸\x1b[0m");
   check("batch 里藏 revealSecrets 也被拦", /revealSecrets/.test(bt), bt.slice(0, 220));
   check("而且整批没跑", /这一批什么都没做/.test(bt));
 
+  // --- 非布尔真值不许从闸底下走过去（A3/B34）
+  //
+  // 闸判的是 `!== true`，扩展侧 redactHeaders / as_curl 判的却是真值。于是
+  // `revealSecrets:"yes"` 在观察档下过闸、到了扩展那头照样回显原始 Cookie /
+  // Authorization——整道档位闸等于绕开了。两边现在都收严到严格 true，闸这侧
+  // 遇到「像真的」一律当场拒绝（当 false 静默放过去也行，但那样模型永远不知道
+  // 自己写错了类型，会拿着同一个字符串反复重试）。
   for (const v of ["yes", "true", 1, {}]) {
     for (const profile of ["observe", "full"]) {
       const r = await callTool({ tools: { profile } }, "browser_as_curl", { requestId: "r1", revealSecrets: v });
@@ -529,6 +663,7 @@ console.log("\n\x1b[1mrevealSecrets 档位闸\x1b[0m");
       );
     }
   }
+  // 反向：布尔那两个值一个字都不许动
   const okFalse = await callTool({ tools: { profile: "observe" } }, "browser_as_curl", { requestId: "r1", revealSecrets: false });
   check("revealSecrets:false 照旧不被闸拦（打码版在观察档要能用）", !/完全/.test(JSON.stringify(okFalse)), JSON.stringify(okFalse).slice(0, 200));
   const okAbsent = await callTool({ tools: { profile: "observe" } }, "browser_as_curl", { requestId: "r1" });
@@ -537,12 +672,23 @@ console.log("\n\x1b[1mrevealSecrets 档位闸\x1b[0m");
 
 console.log("\n\x1b[1m自由 JS 参数：观察档不得留执行口（结构性）\x1b[0m");
 {
+  // 这一条挡的是**下一个** browser_wait_for，不是这一个。
+  //
+  // 缘起（2026-09-06 实测）：wait_for 的工具名在 observe（「等一个条件成立」当然是观察），
+  // 但它的 js 参数在扩展侧是**内联**进 Runtime.evaluate 跑的，比 browser_eval 限制还少
+  // （不受页面 CSP 管）。观察档下实测能填表、能点提交、能读出密码/卡号/CVV 和
+  // document.cookie 明文——「不点、不填、不碰凭据」三句全不成立。
+  //
+  // 档位闸只按工具名判，所以只要有人给某个 observe 工具加一个 js/expression/script/code
+  // 这样的参数，同一个洞就会原样再开一次。这里按 inputSchema 逐个扫，登记在
+  // PARAM_REQUIRES_FULL 里才算数（登记 = server 的 revealDenied 会在观察档拦它）。
   const observeTools = allTools.filter((t) => TOOL_TIER[t.name] === "observe");
   check("观察档里确实有工具（判据没跑空）", observeTools.length > 10, String(observeTools.length));
   const holes = [];
   for (const t of observeTools) {
     const props = Object.keys(t.inputSchema?.properties || {});
     const registered = PARAM_REQUIRES_FULL[t.name] || [];
+    // 逐个**参数**核对，不是「这个工具登记过就算」——同一个工具再加第二个执行口也要拦
     const free = props.filter((k) => FREE_JS_PARAM_NAMES.includes(k) && !registered.includes(k));
     if (free.length) holes.push(`${t.name}.${free.join("/")}`);
   }
@@ -551,6 +697,7 @@ console.log("\n\x1b[1m自由 JS 参数：观察档不得留执行口（结构性
     holes.length === 0,
     `没登记的执行口：${holes.join("、")}`
   );
+  // 反向：登记表里不许有已经不存在或压根没有那个参数的工具/参数，否则这张表会慢慢变成摆设
   const stale = [];
   for (const [n, params] of Object.entries(PARAM_REQUIRES_FULL)) {
     const t = allTools.find((x) => x.name === n);
@@ -563,6 +710,7 @@ console.log("\n\x1b[1m自由 JS 参数：观察档不得留执行口（结构性
   }
   check("PARAM_REQUIRES_FULL 里没有过期条目", stale.length === 0, `过期：${stale.join("、")}`);
   check("wait_for 的 js 确实被登记了（判据没跑偏）", (PARAM_REQUIRES_FULL.browser_wait_for || []).includes("js"));
+  // 两张参数级提档表守的是不同的面，别互相顶替
   check(
     "REVEAL_REQUIRES_FULL 与 PARAM_REQUIRES_FULL 是两张表",
     [...REVEAL_REQUIRES_FULL].every((n) => !PARAM_REQUIRES_FULL[n])
@@ -578,14 +726,18 @@ console.log("\n\x1b[1mjs 参数的档位闸（revealDenied 的参数提档分支
   check("拒绝时指路 selector / urlContains / textContains", /selector/.test(dt) && /urlContains/.test(dt) && /textContains/.test(dt), dt.slice(0, 300));
   check("拒绝时指出「切完全档」这条出路", /完全/.test(dt) && /扩展设置/.test(dt), dt.slice(0, 300));
 
+  // 不带 js 的 wait_for 在观察档必须照常可用（这一档的主业就是等条件成立）
   const ok = await callTool({ tools: { profile: "observe" } }, "browser_wait_for", { selector: "#done" });
   check("观察档下不带 js 的 wait_for 不被这道闸拦", !GATE.test(JSON.stringify(ok)), JSON.stringify(ok).slice(0, 200));
+  // 空串 / false 这类假值不进扩展侧的内联分支，闸这侧口径要一致
   const empty = await callTool({ tools: { profile: "observe" } }, "browser_wait_for", { selector: "#done", js: "" });
   check("js 是空串（扩展侧压根不内联）时不误拦", !GATE.test(JSON.stringify(empty)), JSON.stringify(empty).slice(0, 200));
 
+  // 完全档不拦：那一档本来就有 browser_eval
   const full = await callTool({ tools: { profile: "full" } }, "browser_wait_for", { js: "document.cookie" });
   check("完全档下 wait_for 带 js 不被拦", !GATE.test(JSON.stringify(full)), JSON.stringify(full).slice(0, 200));
 
+  // batch 的 plan 阶段：藏在第 N 步也要在开跑前拦下，整批不动
   const b = await callTool({ tools: { profile: "observe" } }, "browser_batch", {
     steps: [
       { tool: "browser_navigate", args: { url: "https://example.com" } },
@@ -599,6 +751,11 @@ console.log("\n\x1b[1mjs 参数的档位闸（revealDenied 的参数提档分支
 
 console.log("\n\x1b[1m启动时配置坏掉：按最严档起，不回落 full\x1b[0m");
 {
+  // 热更新那条路一直守着「保住上一份好的」，**启动**这条路以前是漏的：
+  // initConfig 在 value 为 null 时用 defaults() 起，而 DEFAULTS.tools.profile 是 full。
+  // 于是一个把档位设成观察的用户，只要配置文件被截断（磁盘满、写到一半、手改打错一个
+  // 字母），下一次启动就悄悄回到了完全档，唯一的提示是一行绝大多数客户端不显示的 stderr。
+  // 失败方向必须是**最严**：模型第一次调 click/eval 就撞到「已被用户关掉」，是响的。
   const observeCount = (await listTools({ tools: { profile: "observe" } })).length;
   const startWithRaw = async (text) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aic-cfg-"));
@@ -621,6 +778,7 @@ console.log("\n\x1b[1m启动时配置坏掉：按最严档起，不回落 full\x
     check(`启动时${why} → 按最严档（观察）起，不是 full`, tools.length === observeCount, `${tools.length} 个（观察档 ${observeCount}，完全档 ${allTools.length}）`);
     check(`启动时${why} → 工具表里没有 eval/cdp/cookies_export`, ["browser_eval", "browser_cdp", "browser_cookies_export"].every((n) => !tools.some((t) => t.name === n)));
   }
+  // 反向：配置**好**的时候一个字都不许动（这道闸只在读不了时才生效）
   const good = await listTools({});
   check("配置正常时照旧按用户的设置起（默认 full）", good.length === allTools.length, `${good.length}/${allTools.length}`);
 }
@@ -641,11 +799,13 @@ console.log("\n\x1b[1m热更新（server 端到端）\x1b[0m");
   const after = (await srv.rpc("tools/list")).tools.length;
   check("重拉工具表拿到的是新的（不用重启进程）", after < before, `${before} → ${after}`);
 
+  // 失败关闭：坏配置不能把刚才关掉的工具放回来
   fs.writeFileSync(file, '{"tools": {"prof');
   await new Promise((r) => setTimeout(r, 400));
   const afterBroken = (await srv.rpc("tools/list")).tools.length;
   check("配置写坏之后，保住上一份好的（不回落成全开）", afterBroken === after, `${after} → ${afterBroken}`);
 
+  // 改了配置但可见工具没变时，不该白发通知让客户端空跑
   cfg.saveSync({ tools: { profile: "observe" }, version: 1 }, file);
   const spurious = await srv.waitNotification("notifications/tools/list_changed", 600);
   check("工具集合没变就不发通知", !spurious);
@@ -653,6 +813,12 @@ console.log("\n\x1b[1m热更新（server 端到端）\x1b[0m");
   srv.kill();
   fs.rmSync(dir, { recursive: true, force: true });
 }
+
+// ---------------------------------------------------------------- host 的配置通道
+//
+// 弹窗改配置走的是 扩展 → host → 磁盘 这条路（弹窗没有文件系统，MCP server 只在
+// agent 跑着时在，host 只要扩展连着就在）。这里起**真的 host 进程**，按 native
+// messaging 的长度前缀协议喂帧，验证它读写的就是配置真源、且不过桥。
 
 console.log("\n\x1b[1mhost 的配置读写通道\x1b[0m");
 {
@@ -668,6 +834,7 @@ console.log("\n\x1b[1mhost 的配置读写通道\x1b[0m");
   };
   const child = spawn(process.execPath, [HOST], {
     stdio: ["pipe", "pipe", "ignore"],
+    // 配置目录跟着 socket 走（同 token 的口径）；socket 不存在没关系，配置通道不过桥
     env: { ...process.env, AGENT_IN_CHROME_SOCK: path.join(dir, "s.sock") },
   });
   const replies = [];
@@ -698,16 +865,19 @@ console.log("\n\x1b[1mhost 的配置读写通道\x1b[0m");
   const g1 = await waitReply("g1");
   check("config-get：文件不存在时给默认值", g1?.ok === true && g1.value.tools.profile === "full" && g1.source === "default");
 
+  // 老 popup 还会发旧档位名：必须存得进去（迁移是 note 不是 problem），落盘成新名
   child.stdin.write(frame({ type: "config-set", id: "s1", patch: { tools: { profile: "readonly" } } }));
   const s1 = await waitReply("s1");
   check("config-set：旧档位名写入成功并按新名回读", s1?.ok === true && s1.value.tools.profile === "observe", JSON.stringify(s1));
   check("落盘的就是配置真源（已迁移成 observe）", JSON.parse(fs.readFileSync(file, "utf8")).tools.profile === "observe");
 
+  // 只动递来的键：文件里已有的 disable 列表不能被档位切换抹掉
   cfg.saveSync({ tools: { profile: "observe", disable: ["browser_batch"] } }, file);
   child.stdin.write(frame({ type: "config-set", id: "s2", patch: { tools: { profile: "standard" } } }));
   const s2 = await waitReply("s2");
   check("改档位不抹掉已有的 disable 列表", s2?.ok === true && JSON.stringify(s2.value.tools.disable) === '["browser_batch"]');
 
+  // 原文件损坏时：弹窗改配置是显式动作，以默认值为底重建，且在回执里承认
   fs.writeFileSync(file, "{ 坏的");
   child.stdin.write(frame({ type: "config-get", id: "g2" }));
   const g2 = await waitReply("g2");
@@ -716,6 +886,7 @@ console.log("\n\x1b[1mhost 的配置读写通道\x1b[0m");
   const s3 = await waitReply("s3");
   check("config-set：坏文件以默认值重建并标明 rebuilt", s3?.ok === true && s3.rebuilt === true && s3.value.tools.profile === "full");
 
+  // 无效档位不落盘
   child.stdin.write(frame({ type: "config-set", id: "s4", patch: { tools: { profile: "上帝模式" } } }));
   const s4 = await waitReply("s4");
   check("config-set：无效档位被拒", s4?.ok === false);

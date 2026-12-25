@@ -1,16 +1,47 @@
 // aic-fg —— 「本机侧因果归还前台」的观测/执行 helper（只在 macOS 上存在）。
+//
+// 为什么需要它：页面自开的新页（target=_blank / window.open / 表单 target / 中键 /
+// Cmd 点击）会让 Chrome 把**整个 app** 提到前台。那一行在 Chromium 浏览器进程里写死
+// （BrowserWebContentsDelegate::AddNewContents 无条件 window_action = kShowWindow），
+// 扩展和 CDP 都够不着。唯一还能做的事是：抢走之后当场还回去。
+//
+// ## 这里一个字都不认「Chrome」
+//
+// 判据全是因果，没有 bundle id 名单：
+//   · 武装（arm）时记下**此刻的前台 app**（armBase）——这是「动作发生时用户在哪」；
+//   · 武装期内前台**变成了别的 app**，记一笔「被抢」（stealer + 时刻）；
+//   · 再收到一条 confirm（扩展在 onCreated 里凭因果认领了这一动作引出的新页）
+//     才真的 activate(armBase) 还回去。
+// 于是 Chrome / Chromium / Chrome for Testing / 将来任何浏览器走的都是同一条，
+// 「用户本来就在 Chrome 里」也不用特判：那时 armBase 就是 Chrome，没有别的 app 被
+// 激活，什么都不会发生。
+//
+// ## 失败方向：宁可不还，也不硬拽
+//   · 只武装、没 confirm      → 不还（用户自己点 Dock 切过去的不能被拽走）
+//   · confirm 迟到超过窗口     → 不还
+//   · 武装已过期              → 不还
+//   · armBase 进程已退出       → 不还
+//   · 此刻前台已经不是抢走它的那个 app（用户在这几十毫秒里又自己切了）→ 不还
+//
 // ## 协议（stdin 每行一条命令，stdout 每行一条 JSON 事件）
 //   arm <ttlMs>   武装；ttl 到期自动解除
 //   confirm       结果因到达
 //   disarm        主动解除
 //   ping          → {"t":"pong"}
 // stdin 到 EOF（父进程退出）就自杀，不留孤儿。
+//
+// 已知边界（详见 docs/ARCHITECTURE.md「前台保护」一节）：用户停在**原生全屏
+// Space** 时，activate() 只还 app 焦点，不回滚 Space —— 屏幕上仍然是浏览器那个 Space。
+// 不去修：把 Space 切回来正是项目铁律禁止的「跨 Space 拽用户」，而且要付第二次动画。
 
 import AppKit
 import Foundation
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
+/// 「被抢」到「确认」允许隔多久。真机上新页出生（抢前台）与扩展认领（confirm）
+/// 差的是毫秒级；这个数只是放弃线。放大它会拉长一段误伤窗口：用户自己在武装期里
+/// 点 Dock 切走，紧接着来一条无关的 confirm，就会被判成「我们抢的」。
 let CONFIRM_WINDOW_MS = 600.0
 
 func nowMs() -> Double { Date().timeIntervalSince1970 * 1000 }
@@ -37,6 +68,7 @@ final class Guard: NSObject {
     let t = nowMs()
     guard t <= armUntil, let base = armBase, let app else { return }
     if app.processIdentifier == base.processIdentifier {
+      // 回到武装时那个 app 了（我们还回去的那一下也走这里）：这一笔销掉
       stealer = nil
       stealAt = 0
       return
@@ -50,6 +82,7 @@ final class Guard: NSObject {
     let t = nowMs()
     armUntil = t + ttlMs
     armBase = front
+    // 重新武装 = 新的一次动作，上一笔「被抢」不再作数（它属于上一个动作窗）
     stealer = nil
     stealAt = 0
     emit([("t", "\"armed\""), ("ms", num(t)), ("base", str(armBase?.bundleIdentifier ?? armBase?.localizedName)), ("until", num(armUntil))])
@@ -71,6 +104,7 @@ final class Guard: NSObject {
     if stealAt == 0 { return skip("no-steal") }
     if t - stealAt > CONFIRM_WINDOW_MS { return skip("late") }
     if base.isTerminated { return skip("base-gone") }
+    // 用户在这几十毫秒里又自己切到了第三个 app：那是他的选择，不许拽
     if let f = front, let s = stealer, f.processIdentifier != s.processIdentifier { return skip("moved") }
     let ok = base.activate(options: [])
     emit([
@@ -90,13 +124,14 @@ NSWorkspace.shared.notificationCenter.addObserver(
 var inbuf = ""
 FileHandle.standardInput.readabilityHandler = { fh in
   let d = fh.availableData
-  if d.isEmpty { exit(0) }
+  if d.isEmpty { exit(0) }  // 父进程没了
   inbuf += String(decoding: d, as: UTF8.self)
   while let i = inbuf.firstIndex(of: "\n") {
     let line = String(inbuf[inbuf.startIndex..<i]).trimmingCharacters(in: .whitespaces)
     inbuf = String(inbuf[inbuf.index(after: i)...])
     let parts = line.split(separator: " ").map(String.init)
     guard let cmd = parts.first else { continue }
+    // AppKit 的状态只在主线程上碰
     DispatchQueue.main.async {
       switch cmd {
       case "arm": g.arm(parts.count > 1 ? (Double(parts[1]) ?? 5000) : 5000)

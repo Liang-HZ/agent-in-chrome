@@ -1,4 +1,20 @@
 #!/usr/bin/env node
+// 安装 skill + `--print-config` 的守门测试。不需要浏览器，零跳过。
+//
+// 守的是三件「错了没人会当场发现」的事：
+//
+//   1. **`--print-config` 的 stdout 必须只有配置本身。** 它是给管道和 agent 用的：
+//      多打一行人话，`| jq` 就当场炸；而这条路径是「安装器没收录的客户端」唯一的
+//      事实来源，它一坏，agent 就只能靠猜路径，猜出来的配置写进去只会得到一句
+//      Connection closed。
+//   2. **`--print-config` 一个字节都不写盘。** 它答的是「配置长什么样」，不是
+//      「给我装一遍」。所以连 `install --print-config` 这种误用也必须只打印。
+//      判据是运行时目录的前后快照，不是读代码。
+//   3. **skill 里写的每条命令都真的存在。** skill 是**文档**，而文档漂移不会报错：
+//      旗标改了名，skill 里那条命令就变成了「agent 照着敲、然后失败」。所以
+//      逐条去 bin/agent-in-chrome.mjs 和 scripts/install.mjs 里核对。
+//
+//   node scripts/test-install-skill.mjs
 
 import fs from "node:fs";
 import os from "node:os";
@@ -15,6 +31,19 @@ const BIN = path.join(ROOT, "bin", "agent-in-chrome.mjs");
 const SKILL_DIR = path.join(ROOT, "skills", "install-stagefinch");
 const SKILL = path.join(SKILL_DIR, "SKILL.md");
 const COMMAND = path.join(ROOT, "commands", "install-stagefinch.md");
+/**
+ * 安装器一律跑在**受控 HOME** 上，不许碰跑测机器的真实用户目录。
+ *
+ * 病灶（2026-09-09，发布流水线「空 HOME」那一遍抓到的）：
+ * `--print-config` 报出来的 `nativeHost.manifestPaths` 是按 **HOME 底下实际存在的
+ * Chromium 配置目录**算出来的。作者机器上有 Chrome，那条「至少一个浏览器」的断言
+ * 天天绿；干净克隆（CI runner、公开仓库的第一个使用者）那里一个浏览器配置目录都没有，
+ * 于是它必红——而它想验的是**形状**（键是浏览器名、值是绝对路径），
+ * 不是「这台机器上装了 Chrome」。
+ *
+ * 所以造一个只有一个 Chrome 配置目录的假 HOME：断言从此在任何机器上结果相同，
+ * 而且顺带保证这支测试不会去动用户真实的 `~/.agent-in-chrome`。
+ */
 const FAKE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "aic-skill-home-"));
 fs.mkdirSync(
   process.platform === "darwin"
@@ -40,6 +69,7 @@ const check = (name, cond, extra = "") => {
   }
 };
 
+/** 跑一次安装器，拿到 stdout / stderr / 退出码分开的三份 */
 const runInstaller = (args) =>
   spawnSync(process.execPath, [INSTALLER, ...args], {
     encoding: "utf8",
@@ -49,6 +79,8 @@ const runInstaller = (args) =>
 
 const skillText = fs.readFileSync(SKILL, "utf8");
 const commandText = fs.readFileSync(COMMAND, "utf8");
+
+// ------------------------------------------------------- 1. 三种格式各自可解析
 
 console.log("\n\x1b[1m--print-config：三种格式都得是能直接用的东西\x1b[0m");
 
@@ -68,6 +100,7 @@ if (facts) {
   check("runtimeDir / serverPath 都是绝对路径", path.isAbsolute(facts.runtimeDir || "") && path.isAbsolute(facts.serverPath || ""), `${facts.runtimeDir} / ${facts.serverPath}`);
   check("server 名字就是 stagefinch（配置里那个键）", facts.mcp.name === "stagefinch", facts.mcp.name);
 
+  // 两种启动方式都得给：launcher 版（装完路径稳定）和 npx 版（不依赖安装路径）
   for (const [k, e] of Object.entries({ launcher: facts.mcp.launcher, npx: facts.mcp.npx })) {
     check(
       `mcp.${k} 是 {command,args,env} 三件套且 command 非空`,
@@ -75,6 +108,8 @@ if (facts) {
       JSON.stringify(e)
     );
   }
+    // npx 认的是**包名**（带 scope）；配置里那个键（facts.mcp.name）仍是不带 scope 的 agent-in-chrome，
+  // 上面一条断言盯的就是它。两者不同名是有意的，别把这条改成同一个字符串。
   check(
     "mcp.npx 用的是 package.json 的包名（带 scope），不是配置里那个键",
     `${facts.mcp.npx.command} ${facts.mcp.npx.args.join(" ")}` === `npx -y ${JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).name} serve`,
@@ -99,6 +134,8 @@ if (facts) {
     (a) => typeof a.id !== "string" || typeof a.name !== "string" || typeof a.detected !== "boolean" || typeof a.configPath !== "string" || typeof a.registered !== "boolean"
   );
   check("agents 每一项都是 {id,name,detected,configPath,registered}", !badAgent, JSON.stringify(badAgent));
+  // id 清单必须和安装器真正认得的那份是同一份 —— 这里编一份出来，
+  // `--agents=` 就会收到一个它不认识的 id，而 skill 正是让 agent 照着这份写
   const realIds = buildAgents({ serverPath: facts.serverPath, mcpLauncher: facts.mcp.launcher.command }).map((a) => a.id);
   check(
     "agents 的 id 清单和 buildAgents 完全一致（不是另编的一份）",
@@ -115,6 +152,7 @@ check("toml：退出码 0", tomlRun.status === 0, `status=${tomlRun.status}`);
   check("toml：有 [mcp_servers.stagefinch] 这张表", live.some((l) => l.trim() === "[mcp_servers.stagefinch]"), JSON.stringify(live.slice(0, 3)));
   check("toml：有一行 command =", live.some((l) => /^command\s*=\s*".+"$/.test(l.trim())), JSON.stringify(live));
   check("toml：有一行 args =", live.some((l) => /^args\s*=\s*\[/.test(l.trim())));
+  // 同名表在 TOML 里重复定义是语法错误：npx 那段必须是注释掉的
   check("toml：只有一张活着的同名表（另一种启动方式是注释）", live.filter((l) => l.trim().startsWith("[mcp_servers.")).length === 1);
   check("toml：注释里给了 npx 那条启动方式", tomlRun.stdout.includes("# command = \"npx\""), tomlRun.stdout.slice(-200));
   check("toml：没有非注释的杂音行（每一行不是注释就得是配置）", live.every((l) => /^\[|^\w+\s*=/.test(l.trim())), JSON.stringify(live));
@@ -131,6 +169,8 @@ check(
   JSON.stringify(cliRun.stdout.split("\n").slice(1))
 );
 
+// ---------------------------------------------- 2. stdout 干净，提示全在 stderr
+
 console.log("\n\x1b[1mstdout 归配置，别的都走 stderr\x1b[0m");
 for (const [fmt, r] of [["json", jsonRun], ["toml", tomlRun], ["claude-cli", cliRun]]) {
   check(`${fmt}：提示确实打在 stderr 上（不是没打）`, (r.stderr || "").includes("--print-config"), JSON.stringify((r.stderr || "").slice(0, 120)));
@@ -138,8 +178,13 @@ for (const [fmt, r] of [["json", jsonRun], ["toml", tomlRun], ["claude-cli", cli
   check(`${fmt}：stdout 里没有 ANSI 颜色码（管道里那是垃圾字符）`, !r.stdout.includes("\x1b["));
 }
 
+// ------------------------------------------------------------ 3. 一个字节不写盘
+
 console.log("\n\x1b[1m--print-config 不写任何文件\x1b[0m");
 {
+  // 只扫安装器自己管的那些文件。cli-profile 是 CLI 模式浏览器的 user-data-dir
+  // （见 install.mjs 的 RUNTIME_KEEP_DIRS）：那边可能有别的进程正在跑，把它算进
+  // 快照会让这条测试变成一条随机红。
   const snapshot = (dir) => {
     const out = [];
     const walk = (p, rel) => {
@@ -172,9 +217,11 @@ console.log("\n\x1b[1m--print-config 不写任何文件\x1b[0m");
 
   const exists = fs.existsSync(RUNTIME_DIR);
   const before = exists ? snapshot(RUNTIME_DIR) : "";
+  // 三种格式都跑一遍，外加**误用成 install** 的那一次——那是最该被守住的一种：
+  // 想看配置的人不该收获一次真实安装
   runInstaller(["--check", "--print-config"]);
   runInstaller(["--check", "--print-config=toml"]);
-  const misuse = runInstaller(["--print-config"]);
+  const misuse = runInstaller(["--print-config"]); // 注意：没有 --check，默认模式是 install
   const after = exists ? snapshot(RUNTIME_DIR) : "";
   check("运行时目录里的文件、大小、mtime 全都没变", before === after, `目录=${RUNTIME_DIR}`);
   check(
@@ -191,6 +238,8 @@ console.log("\n\x1b[1m--print-config 不写任何文件\x1b[0m");
   check("并且在 stderr 上说清楚了「什么都没装」", (misuse.stderr || "").includes("什么都没装"), JSON.stringify((misuse.stderr || "").slice(0, 200)));
 }
 
+// --------------------------------------------------------- 4. 旗标解析与错误值
+
 console.log("\n\x1b[1m旗标解析\x1b[0m");
 {
   check("--print-config 不带值 = json", install.parseFlags(["--check", "--print-config"]).printConfig === "json");
@@ -206,8 +255,19 @@ console.log("\n\x1b[1m旗标解析\x1b[0m");
   check("PRINT_FORMATS 就是这三种", JSON.stringify(install.PRINT_FORMATS) === JSON.stringify(["json", "toml", "claude-cli"]));
 }
 
+// ------------------------------------------------- 5. 启动方式的形状不许两处漂移
+
 console.log("\n\x1b[1mlauncher 条目的形状：print-config 与 agents.mjs 是同一份\x1b[0m");
 {
+  // agents.mjs 里 GUI 客户端用的 guiEntry 没有导出，但它写进每一家的 preview 里。
+  // 拿 Trae（纯 GUI 客户端、标准 mcpServers 形状）那份预览反解出来，和
+  // print-config 给的 mcp.launcher 逐字比。两处哪天有人只改了一处，这条会红——
+  // 而真实的失效形态是：agent 照着 print-config 写进一个安装器没收录的 GUI 客户端，
+  // 那家客户端拿不到终端 PATH，报一句 Connection closed。
+  //
+  // buildAgents 的 mcpLauncher 参数是「启动器路径」本身。Windows 上 print-config
+  // 报的条目形状是 {command:"cmd", args:["/c", <bat>]——启动器路径在 args 里，
+  // command 只是外层的 cmd.exe。喂给 buildAgents 的必须是后者，darwin 才是 command。
   const launcherPath =
     process.platform === "win32" ? facts.mcp.launcher.args[facts.mcp.launcher.args.length - 1] : facts.mcp.launcher.command;
   const trae = buildAgents({ serverPath: facts.serverPath, mcpLauncher: launcherPath }).find((a) => a.id === "trae");
@@ -225,11 +285,18 @@ console.log("\n\x1b[1mlauncher 条目的形状：print-config 与 agents.mjs 是
   );
 }
 
+// --------------------------------------------------- 6. skill 里的命令真的存在
+
 console.log("\n\x1b[1m文档漂移：skill 里的每条命令都得存在\x1b[0m");
 {
   const binSrc = fs.readFileSync(BIN, "utf8");
   const installerSrc = fs.readFileSync(INSTALLER, "utf8");
 
+  /**
+   * 从一段 markdown 里抠出所有 `npx <包名> …` 调用，拆成 {sub, flags}。
+   * 包名从 package.json 现读：加 scope 之后如果这里还写死旧名，正则一条都匹配不到，
+   * 而下面那句「至少 4 条」的兜底断言正是防这种「测试静静地什么都没测」。
+   */
   const PKG = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).name;
   const PKG_RE = PKG.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
   const commandsIn = (text) => {
@@ -253,14 +320,22 @@ console.log("\n\x1b[1m文档漂移：skill 里的每条命令都得存在\x1b[0m
   const badFlags = allFlags.filter((f) => !installerSrc.includes(f));
   check(`每个旗标 scripts/install.mjs 里都认得（${allFlags.join(" ")}）`, badFlags.length === 0, badFlags.join(" "));
 
+  // 反向自查：这条断言本身不能是恒真的
   check("上面那条判据不是恒真（编一个不存在的旗标必须落空）", !installerSrc.includes("--totally-not-a-flag="));
 
+  // skill 里写的 agent id 必须是安装器认得的（`--agents=` 里写错的那一家会静默漏装）
   const idsInSkill = [...skillText.matchAll(/--agents=([a-z0-9,-]+)/g)].flatMap((m) => m[1].split(","));
   const knownIds = new Set(buildAgents({ serverPath: facts.serverPath, mcpLauncher: facts.mcp.launcher.command }).map((a) => a.id));
   const badIds = idsInSkill.filter((id) => !knownIds.has(id));
   check("skill 里举例用的 agent id 都是真的", badIds.length === 0, badIds.join("、"));
 }
 
+// -------------------------------- 6b. 面向用户的文档里那些 npx 命令也得存在
+//
+// README / docs 和 skill 一样是**文档**，漂移同样不报错，而它们是 npm / npx 装的用户
+// 唯一的入口说明：装出来的运行时是扁平布局，没有 `scripts/` 这个目录，
+// `node scripts/xxx.mjs` 那种写法在他手上无路可走，只有 bin 的子命令敲得动。
+// 所以这里逐条核对：文档里每一个 `npx <包名> <子命令>` 都得是 bin 认得的。
 console.log("\n\x1b[1m文档漂移：README / docs 里的 npx 子命令都得存在\x1b[0m");
 {
   const binSrc = fs.readFileSync(BIN, "utf8");
@@ -280,6 +355,8 @@ console.log("\n\x1b[1m文档漂移：README / docs 里的 npx 子命令都得存
   check("每个子命令 bin/agent-in-chrome.mjs 里都认得", bad.length === 0, bad.join(" / "));
   check("上面那条判据不是恒真（编一个不存在的子命令必须落空）", !binSrc.includes(`"frobnicate"`));
 
+  // CLI 文档里这两条是 CLI/headless 模式的用户命令，必须两种装法都给得出敲法：
+  // 只写 `node scripts/…` 就等于把 npm 用户挡在门外（那正是这一轮修掉的洞）。
   const cli = fs.readFileSync(path.join(ROOT, "docs", "CLI.md"), "utf8");
   for (const sub of ["borrow-login", "cli-browser"]) {
     check(`docs/CLI.md 给了 ${sub} 的 npx 敲法`, cli.includes(`npx ${PKG} ${sub}`));
@@ -288,9 +365,14 @@ console.log("\n\x1b[1m文档漂移：README / docs 里的 npx 子命令都得存
   }
 }
 
+// -------------------------------------------------------- 7. skill / command 本身
+
 console.log("\n\x1b[1mskill 与 command 的形状\x1b[0m");
 {
+  /** 极简 frontmatter 解析：首行必须是 ---，到下一条 --- 为止，每行 key: value */
   const frontmatter = (text) => {
+    // Windows 的 checkout 是 CRLF：结束那一条 --- 带着 \r 就永远匹配不上，
+    // 整个 frontmatter 被判成不存在。真实客户端的解析器两种行尾都容忍。
     const lines = text.replace(/\r\n/g, "\n").split("\n");
     if (lines[0].trim() !== "---") return null;
     const end = lines.indexOf("---", 1);
@@ -316,16 +398,25 @@ console.log("\n\x1b[1mskill 与 command 的形状\x1b[0m");
   check("command 有 description", (cfm?.description || "").length > 5, String(cfm?.description));
   check("command 指向这个 skill", commandText.includes("install-stagefinch"));
 
+  // 不公开的内部文档路径不许出现在 skill 里（链过去就是死链）。
+  //
+  // 名字故意拆成拼接，避免把本测试文件自己当成引用内部文档的误报命中。
   const PRIVATE_DOCS = ["docs/" + "DESIGN" + ".md", "docs/" + "RUNBOOK" + ".md", "docs/" + "internal/"];
   for (const doc of PRIVATE_DOCS) check(`skill 里没有引用不公开的 ${doc}`, !skillText.includes(doc));
+  // 反向自查：拼错了这三个串，上面的断言就成了恒真的摆设。拿发布闸同样的正则模式
+  // 来验（同样拆开拼，免得这行又成为一条命中）——它认得，才说明拼对了。
   const SCAN_RE = new RegExp("docs\\/internal|(?<![\\w-])(DE" + "SIGN|RUN" + "BOOK)\\.md");
   check("拼出来的就是隐私扫描认的那三个名字", PRIVATE_DOCS.length === 3 && PRIVATE_DOCS.every((d) => SCAN_RE.test(d)), PRIVATE_DOCS.join(" "));
   check("上面那条判据不是恒真（换个无关名字必须落空）", !SCAN_RE.test("docs/CLI.md"));
 
+  // 相对链接必须真的指得到东西（装到 ~/.agent-in-chrome 之后指不到是另一回事，
+  // 这里守的是仓库内不许出现死链）
   const links = [...skillText.matchAll(/\]\((\.\.\/[^)#]+)(?:#[^)]*)?\)/g)].map((m) => m[1]);
   const deadLinks = links.filter((l) => !fs.existsSync(path.resolve(SKILL_DIR, l)));
   check(`skill 里的相对链接都指得到（${links.length} 条）`, deadLinks.length === 0, deadLinks.join("、"));
 }
+
+// ------------------------------------------------ 8. 安装器把这两份也装过去
 
 console.log("\n\x1b[1m安装器登记了这份 skill\x1b[0m");
 {
@@ -337,6 +428,7 @@ console.log("\n\x1b[1m安装器登记了这份 skill\x1b[0m");
   check("skill 资产指的是整个目录", !!skillAsset && fs.statSync(skillAsset.from).isDirectory());
   check("卸载时它有对应的移除路径（不然会留在用户盘上）", !!skillAsset?.removeWith);
 
+  // 真拷一遍，确认落地的形状是对的（同 test-agents 的做法：仓库里文件本来就在，光看源目录测不出安装行为）
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aic-install-skill-"));
   try {
     install.copyAsset(skillAsset.from, path.join(tmp, "install-stagefinch"));
@@ -348,6 +440,8 @@ console.log("\n\x1b[1m安装器登记了这份 skill\x1b[0m");
   }
 }
 
+// ---------------------------------------- 9. registered 这个字段不是恒假/恒真
+
 console.log("\n\x1b[1mregistered 字段真的在读文件\x1b[0m");
 {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aic-reg-"));
@@ -358,6 +452,7 @@ console.log("\n\x1b[1mregistered 字段真的在读文件\x1b[0m");
   fs.writeFileSync(jsonFile, JSON.stringify({ mcpServers: { "some-other": { command: "node" } } }));
   check("换成别人的键 → false（不是恒真）", install.configHasOurEntry(jsonFile) === false);
 
+  // 含而不等的名字是别人的东西，一根汗毛都不能碰（同 agents.mjs 的 findOurEntries）
   fs.writeFileSync(jsonFile, JSON.stringify({ mcpServers: { "my-stagefinch-2": { command: "node" } } }));
   check("JSON 里含而不等的键名不算我们的", install.configHasOurEntry(jsonFile) === false);
 
@@ -369,6 +464,7 @@ console.log("\n\x1b[1mregistered 字段真的在读文件\x1b[0m");
 
   check("文件不存在 → false（不抛）", install.configHasOurEntry(path.join(tmp, "nope.json")) === false);
 
+  // target 是给人看的一句话，不是路径：多 profile 用「、」连、Claude Code 还带一句括号说明
   check(
     "configPathsOf 拆得开多 profile",
     JSON.stringify(install.configPathsOf("/a/x.yml、/b/y.yml")) === JSON.stringify(["/a/x.yml", "/b/y.yml"])
@@ -380,8 +476,14 @@ console.log("\n\x1b[1mregistered 字段真的在读文件\x1b[0m");
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
+// ---------------------------------------- 10. 运行时内容漂移只认字节
+
 console.log("\n\x1b[1m运行时内容漂移：runtimeDrift 只认字节，不认 mtime\x1b[0m");
 {
+  // 造一个假运行时，把三个代码文件拷进去。拷贝动作本身给什么 mtime 都无所谓——
+  // runtimeDrift 比的是内容。这一节钉的是 2026-09-28 那次排查的现场：Windows 的
+  // CopyFileW 拷贝时保留源文件的修改时间，运行时里所有 .mjs 的 mtime 永远等于
+  // 源文件的 mtime，一次全量同步在 mtime 眼里就是「只更新了两个文件的半截部署」。
   fs.mkdirSync(RUNTIME_DIR, { recursive: true });
   const codeManifest = [
     ["host.mjs", path.join(ROOT, "native-host", "host.mjs")],
@@ -391,6 +493,7 @@ console.log("\n\x1b[1m运行时内容漂移：runtimeDrift 只认字节，不认
   for (const [rel, src] of codeManifest) fs.copyFileSync(src, path.join(RUNTIME_DIR, rel));
   check("逐字节一致 → 无漂移", install.runtimeDrift(codeManifest, RUNTIME_DIR).length === 0, JSON.stringify(install.runtimeDrift(codeManifest, RUNTIME_DIR)));
 
+  // 内容不同：追加一个字节。mtime 动没动都不看——判据只有内容
   fs.appendFileSync(path.join(RUNTIME_DIR, "server.mjs"), "\n");
   const drifted = install.runtimeDrift(codeManifest, RUNTIME_DIR);
   check(
@@ -399,10 +502,12 @@ console.log("\n\x1b[1m运行时内容漂移：runtimeDrift 只认字节，不认
     JSON.stringify(drifted)
   );
 
+  // 运行时缺文件 → missing（半截部署的另一种形态）
   fs.rmSync(path.join(RUNTIME_DIR, "token.mjs"));
   const missing = install.runtimeDrift(codeManifest, RUNTIME_DIR);
   check("缺文件 → missing", missing.some((d) => d.rel === "token.mjs" && d.why === "missing"), JSON.stringify(missing));
 
+  // 源文件自己读不到的条目（npx 安装里不随包发的那几个）跳过：不报、不崩
   const withPhantom = [...codeManifest, ["ghost.mjs", path.join(RUNTIME_DIR, "definitely-not-here.mjs")]];
   check(
     "源文件读不到的条目直接跳过",

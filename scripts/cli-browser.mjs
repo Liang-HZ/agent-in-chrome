@@ -20,6 +20,17 @@
 
 import http from "node:http";
 
+// 这个脚本**必须走端口传输**，所以在 import browser-launch 之前先把默认值摆好。
+//
+// 为什么：默认传输是管道（USE_PIPE = !KEEP_BROWSER，见 browser-launch.mjs）。管道模式
+// 下浏览器绑在起它的那个进程上——本脚本一退，Chrome 三秒内自己也退。那样这个脚本的
+// 两个主要用途都不成立：**烘热**（起完就退，浏览器该留给后面的会话）等于白烘，
+// **e2e**（浏览器要在几轮测试之间一直活着）根本跑不起来。而且管道模式下 `info.wsUrl`
+// 是 null，下面的 `Browser.connect(info.wsUrl)` 当场抛错退出，浏览器随 fd 关闭一起没了
+// ——docs/CLI.md 让人裸跑这个脚本，撞上的就是这一条。
+//
+// `??=`：用户自己在环境里指定过就听他的（想看管道模式的行为也是合法需求）。
+// 因为 ESM 的 import 会被提到所有语句之前执行，只能改成动态 import 才排得到这一句前面。
 process.env.AGENT_IN_CHROME_KEEP ??= "1";
 
 const {
@@ -44,7 +55,15 @@ if (has("--status")) {
 }
 
 if (has("--stop")) {
+  // 走优雅退出（CDP Browser.close），不是直接发信号：整组 SIGTERM 会把 Chrome
+  // 「刷 cookie 进 Default/Cookies」那段退出路径打断，实测持久 cookie 会一起没掉
+  // （见 browser-launch.mjs 里 stopBrowserGracefully 的头注释）。收的时机在退出之前，
+  // 所以这里等得起异步。
   const r = await stopBrowserGracefully();
+  // 把 how 报出来：退回信号版意味着这一次没走成刷盘路径，profile 里的持久 cookie
+  // 可能没落下去——这件事必须让人看见，不能藏在一句「已收掉」后面。
+  // 但 expected 那种要分开说：管道传输的浏览器**没有**可连的调试端点，Browser.close
+  // 这条路对它根本不存在，把它报成「没走通」会让人以为出了事、还去疑心 cookie 刷盘。
   const how =
     r.how === "graceful"
       ? "优雅退出"
@@ -55,6 +74,9 @@ if (has("--stop")) {
         : "";
   console.log(`${r.stopped ? `已收掉（${how}）` : r.how === "none" ? "没有在跑的浏览器" : `没收掉（${how}）`}：${PROFILE_DIR}`);
   if (r.fallbackReason) console.log(`  ${r.expected ? "为什么不走优雅退出" : "优雅退出这条路没走通"}：${r.fallbackReason}`);
+  // 没收掉必须是**非零退出码**：--stop 的全部意义是把 profile 腾出来，收不掉的话
+  // 下一次冷启动会输掉 ProcessSingleton 当场死掉（报「浏览器在握手前就退出了」）。
+  // 以前不管收没收掉一律 exit(0)，脚本里串着用的人看不出这一步失败了。
   if (!r.stopped && r.how !== "none") {
     console.log(`  pid=${r.pid} 还活着，SIGTERM/SIGKILL 都没收掉它。它占着 ${PROFILE_DIR}，`);
     console.log("  在它退出之前这个 profile 起不了新浏览器——手动确认那个进程是什么再收。");
@@ -65,6 +87,7 @@ if (has("--stop")) {
 
 const headless = has("--headed") ? false : HEADLESS;
 
+// 先看二进制在不在，缺了就直接把话说清楚，别等起不来再猜
 const { bin, kind, stable } = findBrowser();
 console.log(`浏览器  ${kind}${stable ? "" : "（不是正式版，指纹会差一截）"}\n        ${bin}`);
 
@@ -79,9 +102,15 @@ if (USE_PIPE)
       "        浏览器绑在本进程上，脚本一退它就退——烘热不会留下任何东西，e2e 也接不上。"
   );
 
+// -------------------------------------------------------------------- 自检
+//
+// 判据要落在「页面真的动了」上，不是「命令没报错」——这个项目栽在后者上过两次。
+
+// 两种传输都接得住（管道模式只在用户显式指定时才会走到）
 const br = await Browser.connect(info.pipe ? { pipe: info.pipe } : info.wsUrl);
 const t0 = Date.now();
 const { targetId } = await br.client.send("Target.createTarget", { url: "about:blank" });
+// 等 autoAttach 把它送进 target 表
 for (let i = 0; i < 40 && !br.targets.get(targetId)?.sessionId; i++)
   await new Promise((r) => setTimeout(r, 50));
 const rec = br.targets.get(targetId);
@@ -90,6 +119,9 @@ if (!rec) {
   process.exit(1);
 }
 
+// 起一个一次性的本地站，而不是用 data: URL 或外网。
+// 为什么非要个 http 源：navigator.userAgentData（UA-CH，反爬最爱读的那组高熵值）
+// 只在**安全上下文**里暴露，data: 和 about:blank 都读不到。127.0.0.1 算安全源。
 const srv = http.createServer((_q, s) => {
   s.writeHead(200, { "content-type": "text/html; charset=utf-8" });
   s.end("<title>aic-selfcheck</title><h1 id=h>hello</h1>");
@@ -108,6 +140,7 @@ for (let i = 0; i < 60; i++) {
   if (title.startsWith("aic-selfcheck|hello")) break;
   await new Promise((r) => setTimeout(r, 50));
 }
+// 站点真能读到的那几项，原样报出来——指纹是这个产品的立身之本，不该靠推测
 const fp = (
   await br.send(rec, "Runtime.evaluate", {
     expression: `(async () => JSON.stringify({
@@ -140,6 +173,9 @@ if (String(o.ua).includes("Headless"))
   );
 
 if (title.startsWith("aic-selfcheck|hello")) {
+  // 这个脚本不带旗标跑就是「烘热」：起完浏览器自己退出，浏览器留给后面的会话认领。
+  // 账上必须记一笔 adoptable，否则本进程一退，它在 sweepOrphans 眼里就是孤儿，
+  // 下一个 MCP server 启动时先把它杀了再冷启动——烘热等于白烘。
   markAdoptable();
   console.log(`\n✅ 自检通过（${((Date.now() - t0) / 1000).toFixed(1)}s）：开标签页 → 导航 → 读到了页面里的真实内容`);
   process.exit(0);

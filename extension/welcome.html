@@ -63,6 +63,7 @@
     flex-direction: column;
   }
 
+  /* 右上角轻指引：仅在 Step 1 且未钉上工具栏时浮现，指向 Chrome 真实拼图按钮 */
   .pin-beacon {
     position: fixed;
     top: 14px;
@@ -87,6 +88,7 @@
     50% { transform: translateY(-4px); }
   }
 
+  /* 顶栏：与主卡同宽居中，右上角完全留空给浮标，绝不遮挡语言开关 */
   header {
     width: 100%;
     max-width: 660px;
@@ -121,6 +123,7 @@
   }
   .lang-btn:hover { border-color: var(--brand); color: var(--brand); }
 
+  /* 居中主舞台 */
   main {
     flex: 1;
     width: 100%;
@@ -132,6 +135,7 @@
     justify-content: center;
   }
 
+  /* 极简三步进度条 */
   .stepper {
     display: flex;
     align-items: center;
@@ -180,6 +184,7 @@
   .step-line { width: 22px; height: 1px; background: var(--line-strong); }
   @media (max-width: 540px) { .step-line { width: 10px; } .step-pill { padding: 5px 8px; font-size: 12px; } }
 
+  /* 核心单卡舞台 */
   .stage {
     background: var(--surface);
     border: 1px solid var(--line);
@@ -222,6 +227,7 @@
     margin-bottom: 20px;
   }
 
+  /* Step 1: 浏览器工具栏极简示意图 */
   .chrome-demo {
     border: 1px solid var(--line);
     border-radius: 14px;
@@ -294,6 +300,7 @@
   }
   .pin-chip svg { width: 13px; height: 13px; }
 
+  /* Step 2: 极简分段切换 */
   .seg {
     display: inline-flex;
     padding: 4px;
@@ -401,6 +408,7 @@
     margin-bottom: 22px;
   }
 
+  /* 实时感应状态条 */
   .live-bar {
     display: flex;
     align-items: center;
@@ -430,6 +438,7 @@
     50% { opacity: 0.35; transform: scale(0.82); }
   }
 
+  /* Step 3: 3 张高质感一键试玩指令卡 */
   .prompts { display: flex; flex-direction: column; gap: 9px; margin: 16px 0 14px; }
   .prompt-row {
     display: flex;
@@ -489,6 +498,7 @@
   footer a:hover { color: var(--brand); }
 </style>
 
+<!-- 右上角浮标：指向 Chrome 真实拼图按钮（Step 1 且未固定时显示） -->
 <div class="pin-beacon" id="pinBeacon" hidden>
   <span id="beaconText">点这里固定到工具栏</span>
   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -522,6 +532,7 @@
     </button>
   </nav>
 
+  <!-- STEP 1: 固定到工具栏 -->
   <section class="stage" id="step1">
     <div class="eyebrow" id="s1Eyebrow">STEP 1 OF 3 · 10 秒完成</div>
     <h1 id="s1Title">把 Stagefinch 固定到工具栏</h1>
@@ -565,6 +576,7 @@
     </div>
   </section>
 
+  <!-- STEP 2: 连接本机桥接 -->
   <section class="stage" id="step2" hidden>
     <div class="eyebrow" id="s2Eyebrow">STEP 2 OF 3 · 30 秒完成</div>
     <h1 id="s2Title">连通你本机的 AI 客户端</h1>
@@ -610,6 +622,7 @@
     </div>
   </section>
 
+  <!-- STEP 3: 发出第一条指令 -->
   <section class="stage" id="step3" hidden>
     <div class="eyebrow" id="s3Eyebrow">STEP 3 OF 3 · 开箱即用</div>
     <h1 id="s3Title">已就绪，试试发出第一条指令</h1>

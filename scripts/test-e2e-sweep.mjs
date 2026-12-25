@@ -1,4 +1,15 @@
 #!/usr/bin/env node
+// e2e 残留兜底认领的判据（scripts/e2e-sweep.mjs）。
+//
+// 为什么值得单测：这段代码**决定关掉哪些标签页**，而它只在「上一轮崩了」之后才真的
+// 跑起来——正常绿的时候它一条都挑不出来，等于常年不被执行。判错的两个方向代价不对称：
+//
+//   · 漏收 → 残留多留一轮，下次再收（可接受）
+//   · 误收 → 关掉用户正用着的页面，或者把**并发跑着的另一轮 e2e** 拦腰砍断（不可接受）
+//
+// 所以下面「不该收的」那几组比「该收的」更要紧。
+//
+//   node scripts/test-e2e-sweep.mjs
 
 import { ownerPidOf, liveRegisteredSessions, pickStraySessions, runSweep } from "./e2e-sweep.mjs";
 import { spawnSync } from "node:child_process";
@@ -20,10 +31,13 @@ const check = (name, cond, extra = "") => {
 };
 const section = (s) => console.log(`\n\x1b[1m${s}\x1b[0m`);
 
+/** 只有这几个 pid 算活着 */
 const alive = (set) => (pid) => set.includes(pid);
 const sess = (session, tabIds = [1]) => ({ session, tabIds, tabId: tabIds[0] ?? null, label: "x" });
 const pick = (otherSessions, registry, live) =>
   pickStraySessions({ otherSessions, registry, isAlive: alive(live) }).map((s) => s.session);
+
+// ------------------------------------------------------------ 从 sid 解主人 pid
 
 section("1. ownerPidOf：主人 pid 就写在 sid 尾巴上");
 
@@ -31,9 +45,12 @@ check("带跑次后缀的解得出", ownerPidOf("e2e-A-61578-msfi8af4") === 6157
 check("名字里带横线的也解得出", ownerPidOf("e2e-cdp-shadow-1234-abc0") === 1234, String(ownerPidOf("e2e-cdp-shadow-1234-abc0")));
 check("裸名解不出（旧版遗留）", ownerPidOf("e2e-A") === null);
 check("裸名带横线也解不出", ownerPidOf("e2e-cdp-shadow") === null);
+// 锚定到结尾，不是「在 sid 里随便找一段数字」——否则 e2e-h2-… 这种名字会被误当成 pid
 check("只认结尾，中间的数字段不算", ownerPidOf("e2e-h2-frames") === null, String(ownerPidOf("e2e-h2-frames")));
 check("pid 为 0 不算", ownerPidOf("e2e-A-0-abc") === null);
 check("空值不炸", ownerPidOf(null) === null && ownerPidOf(undefined) === null && ownerPidOf("") === null);
+
+// ------------------------------------------------------------ 登记表里的活跑次
 
 section("2. liveRegisteredSessions：只护主人还活着的行");
 
@@ -46,6 +63,8 @@ check("活着那行的会话都在", protectedNow.has("e2e-A-100-x") && protecte
 check("死了那行的不在（留给回收）", !protectedNow.has("e2e-A-200-y"));
 check("表是坏的也不炸", liveRegisteredSessions(null, alive([100])).size === 0);
 check("行缺字段也不炸", liveRegisteredSessions([{}, { pid: "x" }, { pid: 100 }], alive([100])).size === 0);
+
+// ------------------------------------------------------------ 该收的
 
 section("3. 该收的：主人已经没了");
 
@@ -74,6 +93,8 @@ check("带后缀的 why 里写明是哪个 pid 没了", (() => {
   return /777/.test(s.why);
 })());
 
+// ------------------------------------------------------------ 不该收的（要紧）
+
 section("4. 不该收的：误收的代价远大于漏收");
 
 check("非 e2e- 前缀一概不看——用户自己的会话", JSON.stringify(pick([sess("s61578-msfi8af4"), sess("去哪儿酒店比价")], [], [])) === "[]");
@@ -97,12 +118,12 @@ check(
   JSON.stringify(
     pick(
       [
-        sess("s57432-msemm674", [1]),
-        sess("e2e-A"),
-        sess("e2e-cursor"),
-        sess("e2e-A-555-abc"),
-        sess("e2e-hard-777-abc"),
-        sess("s84989-msesviuo", [2]),
+        sess("s57432-msemm674", [1]), // 用户的对话会话
+        sess("e2e-A"), // 旧版裸名残留 → 收
+        sess("e2e-cursor"), // 同上 → 收
+        sess("e2e-A-555-abc"), // 并发跑着的另一轮 → 留
+        sess("e2e-hard-777-abc"), // 崩掉的跑次 → 收
+        sess("s84989-msesviuo", [2]), // 用户的对话会话
       ],
       [{ pid: 555, runId: "r", sessions: ["e2e-A-555-abc"] }],
       [555]
@@ -110,8 +131,16 @@ check(
   ) === JSON.stringify(["e2e-A", "e2e-cursor", "e2e-hard-777-abc"])
 );
 
+
+// ------------------------------------------------------- 能直接跑的清扫入口
+
+// 为什么这一节值得写：判据（上面五节）判得再准，也得有一只手去收。
+// 在此之前那只手只长在 e2e-browser.mjs 里，也就是**只有下一轮 e2e 开跑时才伸出来**；
+// 崩完不打算马上再跑一轮的现场，残留就一直挂着。下面测的是那只手本身。
+
 section("6. runSweep：真的去收，而且只收该收的");
 
+/** 假 MCP client：记下自己被顶着哪个 sid 起过、收到过哪些调用 */
 function fakeClientFactory({ otherSessions, closedCount = 2, stuck = [], released = 0 }) {
   const seen = [];
   const factory = (sessionId) => {
@@ -136,14 +165,17 @@ function fakeClientFactory({ otherSessions, closedCount = 2, stuck = [], release
 }
 
 const others = [
-  { session: "s61578-msfi8af4", tabIds: [1, 2] },
-  { session: "e2e-A", tabIds: [3] },
-  { session: "e2e-hard-777-abc", tabIds: [4, 5] },
-  { session: "e2e-live-555-abc", tabIds: [6] },
+  { session: "s61578-msfi8af4", tabIds: [1, 2] },       // 用户自己的会话
+  { session: "e2e-A", tabIds: [3] },                     // 旧版裸名 → 收
+  { session: "e2e-hard-777-abc", tabIds: [4, 5] },       // 主人已死 → 收
+  { session: "e2e-live-555-abc", tabIds: [6] },          // 主人还活着 → 留
 ];
 const liveIs = (pid) => pid === 555;
 
 {
+  // close_all 只关「agent 自己开的」，对只有归属、没有「我开的」那一笔的页只解组还人。
+  // e2e 被强杀时刚建出来还没落盘的页就是这形态——真机上掉过一张 /emulate?nometa=1。
+  // 只报 closed 的话汇总会说「收干净了」而屏幕上还留着，正是这个项目最忌讳的那种交代。
   const f = fakeClientFactory({ otherSessions: others, closedCount: 1, released: 1 });
   const lines = [];
   const r = await runSweep({ makeClient: f, registry: [], isAlive: liveIs, log: (m) => lines.push(m) });
@@ -160,6 +192,7 @@ const liveIs = (pid) => pid === 555;
   check("冒充的 sid 一个不多一个不少", JSON.stringify(closedFor) === JSON.stringify(["e2e-A", "e2e-hard-777-abc"]), JSON.stringify(closedFor));
   check("用户的会话从头到尾没被冒充过", !f.seen.some((c) => c.sessionId === "s61578-msfi8af4"));
   check("活着那轮的会话也没被碰", !closedFor.includes("e2e-live-555-abc"));
+  // scope 错一个字就是关掉用户正用着的页——这条是整个文件里代价最高的断言
   check(
     "close_all 一律 scope:\"session\"，绝不 \"all\"",
     f.seen.every((c) => c.calls.every((x) => x.tool !== "browser_close_all" || x.args?.scope === "session"))
@@ -178,6 +211,8 @@ const liveIs = (pid) => pid === 555;
 }
 
 {
+  // 真机上遇到过：debugger attach 卡死的页，close_all 走的 detach 永远回不来。
+  // 一个卡住必须不能连累后面的——2026-08-05 那七个里另外六个正是这么收掉的
   const f = fakeClientFactory({ otherSessions: others, stuck: ["e2e-A"] });
   const lines = [];
   const r = await runSweep({ makeClient: f, registry: [], isAlive: liveIs, log: (m) => lines.push(m) });
@@ -194,6 +229,7 @@ const liveIs = (pid) => pid === 555;
 }
 
 {
+  // 登记表是更强的意图声明：形状认不出主人的手工 sid 也护得住
   const f = fakeClientFactory({ otherSessions: [{ session: "e2e-手动起的名字", tabIds: [9] }] });
   await runSweep({
     makeClient: f,
@@ -206,6 +242,8 @@ const liveIs = (pid) => pid === 555;
 
 section("7. CLI 入口：`node scripts/e2e-sweep.mjs` 真的能跑起来");
 
+// 光有 runSweep 导出不算数——入口挂错（模块主判据写错、argv 解析漏了）时它照样导得出来，
+// 而用户敲的是那条命令。所以这里真的把脚本当程序 spawn 一次，喂一个假的 launcher。
 {
   const HERE = path.dirname(fileURLToPath(import.meta.url));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aic-sweep-cli-"));
@@ -232,6 +270,8 @@ process.stdin.on("data", (c) => {
 });
 `
   );
+  // 启动器夹具按本平台落盘形态给：POSIX 是 sh 脚本，Windows 是真批处理
+  // （e2e-sweep 那边按扩展名认出 .bat 后走 cmd /c，批处理里得是真 cmd 语句）。
   const onRealWin = process.platform === "win32";
   const launcher = path.join(tmp, onRealWin ? "launcher.bat" : "launcher.sh");
   if (onRealWin) {

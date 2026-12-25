@@ -22,6 +22,64 @@
 // · 账本 `<profile>/aic-borrowed-cookies.json`（0600）只记 name/domain/path + 借用时刻，
 //   **不含任何 cookie 值**；`--release` 只碰账本上记过账的那些，别的一律不动。
 // · 落盘的 cookie 明文文件用完即删（正常路径、异常路径、进程退出三处），`--keep-file` 才留。
+//
+// 背景：这个项目有两个模式，共用同一个工具层。扩展模式驱动用户自己开着的真 Chrome
+// （有全部登录态）；CLI/headless 模式自启一个正式版 Chrome + 独立 profile 的隔离实例
+// （干净、没有任何登录态）。两端的工具都现成——`cookies_export` 带 outFile 时明文由
+// MCP 侧直接落成 0600 文件、不进模型上下文，`cookies_import` 自带读回校验——
+// **缺的只是把两端接起来的那条路**。今天要借一次登录态得手动配两份 MCP 注册、自己拼
+// 流程，这个脚本就是那条路。
+//
+// ---------------------------------------------------------------------------
+// 为什么是 CLI 脚本，不是第三个 MCP 工具（这条别推翻）
+//
+// · 加 MCP 工具会让**每个会话**的 tools/list 都变长。整份 tools/list 已经 28KB，
+//   躺在每个会话的系统提示里、每次请求重发。而「借登录态」一个任务最多做一次。
+// · 加第二份 MCP 注册（隔离实例一份）等于工具表翻倍，同样的成本。
+// · agent 在 Claude Code 里有 Bash，照样能自己跑这个脚本；用户也能手跑。
+//   而且脚本是个清晰的审计点——搬运登录态这件事就该有一处看得见的入口。
+//
+// ---------------------------------------------------------------------------
+// 这条路搬得动什么、搬不动什么（都是实测出来的，报告里每次都会重说一遍）
+//
+// · **搬不动放在 localStorage / IndexedDB 里的登录态**（Firebase Auth、MSAL、
+//   Supabase 这类）。症状是「导入成功但仍然未登录」——因为 cookie 确实都种上了，
+//   站点要的那份 token 根本不在 cookie 里。
+// · **会话 cookie（没有 expires）活不过隔离实例这一次运行**。这是 Web 规范的语义，
+//   不是刷盘没做好：它本来就只在内存里。真实站点的登录态里会话 cookie 占比很高，
+//   所以借用的有效期常常就是「这个隔离浏览器的寿命」。想延命只能把它改写成持久
+//   cookie（`--pin-session <小时数>`），那等于替站点延长凭据寿命，所以默认关着。
+// · **持久 cookie（带 expires）能活过重启**，前提是浏览器**优雅退出**
+//   （`Browser.close`）。整组 SIGTERM 会把「刷进 Default/Cookies」那段打断，
+//   实测持久 cookie 会一起没掉——所以本脚本和 `cli-browser.mjs --stop` 都走
+//   `stopBrowserGracefully()`。
+//
+// ---------------------------------------------------------------------------
+// 会增长的东西，各自的清理机制（这个脚本不留任何「只增不减」的东西）
+//
+// 1. **借用账本** `<profile>/aic-borrowed-cookies.json`（0600）。只记
+//    name/domain/path + 借用时刻，**不含任何 cookie 值**。清理有三层：
+//    还掉即删条目；每次能连上浏览器时按「这条 cookie 还在不在」清掉已消失的条目
+//    （和 sw.js 的 pruneLedgers 同一条规矩：账本不许只增不减）；再加一层硬上限兜底
+//    （批次数 / 条目数，超了丢最老的，而且**会打印出来**，不静默）。
+// 2. **落盘的 cookie 文件**（导出那份 + 校验那份，都是 0600）。用完即删，
+//    出错路径和 process.on("exit") 上都删；`--keep-file` 才留，留了会打印路径和告警。
+//    （注意 mcp/server.mjs 的 pruneCookieDir 只清默认目录里符合它命名规律的文件，
+//    我们自己写的这两份不在它的射程内，必须自己负责。）
+// 3. **隔离浏览器进程**。借用成功后**特意留着**（会话 cookie 在它内存里，收了就没了），
+//    并 markAdoptable() 记账——否则下一个进程启动时 sweepOrphans 会把它当孤儿收掉。
+//    借用失败且浏览器是本次冷启动起来的，就地优雅收掉，不留。`--release` / `--status`
+//    绝不把「本来没在跑的浏览器」留下。
+//
+// ---------------------------------------------------------------------------
+// 两端各自 spawn 哪一份 server（两边的约束不一样，别统一）
+//
+// · **扩展侧**要和**桥接主**同版本。那条 socket 一主多从，主几乎总是**装好的运行时**
+//   （agent 客户端的 MCP 注册指向 ~/.agent-in-chrome/agent-in-chrome/）。握手协议是会
+//   变的：0.48 把它换成了质询-应答，用 0.48 的 server 去连 0.47 的主，实测当场
+//   「桥接认证失败」。所以扩展侧默认用装好的那份运行时；没装才回落到本仓库这份。
+// · **CDP 侧**没有别的主可撞（sock 按 profile 派生），约束反过来是「和本进程 import
+//   的 browser-launch 同一份检出」，所以固定用本仓库的 mcp/server.mjs。
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -37,11 +95,18 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SELF = scriptCmd("borrow-login");
 const CLI_BROWSER = scriptCmd("cli-browser");
 
+// ===========================================================================
+// 纯函数区 —— scripts/test-borrow.mjs 直接 import 这一段，不需要浏览器
+// ===========================================================================
+
+/** 账本文件名。跟着 profile 放，和 aic-cli-browser.json 同一个口径：一个 profile 一套状态 */
 export const LEDGER_BASENAME = "aic-borrowed-cookies.json";
 
+/* 账本硬上限：正常路径永远够不着，它兜的是「浏览器长期连不上、按存在性清不掉」那种 */
 export const LEDGER_MAX_BATCHES = 50;
 export const LEDGER_MAX_ENTRIES = 500;
 
+/** 报告结尾那条边界。实测过的真事，每次都要说，不许缩写成「可能有问题」 */
 export const STORAGE_CAVEAT =
   "只搬 cookie **覆盖不了**把 token 放 localStorage / IndexedDB 的站点" +
   "（Firebase Auth、MSAL、Supabase 这类），那种站点的症状是「导入成功但仍然未登录」。";
@@ -52,12 +117,19 @@ export const STORAGE_CAVEAT =
  *
  * @returns 规范化后的域名；不像域名就返回 null（由调用方点名报出来）
  */
+/**
+ * 为什么用 URL 解析而不是自己写正则：它顺手把 IDN 转成 punycode。Chrome 的 cookie
+ * 库里存的是 punycode（`xn--fiq228c.com`），用户敲的却是中文域名——不转的话
+ * 过滤条件一条都匹配不上，而表现是「导出了 0 条」，看起来像没登录。
+ *
+ * @returns 规范化后的域名；不像域名就返回 null（由调用方点名报出来）
+ */
 export function normalizeDomain(raw) {
   let s = String(raw ?? "").trim();
   if (!s) return null;
-  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
-  s = s.split(/[/?#]/)[0];
-  s = s.replace(/^\.+/, "").replace(/\.+$/, "");
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, ""); // 整条 URL 粘进来
+  s = s.split(/[/?#]/)[0]; // 路径 / 查询 / 锚点
+  s = s.replace(/^\.+/, "").replace(/\.+$/, ""); // cookie 域的前导点、FQDN 的尾点
   if (!s) return null;
   let host;
   try {
@@ -65,11 +137,13 @@ export function normalizeDomain(raw) {
   } catch {
     return null;
   }
-  if (!host || host.startsWith("[")) return null;
+  if (!host || host.startsWith("[")) return null; // IPv6 字面量不是我们要的形状
+  // URL 解析器对某些垃圾输入很宽容（会原样收下），所以再卡一道字符集
   if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/.test(host)) return null;
   return host;
 }
 
+/** 一批域名：规范化 + 去重 + 把不合法的挑出来点名 */
 export function normalizeDomains(list) {
   const domains = [];
   const invalid = [];
@@ -185,10 +259,19 @@ export function parseArgs(argv) {
   return out;
 }
 
+/** 账本 / 读回比对共用的键。同名 cookie 在不同 domain+path 上是不同的行 */
 export const cookieKey = (c) => JSON.stringify([c?.name ?? "", c?.domain ?? "", c?.path ?? ""]);
 
+/* 会话 cookie 的判据：CDP 里没有 expires 就是 -1，getCookies 另给一个 session 布尔 */
 export const isSessionCookie = (c) => c?.session === true || c?.expires === undefined || Number(c?.expires) === -1;
 
+/**
+ * 账本行的会话标记。**不能拿 isSessionCookie 去套账本行**：账本只记
+ * name/domain/path/session，没有 expires 字段，而 isSessionCookie 把「没有 expires」
+ * 当会话 cookie——于是持久 cookie 在 --status 里会被报成会话 cookie，
+ * 用户据此以为「重启就没了」而白重借一次。账本上的 session 是导入时从浏览器读回来的
+ * 事实，直接信它。
+ */
 export const ledgerRowIsSession = (c) => c?.session === true;
 
 /*
@@ -244,6 +327,10 @@ export function diffImported(sent, got) {
 
 // 给一条没种上的 cookie 算一句解释：SameSite=None 缺 secure / 已经过期 /
 // 同一注册域 cookie 条数超上限。判据自己算，浏览器不给理由。
+/**
+ * 为什么这条没种上。三种都是 Chrome **返回成功但静默丢弃**的情形（实测），
+ * 所以判据要自己算，不能问浏览器要理由——它不会给。
+ */
 export function whyDropped(c) {
   if (c?.sameSite === "None" && !c?.secure) return "SameSite=None 但没有 secure，浏览器直接丢弃";
   if (c?.expires !== undefined && Number(c.expires) !== -1 && Number(c.expires) * 1000 < Date.now())
@@ -251,6 +338,7 @@ export function whyDropped(c) {
   return "没落地，最可能是同一个注册域 cookie 数超了上限（Chrome 到 180 条就淘汰到 150 条，丢最老的）";
 }
 
+/** 空账本 */
 export const emptyLedger = () => ({ version: 1, batches: [] });
 
 /*
@@ -279,6 +367,7 @@ export function pruneLedger(ledger, liveKeys, { maxBatches = LEDGER_MAX_BATCHES,
   const emptied = batches.filter((b) => !(b.cookies || []).length).map((b) => b.id);
   batches = batches.filter((b) => (b.cookies || []).length);
 
+  // 上限兜底：批次按时间升序，砍最老的
   batches.sort((a, b) => (a.atMs || 0) - (b.atMs || 0));
   const capped = [];
   while (batches.length > maxBatches) capped.push(batches.shift());
@@ -297,6 +386,7 @@ export function selectBatches(ledger, { all = false, domains = [] } = {}) {
     const picked = [];
     const rest = [];
     for (const b of batches) {
+      // 按 cookie 的实际域挑，不按批次声明的域：一次借用可能带回子域上的 cookie
       const hit = (b.cookies || []).filter((c) => domainMatches(c, want));
       const miss = (b.cookies || []).filter((c) => !domainMatches(c, want));
       if (hit.length) picked.push({ ...b, cookies: hit });
@@ -334,6 +424,7 @@ function isPublicSuffixLike(domainKey) {
   return BORROW_PUBLIC_MULTI_SUFFIXES.has(labels.join("."));
 }
 
+/** cookie 的域落在这批域名（含子域或 RFC 6265 祖先域）里吗。和 sw.js 的 cookies_export 同一条口径 */
 export function domainMatches(cookieOrDomain, wantSet) {
   const rawDomain =
     typeof cookieOrDomain === "object" && cookieOrDomain !== null
@@ -356,8 +447,11 @@ export function domainMatches(cookieOrDomain, wantSet) {
   return false;
 }
 
+/** 借用报告。返回行数组，好在测试里逐行断言 */
 export function formatBorrowReport({ domains, sent, diff, importReported, pinned, profileDir, browser, ledgerNote, source = "你的 Chrome" }) {
   const L = [];
+  // 有效期这一段只算**真的种上了的那些**：把没落地的也算进来，等于报了一个用户
+  // 手上根本没有的登录态。session 标记取自隔离实例读回来的那份，不是源头的声明。
   const sessionCount = (diff.matched || []).filter((c) => c.session).length;
   const persistCount = (diff.matched || []).length - sessionCount;
   L.push(`从${source} 导出 ${domains.join("、")} 的 ${sent.length} 条 cookie → ${profileDir}`);
@@ -401,6 +495,10 @@ export function formatBorrowReport({ domains, sent, diff, importReported, pinned
   return L;
 }
 
+// ===========================================================================
+// 以下是要跑起来才有意义的部分
+// ===========================================================================
+
 // 帮助文本里的示例命令**跟着用户的装法拼**（见 mcp/cli-invocation.mjs）：git 检出
 // 给 `node scripts/borrow-login.mjs …`，npm / npx 装的给 `npx …borrow-login …`。
 const HELP = `把指定域的登录态从你自己那个 Chrome 借给隔离实例。
@@ -434,6 +532,7 @@ const warn = (s) => console.log(`  \x1b[33m!\x1b[0m ${s}`);
 const step = (s) => console.log(`\n\x1b[1m${s}\x1b[0m`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** 扩展侧那份 server：见头注释「两端各自 spawn 哪一份」 */
 function bridgeServerCmd() {
   const override = process.env.AGENT_IN_CHROME_BORROW_SERVER;
   if (override) return override.endsWith(".mjs") ? [process.execPath, [override]] : [override, []];
@@ -442,7 +541,17 @@ function bridgeServerCmd() {
   return [process.execPath, [path.join(ROOT, "mcp", "server.mjs")]];
 }
 
+/**
+ * 起一个 MCP 客户端子进程，用 MCP 协议跟它说话。
+ *
+ * stderr 一定要读、而且要留着：server 里被最外层兜底接住的异常**只在 stderr 露面**
+ * ——进程照常活着、调用照常应答，只是答的是「没就绪」。桥接握手失败就是这样一种：
+ * 调用侧只看到 browser_status 一直不通，真正的原因（认证失败 / 版本对不上）只在
+ * stderr 里。不读它就只剩一句语焉不详的超时。
+ */
 function mcpClient(cmd, args, env, label) {
+  // Windows 上 cmd 可能是 mcp-launcher.bat：批处理不能直接 spawn（Node 20.12+ 抛
+  // EINVAL），走 shell:true + 整条命令一个字符串（惯用法同 launcher-spawn.mjs）。
   const p =
     launcherNeedsShell(cmd)
       ? spawn(cmdq(cmd), { stdio: ["pipe", "pipe", "pipe"], env, shell: true, windowsHide: true })
@@ -521,6 +630,7 @@ function mcpClient(cmd, args, env, label) {
   };
 }
 
+/* 落盘的 cookie 文件：登记在这儿，正常路径、异常路径、进程退出三处都会被清 */
 const scratchFiles = new Set();
 let keepScratch = false;
 function dropScratch() {
@@ -534,6 +644,7 @@ function dropScratch() {
 }
 process.on("exit", dropScratch);
 
+/* 借用账本：跟着 profile 放，0600，原子写。**只记 name/domain/path，不记任何值** */
 function ledgerPath(profileDir) {
   return path.join(profileDir, LEDGER_BASENAME);
 }
@@ -548,6 +659,8 @@ function readLedger(profileDir) {
 function writeLedger(profileDir, ledger) {
   const abs = ledgerPath(profileDir);
   fs.mkdirSync(path.dirname(abs), { recursive: true });
+  // 临时文件 + rename，同 writePid 的理由：半截 JSON 会让读者把「有账」读成「没账」，
+  // 而账本的全部价值就在于「还回去时只碰记过账的那些」。
   const tmp = `${abs}.tmp-${process.pid}`;
   const fd = fs.openSync(tmp, "w", 0o600);
   try {
@@ -558,6 +671,14 @@ function writeLedger(profileDir, ledger) {
   fs.renameSync(tmp, abs);
 }
 
+/**
+ * 问隔离实例现在有哪些 cookie（只要 name/domain/path，**不要值**）。
+ *
+ * 走 `browser_cdp` 的 `Storage.getCookies`：那条路默认就把 value 换成打码，
+ * 名字和域原样给——正好是账本核对要的东西，而明文一个字节都不用经手。
+ * `maxChars` 给大，并且**显式检查 truncated**：截断了却当成「这条已经没了」，
+ * 就会把还在的 cookie 从账本上抹掉，从此再也还不掉它。
+ */
 async function liveCookieKeys(cli, tabId) {
   const r = await cli.call("browser_cdp", {
     method: "Storage.getCookies",
@@ -574,6 +695,7 @@ async function liveCookieKeys(cli, tabId) {
   return { keys: new Set(cookies.map(cookieKey)), count: cookies.length };
 }
 
+/** 起（或认领）隔离实例，并把 CDP 侧的 MCP 客户端也拉起来、要到一张标签页 */
 async function openIsolated(launch, { headless, label }) {
   const info = await launch.ensureBrowser({ headless });
   const cli = mcpClient(process.execPath, [path.join(ROOT, "mcp", "server.mjs")], {
@@ -604,6 +726,13 @@ async function openIsolated(launch, { headless, label }) {
   return { info, cli, tabId: tab.tabId };
 }
 
+/**
+ * 收掉隔离侧那个会话：先关掉本次自己开的标签页，再杀 server 进程。
+ *
+ * 必须关：隔离浏览器是**跨多次运行留着的**，每跑一次留一张空白页就是一处只增不减
+ * ——借十次就是十张。`close_all` 默认只收本会话开的页，浏览器启动时那张 about:blank
+ * 压舱页不在其列（Chrome 关掉最后一个窗口会整个退出，那张页不能动）。
+ */
 async function closeIso(iso) {
   if (!iso) return;
   try {
@@ -612,6 +741,17 @@ async function closeIso(iso) {
   iso.cli.kill();
 }
 
+/**
+ * 从源头导出。默认源头是**用户自己那个 Chrome**（扩展模式）；给了 `--from-profile`
+ * 就改从另一个隔离 profile 借（CLI 模式）。
+ *
+ * 为什么留 `--from-profile` 这条路：① 它是真需求——把一个「长期登录着的隔离 profile」
+ * 借给一次性的任务 profile，用户自己那个 Chrome 完全不必参与；② 它让整条搬运链路
+ * **不依赖真 Chrome 就能端到端验证**（两个隔离 profile 一头一尾），而依赖真 Chrome
+ * 的验证在 CI 和别人机器上都跑不了。
+ *
+ * @returns 落盘文件路径 + 导出统计
+ */
 async function exportFrom(domains, outFile, fromProfile) {
   const cdpSource = !!fromProfile;
   const [cmd, args] = cdpSource ? [process.execPath, [path.join(ROOT, "mcp", "server.mjs")]] : bridgeServerCmd();
@@ -619,11 +759,14 @@ async function exportFrom(domains, outFile, fromProfile) {
   console.log(`  用的 server：${cmd}${args.length ? " " + args.join(" ") : ""}`);
   const env = { ...process.env, AGENT_IN_CHROME_SESSION_ID: `borrow-login-src-${process.pid}` };
   if (cdpSource) {
+    // KEEP=1 的理由和目标侧一样：源头浏览器要能被别的进程认领、也要活过本脚本
+    // ——借一次不该把人家的源头实例收掉。
     env.AGENT_IN_CHROME_LAUNCH = "1";
     env.AGENT_IN_CHROME_KEEP = "1";
     env.AGENT_IN_CHROME_PROFILE = path.resolve(fromProfile);
     env.AGENT_IN_CHROME_HEADLESS = env.AGENT_IN_CHROME_HEADLESS ?? "1";
   } else {
+    // 扩展模式：这三个一律不能带过去，带了就变成自启浏览器，导出的是个空 profile
     delete env.AGENT_IN_CHROME_LAUNCH;
     delete env.AGENT_IN_CHROME_PROFILE;
     delete env.AGENT_IN_CHROME_KEEP;
@@ -638,6 +781,14 @@ async function exportFrom(domains, outFile, fromProfile) {
           "多半是工具档位被切到了「观察」档——导出 cookie 属于凭据面，需要在扩展设置里切到「完全」档。"
       );
 
+    // 等源头就绪。扩展模式等的是「Chrome 扩展从 native messaging 那头连进来」；
+    // CLI 模式等的是自启浏览器冷启动完。两边都是同一句 browser_status 通不通，
+    // 所以共用这个轮询，只是等不到时的诊断不一样。
+    //
+    // 桥接是**一主多从**的：主被别的 agent 占着时本进程会自动降级成从会话、调用由主
+    // 代发——所以用户的 agent 正开着也照样借得了，不必让他先退出 agent。
+    // （scripts/verify-live.mjs 里那句「桥接已被占用就没法插一脚」说的是主从落地之前的
+    //  情形，别照抄它的结论。）
     let status = null;
     let lastErr = "";
     const deadline = Date.now() + 45_000;
@@ -657,6 +808,9 @@ async function exportFrom(domains, outFile, fromProfile) {
       if (cdpSource) throw new Error(`源隔离实例起不来（最后一次报的是：${lastErr}）\n\nserver stderr 末尾：\n${cli.stderr.slice(-1200)}`);
       throw bridgeDownError(lastErr, cli.stderr);
     }
+    // 刻意不报「本进程是主还是从」：browser_status 里没有这个字段，猜一个就是编。
+    // （这条通道是一主多从的，主被别的 agent 占着时本进程会自动降级成从、调用由主代发；
+    //   两种情形从调用侧看不出区别，也不需要看出区别。）
     ok(cdpSource ? `源隔离实例就绪（工具层 ${status.version}）` : `扩展已接入（扩展 ${status.version}）`);
 
     const tab = await cli.call("browser_new_tab", { label: "借登录态" });
@@ -667,6 +821,9 @@ async function exportFrom(domains, outFile, fromProfile) {
       ok(`导出 ${res.count} 条（${Object.keys(res.domains || {}).join("、") || "无"}）→ ${res.file}（0600）`);
       return res;
     } catch (e) {
+      // 另一个 agent 正在给 cookies_export 加一道按域授权闸（默认拒绝，授权来自扩展
+      // 弹窗上的一次点击）。撞上它是**正常的**，不是这个脚本的 bug——原样转达，
+      // 别包装、别绕过。
       throw new Error(
         `导出被拒了。扩展那边原样说：\n\n${e.message}\n\n` +
           "如果这是按域授权闸：去点扩展图标，在弹窗里给这些域授权，然后把这条命令重跑一遍。"
@@ -697,6 +854,8 @@ function bridgeDownError(lastErr, stderr) {
   return new Error(`连不上你的 Chrome（最后一次报的是：${lastErr}）。\n\n${hint}\n\nserver stderr 末尾：\n${tail}`);
 }
 
+// --------------------------------------------------------------------- 主流程
+
 async function main(argv) {
   let args;
   try {
@@ -704,6 +863,8 @@ async function main(argv) {
   } catch (e) {
     if (e instanceof UsageError) {
       console.error(`\n${e.message}\n`);
+      // 退出码用 return 交出去，不在这里 process.exit()：立刻退会截断还在管道里的 stdout，
+      // 而且这个函数还有 bin 子命令那个调用方，它退出前要跑 dropScratch 收尾。
       return 2;
     }
     throw e;
@@ -714,6 +875,13 @@ async function main(argv) {
   }
   keepScratch = args.keepFile;
 
+  // PROFILE_DIR / USE_PIPE 都是 browser-launch 在**加载时**从环境读死的常量，
+  // 所以这两个环境变量必须在 import 之前设好，只能用动态 import。
+  //
+  // KEEP=1 不是可选项：它把 CDP 传输从管道换成端口。管道模式的浏览器绑在起它的进程上、
+  // 别的进程连不上（实测），而这条流程里浏览器必须能被我们 spawn 的那个 MCP server
+  // 认领、而且要活过本脚本——会话 cookie 就在它内存里。代价是那个端口没有访问控制
+  // （见 browser-launch.mjs 里 USE_PIPE 那段），这是这条路本来就有的取舍。
   if (args.profile) process.env.AGENT_IN_CHROME_PROFILE = path.resolve(args.profile);
   process.env.AGENT_IN_CHROME_KEEP = "1";
   const launch = await import("../mcp/cdp/browser-launch.mjs");
@@ -739,6 +907,7 @@ async function doStatus(launch, PROFILE) {
     return 0;
   }
 
+  // 只在浏览器已经在跑时核对。**绝不为了查看而起一个浏览器**：--status 是只读的。
   if (st.running) {
     let iso = null;
     try {
@@ -753,6 +922,8 @@ async function doStatus(launch, PROFILE) {
       warn(`没核对成账本：${e.message}`);
     } finally {
       await closeIso(iso);
+      // 极小概率：刚才那一瞬浏览器死了、ensureBrowser 于是冷启动了一个。
+      // --status 是只读的，不能因为看了一眼就改变「浏览器开着没开着」这件事。
       if (iso && !iso.info.adopted) {
         const r = await launch.stopBrowserGracefully();
         warn(`查看时浏览器已不在，冷启动了一个又收掉了（${r.how}，stopped=${r.stopped}）`);
@@ -780,6 +951,8 @@ async function doStatus(launch, PROFILE) {
 async function doBorrow(launch, PROFILE, args, headless) {
   const cookieOut = path.join(
     process.env.AGENT_IN_CHROME_COOKIE_DIR || path.join(os.homedir(), ".agent-in-chrome", "cookies"),
+    // 落在 cookie 目录里是有讲究的：cookies_import 的 inFile 白名单认的就是这个目录
+    // （见 mcp/server.mjs 的 isOurCookieFile），落到别处会被那道闸拒掉。
     `borrow-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}.json`
   );
   const exported = await exportFrom(args.domains, cookieOut, args.fromProfile);
@@ -792,6 +965,8 @@ async function doBorrow(launch, PROFILE, args, headless) {
         "什么都没往隔离实例里写。"
     );
 
+  // 读回自己刚落的那份：明文只在本进程内存和这一个 0600 文件里过一遍，
+  // 用完即删（scratchFiles + process.on("exit")）。
   let sent = JSON.parse(fs.readFileSync(exported.file, "utf8")).cookies || [];
   let pinned = [];
   if (args.pinSessionHours) {
@@ -809,6 +984,8 @@ async function doBorrow(launch, PROFILE, args, headless) {
 
   step(`② 起隔离实例并导入 → ${PROFILE}`);
   const iso = await openIsolated(launch, { headless, label: "借登录态" });
+  // 收尾规矩（照 browser-launch.mjs 里 sweepOrphans / markAdoptable 那套）：
+  // 成功就特意留着并记 adoptable；失败且是本次冷启动起来的，就地优雅收掉，不留孤儿。
   let succeeded = false;
   const coldStarted = !iso.info.adopted;
   process.on("exit", () => {
@@ -822,12 +999,17 @@ async function doBorrow(launch, PROFILE, args, headless) {
     console.log(`  浏览器 pid=${iso.info.pid}（${iso.info.adopted ? "复用" : "新起"}）${iso.info.version || ""}`);
     const importReported = await iso.cli.call("browser_cookies_import", { inFile: exported.file, tabId: iso.tabId });
 
+    // 独立读回：再从隔离实例导一次，逐字比对。
+    // cookies_import 自带的读回校验只按 name+domain+path 认在不在，**不看值**——
+    // 而值错一个字节就是「导入成功但仍然未登录」。所以这里自己再验一遍。
     const verifyFile = `${exported.file}.verify`;
     scratchFiles.add(verifyFile);
     await iso.cli.call("browser_cookies_export", { domains: args.domains, outFile: verifyFile, tabId: iso.tabId });
     const got = JSON.parse(fs.readFileSync(verifyFile, "utf8")).cookies || [];
     const diff = diffImported(sent, got);
 
+    // 记账：只记 name/domain/path（+ 是不是会话 cookie，报告要用），**不记任何值**。
+    // 记的是**确认种上了的那些**——没种上的记进去，还的时候就会去删一个从来不存在的东西。
     const ledgerNote = appendBatch(PROFILE, {
       domains: args.domains,
       cookies: diff.matched.map((c) => ({ name: c.name, domain: c.domain, path: c.path, session: c.session })),
@@ -855,6 +1037,9 @@ async function doBorrow(launch, PROFILE, args, headless) {
   } finally {
     await closeIso(iso);
     if (!succeeded && coldStarted) {
+      // 本次冷启动、又没借成：这个浏览器里没有任何值得保住的东西，就地收掉，
+      // 不给用户留一个 headless 进程（它用的是用户那个 Chrome.app，留着会变成
+      // 「Chrome 打不开了」——见 browser-launch.mjs 的 OWNER_FLAG 注释）。
       const r = await launch.stopBrowserGracefully();
       warn(`借用没成功，本次起的隔离实例已收掉（${r.how}，stopped=${r.stopped}）`);
     }
@@ -862,6 +1047,7 @@ async function doBorrow(launch, PROFILE, args, headless) {
   }
 }
 
+/** 往账本追加一批，顺带做一次存在性清理和上限兜底。返回要打进报告的那句话（或 null） */
 function appendBatch(PROFILE, { domains, cookies, pinnedHours, liveKeys }) {
   const ledger = readLedger(PROFILE);
   ledger.batches.push({
@@ -916,6 +1102,8 @@ async function doRelease(launch, PROFILE, args, headless) {
       warn("--wipe：走 Storage.clearCookies，这个 profile 里**你自己手动登录的站点也会被清掉**。");
       await iso.cli.call("browser_cdp", { method: "Storage.clearCookies", params: {}, tabId: iso.tabId });
     } else {
+      // 逐条删，不用 Storage.clearCookies——那是整个清空，会把用户自己在隔离 profile
+      // 里登的站点一起干掉。账本上没有的一律不碰。
       for (const c of targets)
         await iso.cli.call("browser_cdp", {
           method: "Network.deleteCookies",
@@ -924,6 +1112,7 @@ async function doRelease(launch, PROFILE, args, headless) {
         });
     }
 
+    // 读回校验：删完再问一次「还在不在」。不核实就报「已还」，正是这个项目最忌讳的。
     const live = await liveCookieKeys(iso.cli, iso.tabId);
     const stillThere = targets.filter((c) => live.keys.has(cookieKey(c)));
     const gone = targets.filter((c) => !live.keys.has(cookieKey(c)));
@@ -933,6 +1122,7 @@ async function doRelease(launch, PROFILE, args, headless) {
       for (const c of stillThere) console.log(`   · ${c.name} @ ${c.domain}${c.path}`);
     }
 
+    // 账本：确认消失的条目销掉；没删掉的留着。再按存在性清一次陈账。
     const keptKeys = new Set(stillThere.map(cookieKey));
     const remaining = {
       version: 1,
@@ -946,6 +1136,8 @@ async function doRelease(launch, PROFILE, args, headless) {
   } finally {
     await closeIso(iso);
     if (!wasRunning) {
+      // 归还不该改变「浏览器开着没开着」这件事：本来没在跑就是我们为了删 cookie
+      // 才起的，删完优雅收掉（优雅是为了让删除结果真的刷进 Default/Cookies）。
       const r = await launch.stopBrowserGracefully();
       console.log(`  为归还起的隔离实例已收掉（${r.how}，stopped=${r.stopped}）${r.fallbackReason ? ` —— ${r.fallbackReason}` : ""}`);
     } else {
@@ -975,6 +1167,7 @@ export async function runBorrowLogin(argv) {
   }
 }
 
+// 只有直接被跑起来时才动手；被 test-borrow.mjs / bin import 时只暴露上面那些函数
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   process.exitCode = await runBorrowLogin(process.argv.slice(2));

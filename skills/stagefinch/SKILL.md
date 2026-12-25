@@ -2,6 +2,7 @@
 name: stagefinch
 description: 用 browser_* 工具驱动用户自己的 Chrome(复用其登录态):开页读页、填表点按钮、抓数据、看 console 与网络请求、截图验证前端改动、过点选验证码。任务涉及"我开着的那个页面"、需要已登录身份的站点(内网、OA、邮箱、后台)、或要在真实浏览器里验证本地开发效果时使用。无人值守的批量抓取不用它,用独立浏览器实例。
 ---
+<!-- stagefinch-managed -->
 
 # Stagefinch
 

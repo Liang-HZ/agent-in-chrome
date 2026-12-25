@@ -52,7 +52,11 @@ let agentUp = true;
 /* 把 Chrome 的原始报错翻译成能照着做的下一步 */
 function explainDisconnect(raw) {
   const s = String(raw || "");
+  // 先判 forbidden：它的原文里也含 "specified native messaging host"，
+  // 放在 not-found 之后会被吃掉，两种截然不同的故障就分不开了
   if (/forbidden|not allowed/i.test(s)) {
+    // 必须把实际 ID 打出来：商店版扩展的 ID 由商店分配，和仓库里记的开发版 ID
+    // 不同，撞到这条的人多半没有克隆仓库——不给他实际 ID，他连自救的原料都没有
     const myId = (globalThis.chrome?.runtime?.id) || "(未知)";
     return {
       code: "forbidden",
@@ -66,6 +70,9 @@ function explainDisconnect(raw) {
       code: "not-found",
       raw: s,
       why: "找不到 native host 配置",
+      // 这条是**全新用户最可能撞到的一条**（只装了扩展、还没跑本机安装器）。以前这里写死
+      // `node scripts/install.mjs`——那是维护者的敲法，商店/npx 装的人没有仓库，照着敲
+      // 只会得到 Cannot find module。2026-09-10 用空 HOME + 全新 CfT profile 实测撞到本条。
       fix: "在终端里跑 npx stagefinch@latest install 装上本机组件，或把下面的指令发给你的 AI agent 代劳（git 克隆用户跑 node scripts/install.mjs）。不用重启 Chrome——装完 30 秒内自动重连，点「立即重连」即时生效",
     };
   }
@@ -87,6 +94,9 @@ function send(msg) {
     S.port.postMessage(msg);
     return true;
   } catch (e) {
+    // 这里正是「通道已经断了，只是 onDisconnect 还没送到」。不记一笔的话，弹窗上
+    // lastDisconnect 还停在上一次的原因（或者干脆是 null），用户看到的是「已连接」
+    // 而实际一个字都发不出去（2026-09-02）
     lastDisconnect = explainDisconnect(String(e?.message || e));
     S.port = null;
     return false;
@@ -96,6 +106,14 @@ function send(msg) {
 // 拨号退避。轮询在结构上是必须的（native messaging 永远由扩展发起，外部进程唤不醒 SW）：
 // 连续几轮拨号都没等到一次 call 就把周期拉长（30s → 60s → 120s 封顶），一有 call 立刻复位。
 // 弹窗上的「重连」按钮永远是即时兜底。
+/**
+ * 拨号退避。轮询在结构上是必须的（native messaging 永远由扩展发起，外部进程无法
+ * 唤醒 SW），但没有 agent 时每 30 秒 fork 一个 host 进程纯属浪费——实测空闲时段
+ * host 以 30~60s 一次的节奏反复启动，日志里紧跟着「丢弃（agent 未连接）」。
+ * 所以：连续几轮拨号都没等到一次 call，就把周期拉长（30s → 60s → 120s 封顶）；
+ * 一有 call 进来立刻复位。封顶刻意不超过 2 分钟——首装用户等太久会以为坏了，
+ * popup 的「重连」按钮永远是即时兜底。档位存 storage.session，SW 被回收后还在。
+ */
 const DIAL_PERIODS_MIN = [0.5, 1, 2];
 const DIAL_TIER_KEY = "aic-dial-tier";
 let dialTier = 0;
@@ -134,17 +152,31 @@ function connect() {
     return;
   }
   sawCallSinceConnect = false;
+  // 新拉起的 host 会在自己连上/连不上 socket 时立刻推一帧过来把它盖掉；
+  // 老 host 不推，就一直是 true（见 agentUp 的注释）
   agentUp = true;
   S.port.onMessage.addListener(onHostMessage);
   S.port.onDisconnect.addListener(() => {
+    // 必须读一次 lastError，否则 Chrome 只在控制台丢一句 Unchecked runtime.lastError，
+    // 而用户在弹窗里只看得到"未连接"，无从判断断在哪一环
     const raw = chrome.runtime.lastError?.message || "";
     lastDisconnect = explainDisconnect(raw);
     S.port = null;
+    // host 断开 ≠ agent 没了：SW 被回收也走到这里，短暂且频繁。以前在这里立即
+    // detachAll，一次抖动就把黄条闪给用户、把 console/network 环形缓冲一起清掉
+    // ——任务中途 browser_network 突然返回空，模型分不清「没有请求」和「缓冲没了」。
+    // 现在延迟 2 分钟（alarm，扛得住 SW 回收），期间有 call 进来就取消；
+    // 真没人了才把调试器还给用户。
     if (!sawCallSinceConnect) bumpDialTier();
     chrome.alarms.create("aic-late-detach", { delayInMinutes: 2 });
   });
   lastDisconnect = null;
 // bootedAt 是**这个 SW 实例**起来的时刻（= 磁盘上这份代码被读进来的时刻），browser_status 报它。
+  // bootedAt 是**这个 SW 实例**起来的时刻，不是扩展装上的时刻。解压加载的扩展改了
+  // 文件不会自动生效：Chrome 只在 SW 重启时才重读磁盘，而 host 每 20s 一次 ping 能把
+  // 一个 SW 顶着活一整天（日志里实测跨过 24 小时）。于是「代码改了、跑的还是上一版」
+  // 是这个项目最贵的一类假象——上一次它让一个刚做完的功能看起来完全失效。
+  // 报出来，让 browser_status 能一眼看出「这份工具层是什么时候加载的」。
   send({ type: "hello", role: "extension", version: VERSION, bootedAt: SW_BOOTED_AT });
 }
 
@@ -170,6 +202,7 @@ function hostConfig(msg) {
   });
 }
 
+
 async function onHostMessage(msg) {
   if (!msg || typeof msg !== "object") return;
   if (msg.type === "ping") {
@@ -177,6 +210,7 @@ async function onHostMessage(msg) {
     return;
   }
   if (msg.type === "agent-link") {
+    // host 报「到 agent 的 socket 通了 / 断了」。只影响弹窗显示，不碰任何状态
     agentUp = msg.up !== false;
     return;
   }
@@ -196,6 +230,8 @@ async function onHostMessage(msg) {
     return;
   }
   if (msg.type === "agent-update") {
+    // 会话名往往在第一次调用之后才生成；对话闲下来就再没有帧能把它带过来，
+    // 所以 server 在标题出现/变化时主动推这一帧。除了记身份什么都不做
     try {
       await ensureRestored();
       noteAgent(String(msg.session || ""), msg.agent);
@@ -214,6 +250,7 @@ async function onHostMessage(msg) {
   }
   if (msg.type !== "call") return;
 
+  // agent 真的在：退避复位、别再把调试器还回去
   sawCallSinceConnect = true;
   resetDialTier();
   try {
@@ -229,13 +266,21 @@ async function onHostMessage(msg) {
     send({ id: msg.id, type: "result", ok: false, error: `未知工具: ${msg.tool}` });
     return;
   }
+  // 在 try 外面认这个 sid：catch 里也要用它（失败出口要报焦点损失，见下）
   const sidStr = String(msg.session || "default");
   const callId = String(msg.id);
   const callCtx = { id: callId, cancelled: () => cancelledCalls.has(callId) };
   try {
+    // SW 可能是刚被唤醒的，先把状态从 storage 捞回来再干活。
+    // 光标开关同理：SW 一被回收 cursorOn 就回到默认值 true，用户关掉的设置会自己活过来
     await Promise.all([ensureRestored(), ensureCursorPref()]);
+    // 记在 handler 之前：这一帧可能正是建会话的那一帧（new_tab），晚一步记，
+    // 卡片第一次出现时就还没有名字
     noteAgent(sidStr, msg.agent);
+    // 这个 sid 我们没有会话，但它可能只是**扩展重载**把会话表清空了，组还开着——
+    // 先去账本上认一次，认回来了这次调用就还在原来那个组里干活（见 reclaimForSid）
     if (!sessions.has(sidStr)) await reclaimForSid(sidStr).catch(() => {});
+    // 休眠的会话又有调用进来 = server 被重新拉起了，取消休眠标记
     const dormantS = sessions.get(sidStr);
     if (dormantS && dormantS.dormantAt) {
       delete dormantS.dormantAt;
@@ -245,6 +290,8 @@ async function onHostMessage(msg) {
     // 第三个参数是本次调用的可取消上下文（见 noteCancelled）：长等待的工具在自己的
     // 轮询循环里查它，别的工具原样忽略——加参数不改变任何既有工具的行为
     let data = await handler(msg.args || {}, sidStr, callCtx);
+    // 干过活就把认回窗口往后推（节流见 groupLedgerTouch）：长任务的组不该因为
+    // 「建组那一刻已经是半小时前」而在扩展重载时被解散掉
     await groupLedgerTouch(sessions.get(sidStr)?.groupId ?? null, sidStr).catch(() => {});
     // 自动处理过的弹窗（confirm 被取消、beforeunload 被接受……）在这里如实报出。
     // 挂在调用出口而不是各工具里：哪个工具触发的弹窗都逃不出这一道，不用去数调用点
@@ -272,7 +319,14 @@ async function onHostMessage(msg) {
       send({ id: msg.id, type: "result", ok: true, data, page: envelopePageFor(sidStr, msg.args, data) });
     }
   } catch (e) {
+    // 失败路径也要落盘：抛出去之前改过的状态（比如 ensureInteractive 把会话标成
+    // 「需要你介入」）不落盘的话，SW 一被回收就没了，用户永远等不到那个提示
     await persist();
+    // **失败也是一个出口。** 上面三个收集器挂的是 data 上的字段，而这里只有一个字符串，
+    // 于是 2026-09-04 真机撞到这一幕：恢复三级全败、工具抛「挂不上调试器…都不成」，
+    // 而恢复第 ① 级早已把密码框 blur 掉了（页面自己的账为证），报错里一个字都没提，
+    // 紧接着的那次调用也没提。所以把同一份说明的精简版接在报错末尾（见
+    // focusLossErrorSuffix），并在这里消费掉——报过就不留到下一次。
     let text = String((e && e.message) || e);
     try {
       text += focusLossErrorSuffix(sidStr);
@@ -298,6 +352,7 @@ chrome.alarms.onAlarm.addListener((a) => {
   // 必须用 alarm 而不能 setTimeout：MV3 的 SW 随时被回收，宽限期比 SW 的命长得多
   if (a.name === DORMANT_SWEEP_ALARM) sweepDormant().catch(() => {});
   if (a.name === ORPHAN_SWEEP_ALARM) sweepOrphanGroups().catch(() => {});
+  // 延迟 detach 到点：期间没有任何 call（清 alarm 的那条路没走到）才把调试器还给用户
   if (a.name === "aic-late-detach" && !sawCallSinceConnect) detachAll();
 });
 // 周期孤儿清扫必须常驻：冷启动家务（housekeeping）只在 SW 冷启动跑一次，而 native
@@ -305,6 +360,11 @@ chrome.alarms.onAlarm.addListener((a) => {
 // 出现并一直挂着。alarm 周期到点，孤儿最多活一个周期。
 chrome.alarms.create(ORPHAN_SWEEP_ALARM, { periodInMinutes: 10, delayInMinutes: 10 });
 
+
+// SW 一起来就把家务踢起来，不等谁来调用：遗留组要是等到「下一次有人用 agent」才清，
+// 用户可能先关了窗口——那一下就是永久的保存组，再也够不着（见 dissolveOrphanGroups）
+// SW 一起来就把家务踢起来，不等谁来调用：遗留组要是等到「下一次有人用 agent」才清，
+// 用户可能先关了窗口——那一下就是永久的保存组，再也够不着（见 dissolveOrphanGroups）
 ensureRestored();
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener((details) => {
@@ -320,6 +380,7 @@ chrome.runtime.onInstalled.addListener((details) => {
 });
 connect();
 
+
 // popup 用：查状态 / 手动重连 / 手动放开标签页 / 手动重载扩展
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   // 纵深防御：只认本扩展自己页面发来的消息。当前 manifest 没有 externally_connectable，
@@ -329,6 +390,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   // 那扇门被顺带打开的那一行。（同源消息 sender.id === runtime.id；缺 id 的一律不认。）
   if (_sender && _sender.id !== chrome.runtime.id) return;
   if (msg?.type === "popup-status") {
+    // 会话是多份的、每个会话又可能同时占着好几个标签页，弹窗要一条条列出来
     ensureRestored()
       // 等家务跑完再算孤儿：能自动解散的这时已经解散了，剩下的才是真需要用户处置的
       .then(() => housekeeping())
@@ -345,6 +407,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
           lastDisconnect,
           attached: [...attached],
           orphans,
+          // 专属窗口的去向。全屏时它是收在 Dock 里出生的，弹窗得给用户一条**他自己
+          // 点**的路过去看——自动把它拿出来是不行的，那正是拽走用户的那个动作
           agentWindow: S.agentWindowId == null ? null : { id: S.agentWindowId },
           sessions: [...sessions.entries()].flatMap(([k, v]) =>
             tabsOf(v).map((t) => ({
@@ -352,16 +416,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
               label: v.label,
               state: v.state || DEFAULT_STATE,
               dormant: !!v.dormantAt,
+              // 谁在开这一组、开在哪、这段对话叫什么。多客户端并用时，光看颜色和
+              // 任务名分不出谁是谁；同一个客户端开好几个会话时，光看品牌也分不出
               agent: agentLabel(v.agent),
               agentVersion: v.agent?.version || null,
               agentSurface: v.agent?.surface || null,
               agentWorkspace: v.agent?.workspace || null,
               agentWorkspaceKind: v.agent?.workspaceKind || null,
               agentSession: v.agent?.session || null,
+              // 现在正在驱动这个会话的子任务（页级的归属在每一行的 openedBy 上，
+              // 由 ...t 一并带过去）。两者都要：卡头回答「这会儿是谁在动」，
+              // 页上那一份回答「这页当初是谁开的」
               agentTask: v.agent?.task || null,
               agentTaskType: v.agent?.taskType || null,
+              // 客户端自报的原文：只进 tooltip，用来回答「怎么显示成这样」
               agentReported: v.agent?.title || v.agent?.name || null,
+              // 弹窗卡片的色点要跟标签条上那个胶囊的颜色对得上——包括状态抢色的时候
+              // （失败=红、需要你=琥珀、休眠=灰），两处显示的是同一个东西
               color: groupColor(v),
+              // 用户手动接管中：弹窗要在这一行上给出「交给AI接管」的出口
               held: humanHold.has(t.tabId),
               ...t,
             }))
@@ -374,6 +447,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     ensureRestored()
       .then(async () => {
         const tabs = (await chrome.tabs.query({}).catch(() => [])).filter((t) => t.groupId === gid);
+        // 并发断开，理由同 close_all：这也是一条清理路径，一张坏页不能拖住其余的
         await Promise.all(tabs.map((t) => detach(t.id)));
         if (msg.type === "popup-close-group") {
           try {
@@ -405,7 +479,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       } catch {}
       S.port = null;
     }
-    resetDialTier();
+    resetDialTier(); // 用户手动重连 = 期待立即恢复，退避从头来
     connect();
     reply({ connected: !!S.port && agentUp });
   } else if (msg?.type === "popup-release") {
@@ -418,15 +492,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
         for (const [sid, s] of [...sessions.entries()]) {
           for (const t of tabsOf(s)) {
             await releaseTab(sid, t.tabId).catch(() => {});
-            ourTabs.delete(t.tabId);
+            ourTabs.delete(t.tabId); // 放开 = 这页从此归用户，不再算「我们开的」
           }
           if (s.groupId != null) groupLedgerDrop(s.groupId);
         }
-        detachAll();
+        detachAll(); // 会话表之外还挂着调试器的（被外力接管过的页）一并断开
         sessions.clear();
         tabOwner.clear();
         humanHold.clear();
-        agentBySid.clear();
+        agentBySid.clear(); // 身份表和会话同生共死（同 sweepDormant）
         await persist();
         reply({ ok: true });
       })
@@ -440,7 +514,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
         let count = 0;
         for (const raw of Array.isArray(msg.tabIds) ? msg.tabIds : []) {
           const tabId = Number(raw);
-          if (!tabOwner.has(tabId)) continue;
+          if (!tabOwner.has(tabId)) continue; // 没被会话持有的页无所谓接管，跳过不报错
           if (hold) {
             if (humanHold.has(tabId)) continue;
             humanHold.add(tabId);
@@ -493,6 +567,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       if (typeof msg.on === "boolean") await prefSet("sepWin", msg.on);
       const sepWin = !!(await prefGet("sepWin"));
       reply({ on: sepWin });
+      // 开关一打开就把窗口建出来，别等到第一次开页。开页那一刻用户在干什么由不得
+      // 我们（很可能正全屏），而按开关这一刻他人就在弹窗前——这是全场最适合建窗的
+      // 时机。建完之后有锚点页保着，此后 agent 开页全是静默的。
       if (sepWin) await ensureRestored().then(ensureAgentWindow).catch(() => {});
     })().catch(() => reply({ on: false }));
   } else if (msg?.type === "popup-cookie-gate") {
@@ -518,7 +595,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
           const { asks } = await cookieGateStore();
           const covered = [...asks.keys()].filter((k) => cookieGrantCovers(d, k));
           await chrome.storage.local.remove(covered.map((k) => COOKIE_ASK_PREFIX + k)).catch(() => {});
-          await pruneCookieGate();
+          await pruneCookieGate(); // 写完压一次上限，两张名单都不许只增不减
         } else if (msg.action === "deny") {
           await chrome.storage.local.remove(COOKIE_ASK_PREFIX + cookieDomainKey(msg.domain)).catch(() => {});
         } else if (msg.action === "revoke") {
@@ -550,3 +627,4 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   }
   return true;
 });
+

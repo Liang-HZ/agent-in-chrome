@@ -1,5 +1,15 @@
 #!/usr/bin/env node
 // 编译 aic-fg（前台归还 helper）。只在 macOS 上有意义。
+//
+// **为什么是「装机时现编」而不是「随包发预编译二进制」**（决定与依据）：
+//   · 随包发要么单 arch（Intel Mac 上直接不能跑），要么 universal（两份产物进 tarball）；
+//     两种都要 ad-hoc 签名 + 校验和，还要在 CI 上维护交叉编译。
+//   · 更重要的是形态：npm 包里躺一个可执行二进制，用户装完直接跑，审计不了。
+//     源码只有 150 行，跟着包发、装机时在本机编译，用户 `cat` 一眼就能看完。
+//   · 没有 swiftc（没装 Xcode CLT）的机器上不报错：整套自动退到纯 Node 兜底路径
+//     （lsappinfo 采样 + `open -b`，实测 88~98ms 往返），见 mcp/foreground-guard.mjs。
+// 于是「有 swiftc」和「没 swiftc」两条路都能跑，测试两条都覆盖。
+//
 // 用法：node native-host/mac-foreground/build.mjs [输出目录]
 // 退出码永远是 0：编不出来是降级，不是失败。
 
@@ -25,6 +35,7 @@ export function buildForegroundHelper(outDir = HERE, { run = spawnSync } = {}) {
   fs.mkdirSync(outDir, { recursive: true });
   const out = path.join(outDir, HELPER_NAME);
   const tmp = `${out}.incoming-${process.pid}`;
+  // -O：这段代码的成本全在「抢前台之后多快 activate 回去」，不差这点编译时间
   const r = run("swiftc", ["-O", "-o", tmp, SOURCE], { encoding: "utf8" });
   if (r.status !== 0) {
     try {
@@ -33,7 +44,7 @@ export function buildForegroundHelper(outDir = HERE, { run = spawnSync } = {}) {
     return { ok: false, why: `swiftc 失败：${String(r.stderr || r.stdout || "").trim().slice(0, 400)}` };
   }
   fs.chmodSync(tmp, 0o755);
-  fs.renameSync(tmp, out);
+  fs.renameSync(tmp, out); // 原子替换：可能正有一个 server 在跑着旧的那个 inode
   return { ok: true, out };
 }
 

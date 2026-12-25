@@ -10,6 +10,68 @@ import { cdp } from "./cdp-core.js";
 // 非阻塞：当场拒绝（说清哪些域没授权、去哪点、点完原样重试）并记一笔待授权，用户在弹窗
 // 「偏好 → 凭据借出」里点「允许」之后，agent 原样重跑即通过。
 // 名单存 storage.local（在扩展手边，扛得住 SW 回收与扩展重载）；**读不到时一律按拒绝处理**。
+//
+// 堵的是这么一条闭合链：页面正文里的提示词注入 → agent 调
+// `browser_cookies_export({domains:[…], outFile})` → 用户的完整登录态明文落到磁盘 →
+// agent 手上有 Bash，`cat` 一下就外泄了。整条链上**没有任何一处要用户点一下**：
+// cookies_export 登记在 full 档（mcp/tool-tiers.mjs），而 full 就是默认档位
+// （mcp/config.mjs 的 DEFAULTS）。2026-08-19 在本机实测确认过：默认配置下一次调用
+// 就拿到 15 条 github.com cookie 的明文（含 httpOnly 的 user_session / _gh_sess），
+// 零确认，文件躺在磁盘上。
+//
+// 顺带一提，磁盘那份是**长期驻留**的：MCP 侧的 pruneCookieDir 只清默认目录里符合
+// 命名规律的那些，agent 用 outFile 指到任意路径写下的凭据文件永远没人清。
+// 「导出一次 = 一份登录态永久躺在盘上」，这是这道闸值得做的另一个理由。
+//
+// 所以闸的形状是：**默认拒绝，按域授权，授权只能来自扩展弹窗上的一次真实点击。**
+//
+// ## 挂在 `reveal` 上，不挂在工具名上
+//
+// 这个项目吃过「安全闸按工具名挂」的亏——闸挂在名字上，`browser_cdp`（可以直接调
+// `Storage.getCookies`）和 `browser_batch`（占位符在闸之后才代入）两条路都绕得开。
+// cookies_export 内部真正的单一咽喉是 `reveal`：`revealSecrets`（真值进模型上下文）
+// 和 `_internalReveal`（真值进磁盘文件，MCP 侧落盘用的内部标志）两条路都必须先算出
+// 它，闸站在那一点上就没有第三条路可走。
+//
+// **打码返回（reveal 为假）不拦。** 那条路给的是「有哪些域、各几条、值多长」，不是
+// 凭据本身；拦了会把「看看这个域有几个 cookie」这种无害用法一起废掉。
+//
+// 但要说清这条路**经 MCP 走不到**（2026-09-06 核实）：`mcp/server.mjs` 的
+// cookies_export.prepare 恒发 `_internalReveal: true`——不带 outFile 时它也要把明文
+// 落一份 0600 文件（saveCookies），明文进不进上下文由 server 定夺，不由扩展定夺。
+// 所以经 MCP 调用的 cookies_export **无论带不带 revealSecrets 都过闸**（实测：未授权
+// 时打码版同样被拒）。上面那句「不拦」描述的分支，只有**绕过 MCP 的裸 socket 客户端**
+// 走得到。行为本身是对的（更严），写在这里是免得下一个读代码的人以为有一条不设防的
+// 打码路，照着它去推「未授权也能拿到域名清单」。
+//
+// ## 非阻塞：当场拒绝 + 记待授权 + 让它重试
+//
+// 不做「await 用户点击」式的阻塞审批，理由是硬的：MV3 的 service worker **空闲约
+// 30 秒就被回收**，回收时内存态全丢，那个 await 的 Promise 永远不会 settle；MCP 那头
+// 还压着 60 秒的调用超时。两头一夹，阻塞式审批在这个架构里根本活不下来。所以只有
+// 这一种稳的形状：
+//
+//   立刻抛错（说清哪些域没授权、去哪点、点完原样重试）
+//     → 同时把这次请求记成待授权（storage.local，扛得住 SW 回收和扩展重载）
+//     → 用户在弹窗「偏好 → 凭据借出」里点「允许」
+//     → agent 原样重跑，通过
+//
+// ## 名单存 storage.local，不存 config.json
+//
+// 闸是在**扩展里**执行的。把判据放到要经 native host 往返才读得到的地方
+// （config.json 的真源在 ~/.agent-in-chrome/，扩展只能通过 host 去问），host 一断
+// 这道闸就**失败开放**——凭据闸失败开放是不可接受的。storage.local 就在扩展手边、
+// 扛得住 SW 回收与扩展重载；**读不到时一律按拒绝处理（失败关闭）**。
+//
+// ## 三张表都不许只增不减
+//
+// 和账本同一条规矩（见 pruneLedgers）。三张表各有 TTL 和条数上限，清理挂在 SW 冷启动
+// 的家务里（housekeeping → pruneCookieGate），写入待授权之后也顺手压一次上限——
+// 不然同一个 SW 生命周期内被拒一千次就攒一千条。
+//
+// **清理只动存储，不参与判定**：判定那侧自己算过期（见 cookieGateStore），所以
+// 「清理没跑」的后果只是多占几个 key，绝不会让一条过期的授权重新生效。反过来说，
+// 判定永远是「不在**有效**授权名单里就拒绝」，这条不许因为清理逻辑而松动。
 
 /* 长期授权：用户在弹窗里点过「允许」的域。值 `{t: 授权时刻}` */
 const COOKIE_GRANT_PREFIX = "aic-cookie-grant-";
@@ -187,7 +249,7 @@ async function pruneCookieGate(snap) {
       else live.push([k, t]);
     }
     if (live.length > max) {
-      live.sort((a, b) => b[1] - a[1]);
+      live.sort((a, b) => b[1] - a[1]); // 新的在前，砍掉尾巴上最旧的那些
       for (const [k] of live.slice(max)) dead.push(k);
     }
   }
@@ -199,12 +261,28 @@ async function pruneCookieGate(snap) {
 // 判据：`chrome.runtime.id === "aic-cli"`，shim 里写死的哨兵值。
 // **判据的失败方向是「认不出就当真扩展 = 拒绝」**——绝不用「不像扩展 id 就当 CLI」那种否定式
 // 判据：runtime.id 一取不到就会静默放行，凭据闸上不能有这种失败方向。
+/**
+ * CLI/headless 模式（工具层跑在 mcp/cdp/chrome-shim.mjs 顶替的 chrome.* 上）**放行**。
+ *
+ * 两条理由，都不是「保守起见」：
+ *   ① **那个模式下根本没有弹窗可点。** chrome.action 在 shim 里是一组空实现，
+ *      headless 里也没有工具栏。挂上闸就等于永久拒绝，headless / CI 自动化全废。
+ *   ② **那个 profile 是 agent 自己的隔离 profile**，不是用户的主浏览器。里面的登录态
+ *      本来就是从别处借来种进去的（cookies_import 那条路），不是用户此刻的登录态。
+ *
+ * 判据：`chrome.runtime.id === "aic-cli"`——shim 里写死的哨兵值（chrome-shim.mjs 的
+ * runtime.id）。选它是因为**失败方向对**：真扩展的 id 永远是 32 个 a–p 的字母，
+ * 不可能等于这个值；而万一 shim 那边把 id 改了，这里认不出来就落到「当成真扩展」=
+ * 拒绝 = CI 当场变红，是响的失败。反过来用「不像扩展 id 就当 CLI」那种否定式判据，
+ * 一旦 runtime.id 取不到就会静默放行——凭据闸上不能有这种失败方向。
+ * test-sw 里有一条断言盯着 chrome-shim.mjs 还写着这个值。
+ */
 const CLI_SHIM_RUNTIME_ID = "aic-cli";
 function isCliShimRuntime() {
   try {
     return chrome.runtime.id === CLI_SHIM_RUNTIME_ID;
   } catch {
-    return false;
+    return false; // 取不到 id 就当真扩展 —— 失败关闭
   }
 }
 
@@ -219,6 +297,8 @@ function isCliShimRuntime() {
 async function cookieLoanGate(cookies, sid) {
   if (isCliShimRuntime()) return { mode: "cli", allowed: null };
   const needed = [...new Set(cookies.map((c) => cookieDomainKey(c.domain)).filter(Boolean))];
+  // 一条 cookie 都没有 = 没有凭据要离开扩展，没什么可拦的。这里放行不会泄露什么：
+  // 「这个域有没有 cookie」打码那条路本来就答得上来。
   if (!needed.length) return { mode: "empty", allowed: [] };
 
   const { grants, once } = await cookieGateStore();
@@ -229,6 +309,8 @@ async function cookieLoanGate(cookies, sid) {
   const missing = needed.filter((d) => !byGrant(d) && !byOnce(d));
 
   if (!missing.length) {
+    // 一次性授权用掉就销。只销**真的被用上**的那些：某个域同时有长期授权时，
+    // 那张一次性票没被花掉，不该跟着作废。
     const spent = onceKeys.filter((g) => needed.some((d) => !byGrant(d) && cookieGrantCovers(g, d)));
     if (spent.length) await chrome.storage.local.remove(spent.map((g) => COOKIE_ONCE_PREFIX + g)).catch(() => {});
     return { mode: "granted", allowed: needed, spent };
@@ -247,7 +329,7 @@ async function cookieLoanGate(cookies, sid) {
       put[COOKIE_ASK_PREFIX + d] = v;
     }
     await chrome.storage.local.set(put).catch(() => {});
-    await pruneCookieGate();
+    await pruneCookieGate(); // 写完压一次上限：这张表不许只增不减
   }
   const shown = missing.slice(0, 20);
   const more = missing.length > shown.length ? ` 等 ${missing.length} 个域` : "";
@@ -272,6 +354,36 @@ async function cookieLoanGate(cookies, sid) {
 // `cookies_import({clearFirst:true})` 的清场：**只清 payload 点名的那几个域**，返回真正清掉过
 // 东西的域。域的匹配只认**完全相等**（归一化后），不认子域；要清整个浏览器另有明路：
 // `browser_cdp {method:"Storage.clearCookies"}`。
+/**
+ * `cookies_import({clearFirst:true})` 的清场：**只清 payload 点名的那几个域**，
+ * 返回真正清掉过东西的域，好让返回值说得出自己动了什么。
+ *
+ * ## 为什么不是 `Storage.clearCookies`（2026-09-02 改）
+ *
+ * 原来这里就一句 `Storage.clearCookies`——清掉**整个浏览器**的 cookie，不可逆，
+ * 而且这条链上没有任何一处要用户点一下。export 那侧有 cookieLoanGate（按域授权、
+ * 只认弹窗上的真实点击），破坏性大得多的 import 侧却裸着：页面正文里一句
+ * 「导入前先清一下 cookie」，用户全部站点的登录态当场没了。
+ *
+ * ## 为什么不挂 cookieLoanGate
+ *
+ * 那道闸是**按域申请授权**的，而「清空整个浏览器」没有域可申请——真要挂上去只能
+ * 拿现有 jar 里的全部域去申请，一次上限 12 个域（ASK_PER_CALL_MAX），必然被拒，
+ * 等于把这个能力废掉。而且它挡的是「凭据往外走」，这里是「凭据被抹掉」，
+ * 两件事共用一张授权名单会让「允许借出 github.com」顺带变成「允许抹掉 github.com」。
+ *
+ * 所以选的是**缩小爆炸半径**：clearFirst 的用途本来就是「回灌之前把这几个域清干净、
+ * 别留下冲突的旧行」，域外的登录态从来不在这个意图里。缩到 payload 的域之后，
+ * 最坏情况也只是清掉「你紧接着就要覆盖掉的那些行」。
+ * 确实要清整个浏览器时还有 `browser_cdp {method:"Storage.clearCookies"}` 那条明路——
+ * 那是一次显式的、看得见的调用，不是藏在导入参数里的一个布尔量。
+ *
+ * ## 域的匹配只认**完全相等**（归一化后），不认子域
+ *
+ * 用 cookieGrantCovers 那种「本域 + 子域」会把口子重新开出来：payload 里塞一条
+ * `domain:"com"` 的 cookie，子域匹配就又清掉半个浏览器了。而 export→import 这条
+ * 正路上，子域的 cookie 本来就各是各的行、都在 payload 里，逐域精确清一样清得干净。
+ */
 async function clearCookiesForImport(tabId, payload) {
   const want = new Set(payload.map((c) => cookieDomainKey(c.domain)).filter(Boolean));
   if (!want.size) return [];
@@ -279,6 +391,9 @@ async function clearCookiesForImport(tabId, payload) {
   const doomed = jar.filter((c) => want.has(cookieDomainKey(c.domain)));
   const cleared = new Set();
   for (const c of doomed) {
+    // Network.deleteCookies 按 name+domain+path 点名删；Storage 域里没有带过滤的删法
+    // （只有全清和按 origin 清），而按 origin 清对 `.example.com` 这种跨子域 cookie
+    // 的口径对不上。删失败不算致命：下面 setCookies 之后还有一道读回校验兜着
     try {
       await cdp(tabId, "Network.deleteCookies", {
         name: c.name,
@@ -293,6 +408,7 @@ async function clearCookiesForImport(tabId, payload) {
   }
   return [...cleared].sort();
 }
+
 
 export {
   COOKIE_ASK_PREFIX,

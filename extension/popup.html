@@ -54,7 +54,9 @@
     }
   }
   * { box-sizing: border-box; }
+  /* `[hidden]` 得自己压一道：UA 样式表里它是 display:none，但任何作者写的 display 都比它优先 */
   [hidden] { display: none !important; }
+  /* 宽度必须钉在 html 上，只钉 body 不管用（Chrome 弹窗的 auto-resize 读 documentElement 的宽度） */
   html { width: 376px; }
   body {
     width: 376px;
@@ -66,10 +68,12 @@
   }
   :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 
+  /* ---- 头部：名字 + 连接状态 + 版本 ---- */
   header { display: flex; align-items: center; gap: 9px; padding: 14px 16px 0; }
   header img { width: 22px; height: 22px; flex: none; }
   .htext { flex: 1; min-width: 0; }
   h1 { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: 0.1px; }
+  /* 状态不再占一整条横幅：它 99% 的时间都是「已连接」，一句话跟在名字下面就够 */
   .status { display: flex; align-items: center; gap: 6px; margin-top: 2px; font-size: 11.5px; color: var(--mut); }
   .status .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--ok); }
   .status #state { color: var(--fg); }
@@ -78,6 +82,7 @@
   #summary:not(:empty)::before { content: "· "; }
   #version { flex: none; font-size: 11px; color: var(--mut); background: var(--sunk); border-radius: 99px; padding: 2px 8px; }
 
+  /* ---- 顶部分段：信息（接管中）和设置（偏好）分开，一屏不再上下滚一长条 ---- */
   .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; margin: 13px 16px 0; padding: 3px; background: var(--sunk); border-radius: 9px; }
   .seg button {
     border: 0; border-radius: 7px; padding: 7px 8px; font: inherit; font-size: 12.5px; font-weight: 500;
@@ -90,10 +95,13 @@
 
   main { padding: 12px 16px 4px; }
 
+  /* popup.js 会在 #target 里插一条 .sec-title「接管中 N 个页面 · M 个任务」——
+     标题现在由 Tab 承担，计数由 popup-ui.js 镜像到头部，这条就不再重复占一行 */
   #target > .sec-title { display: none; }
   .sec-title { display: flex; align-items: center; gap: 6px; margin: 14px 2px 6px; font-size: 11px; font-weight: 600; letter-spacing: 0.4px; color: var(--mut); }
   .sec-title .count { font-weight: 400; letter-spacing: 0; }
 
+  /* ---- 会话卡片：一个会话一张卡，状态色条对齐标签组颜色 ---- */
   .sess {
     margin: 0 0 8px;
     border-radius: 12px;
@@ -107,6 +115,7 @@
   .sess.dormant .label, .sess.dormant .tabrow { opacity: 0.72; }
   .sess.orphan { border-style: dashed; }
   .sess.orphan .sdot { opacity: 0.45; }
+  /* 卡片头：任务名 + 谁在开 + 页数 + 放开；左侧色条即标签组颜色 */
   .sess-head {
     display: flex; align-items: flex-start; gap: 9px; min-width: 0;
     padding: 11px 12px 10px; border-left: 3px solid var(--sc, var(--acc));
@@ -117,6 +126,7 @@
   .sess-title { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   .sess-head .label { font-size: 13.5px; font-weight: 650; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sess-head .tabn { flex: none; margin-top: 1px; font-size: 11px; color: var(--mut); }
+  /* 身份是静音文字不是 chip：状态那几个 chip 要能在一列卡片里跳出来 */
   .sess-head .agent {
     margin-top: 3px; font-size: 11px; line-height: 1.4; color: var(--mut);
     max-width: 100%; display: flex; gap: 0 4px; min-width: 0; overflow: hidden; white-space: nowrap;
@@ -141,6 +151,7 @@
   .sel-actions .go:hover:not(:disabled) { background: var(--bad-bg); }
   .sel-actions .go:disabled { opacity: 0.45; cursor: default; }
 
+  /* 标签页行：卡片下半区，视觉上属于任务但不与它抢层级 */
   .tabrow {
     display: flex; align-items: center; gap: 8px; min-width: 0;
     padding: 8px 12px; background: var(--sunk); border-top: 1px solid var(--bd2);
@@ -152,11 +163,13 @@
   .ttitle { color: var(--fg); }
   .thost { color: var(--mut); }
   .thost::before { content: " · "; }
+  /* 「这页是哪个子任务开的」：比域名再淡一档——它是归属，不是内容 */
   .tby { color: var(--mut); opacity: .8; }
 
   .empty { margin: 0 0 8px; padding: 16px 10px; border-radius: 12px; border: 1px dashed var(--bd); text-align: center; color: var(--mut); font-size: 12px; }
   .drag-hint { margin: 11px 2px 0; font-size: 11px; line-height: 1.5; color: var(--mut); }
 
+  /* ---- 断开诊断 ---- */
   .diag { margin: 0 0 8px; padding: 11px 12px; border-radius: 12px; background: var(--bad-bg); border: 1px solid var(--bd); font-size: 12px; }
   .diag b { display: block; margin-bottom: 2px; color: var(--bad); }
   .diag code { display: block; margin-top: 5px; font-size: 11px; color: var(--mut); word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -168,6 +181,7 @@
   }
   .diag-acts button:hover, .diag-acts a:hover { border-color: var(--acc); color: var(--acc); }
 
+  /* ---- 偏好：成组的行，卡片里不再套卡片 ---- */
   .group { border: 1px solid var(--bd); border-radius: 12px; background: var(--surf); box-shadow: var(--sh); overflow: hidden; }
   .opt { display: flex; align-items: flex-start; gap: 10px; padding: 11px 12px; cursor: pointer; }
   .opt + .opt { border-top: 1px solid var(--bd2); }
@@ -186,6 +200,7 @@
   .switch input:checked + .track::after { transform: translateX(14px); }
   .switch input:focus-visible + .track { outline: 2px solid var(--ring); outline-offset: 2px; }
 
+  /* ---- 偏好：工具档位（真源 ~/.agent-in-chrome/config.json，这里是它的面板） ---- */
   .tiers { display: block; }
   .tiers label { display: flex; align-items: flex-start; gap: 9px; padding: 11px 12px; cursor: pointer; }
   .tiers label + label { border-top: 1px solid var(--bd2); }
@@ -199,6 +214,10 @@
   #cfghint { display: block; margin: 7px 2px 0; font-size: 11px; line-height: 1.5; color: var(--mut); }
   #cfghint:empty { display: none; }
 
+  /* ---- 偏好：凭据借出（cookie 按域授权）----
+     宽度预算：弹窗 376px − main 左右各 16px = 344px。域名可以很长（`accounts.google.com`
+     已经 19 字），所以域名整行独占、超长省略号；按钮另起一行等分，绝不和域名挤在一行——
+     挤了之后要么域名被截成认不出的样子，要么按钮被压到点不准，两样都比多一行糟。 */
   .cg-row { padding: 10px 12px; }
   .cg-row + .cg-row { border-top: 1px solid var(--bd2); }
   .cg-dom { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
@@ -209,6 +228,7 @@
   .cg-acts button { flex: 1; padding: 5px 4px; font-size: 11.5px; }
   .cg-acts .ok { border-color: var(--acc); color: var(--acc); font-weight: 600; }
   .cg-acts .ok:hover { background: var(--chipbg); }
+  /* 已授权那一行反过来：域名和「撤销」并排——那里没有待决策的动作，一行放得下 */
   .cg-row.granted { display: flex; align-items: center; gap: 8px; }
   .cg-row.granted .d { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
   .cg-row.granted .rel-btn { margin: 0; }
@@ -217,6 +237,7 @@
   #cghint:empty { display: none; }
   code.path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; background: var(--sunk); border-radius: 4px; padding: 1px 4px; }
 
+  /* ---- 底部：主操作固定在这里，维护类动作收进「⋯」 ---- */
   .bar { margin-top: 14px; padding: 10px 16px 12px; border-top: 1px solid var(--bd2); background: var(--surf); }
   .bar-row { display: flex; gap: 8px; }
   button { font: inherit; font-size: 12px; border-radius: 8px; border: 1px solid var(--bd); background: var(--sunk); color: inherit; cursor: pointer; }
@@ -226,6 +247,8 @@
     border-radius: 9px; padding: 9px 10px; font-size: 12.5px; font-weight: 600; text-align: center;
   }
   #openwin:hover { filter: brightness(1.06); background: var(--acc); }
+  /* 图标按钮：常用维护动作常驻在主操作旁，悬浮 title 出说明。没有主按钮时靠右站原位，
+     位置左右横跳比留白更难用 */
   .icon-btn {
     flex: none; width: 40px; padding: 9px 0; background: var(--surf); color: var(--mut);
     border-radius: 9px; line-height: 0; display: inline-flex; align-items: center; justify-content: center;
@@ -247,6 +270,7 @@
   #toast { margin-top: 8px; font-size: 12px; color: var(--mut); }
 
   footer { display: flex; align-items: baseline; gap: 8px; margin-top: 10px; font-size: 11px; }
+  /* 署名靠右，和左边那两条（属性入口 / 新版提示）分开——它是常驻信息，不该跟提示抢位置 */
   footer .sig { margin-left: auto; }
   footer a { color: var(--mut); text-decoration: none; }
   footer a:hover { color: var(--fg); text-decoration: underline; }
@@ -260,6 +284,8 @@
     <h1>Stagefinch</h1>
     <div id="status" class="status off">
       <span class="dot"></span><span id="state">检查中…</span><span id="summary"></span>
+      <!-- 情境按钮：连接正常时不存在。修理动作该在坏的地方、坏的时候出现，
+           而不是常驻在某个菜单里等人想起来 -->
       <button id="reconnect" hidden title="断开再重建扩展和本机 agent 之间的通道，不用等 30 秒自动重连">立即重连</button>
     </div>
   </div>
@@ -327,7 +353,10 @@
 
 <div class="bar">
   <div class="bar-row">
+    <!-- 「独占一个全屏空间」只能在用户主动要去看它的时候兑现：把窗口变成全屏 = 新建一个
+         macOS Space，系统必然动画过去。所以它是一个按钮，不是自动行为 -->
     <button id="openwin" hidden title="切过去看 agent 在干什么、或者直接接管。它是个铺满屏幕的普通窗口，Cmd+` 也能来回切">打开 agent 窗口</button>
+    <!-- 常用维护动作做成图标常驻，悬浮出说明；「解除全部托管」影响面大，要点两次确认 -->
     <button id="release" class="icon-btn" aria-label="解除全部托管"
       title="解除全部托管：所有页面从所有会话解除接管，页面全保留；agent 需要重新接管才能继续">
       <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">

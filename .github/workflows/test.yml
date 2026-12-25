@@ -1,4 +1,15 @@
-name: 测试
+# CI 测试闸门：PR、推送到 main 与发版 tag 时跑 `npm test`（12 个无浏览器套件）。
+#
+# 没有 npm install 步骤是有意的：本项目零第三方依赖，且不提交 package-lock.json。
+#
+# 真浏览器套件（e2e:browser / e2e:concurrency / e2e:mcp-sdk / verify*）故意不放入 CI：
+# 它们依赖真实 Chrome、真实扩展与本地环境，在共享 runner 上易引入偶发红灯；
+# 改动工具层、传输层或扩展前在本地按 CONTRIBUTING.md 跑真浏览器回归。
+#
+# 注意：不要把仓库放在系统临时目录（os.tmpdir() / /tmp）下跑测试，
+# mcp/agent-identity.mjs 的 readWorkspace() 会刻意忽略临时目录中的 git 仓库。
+
+name: Test
 
 on:
   push:
@@ -16,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
-      fail-fast: false # 一边红了也要看另一边的结果,否则分不清是平台问题还是逻辑问题
+      fail-fast: false
       matrix:
         node: [22, 24]
 
@@ -29,14 +40,16 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
-      - name: 环境
+      - name: Environment
         run: node -v && npm -v
 
       - name: npm test
         run: npm test
 
+      - name: Privacy & integrity guard
+        run: npm run check:privacy
+
   macos:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 15
     strategy:
@@ -53,7 +66,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
-      - name: 环境
+      - name: Environment
         run: node -v && npm -v
 
       - name: npm test

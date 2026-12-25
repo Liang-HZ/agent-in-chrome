@@ -40,6 +40,7 @@ function reachableScript(name) {
   }
 }
 
+/** 安装器那几条（install / check）判的是同一件事，跟着 borrow-login 那个脚本走就行。 */
 const inCheckout = () => reachableScript("borrow-login");
 
 /*

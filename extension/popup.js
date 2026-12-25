@@ -7,7 +7,10 @@
  */
 const $ = (id) => document.getElementById(id);
 
+// 状态在标签条上是靠**组的颜色**表达的（0.41.0 起不再用 emoji 前缀），这里跟着走：
+// 卡片上那个小圆点就是那个颜色。文字只在异常态出现——「进行中」是默认，不值得占一行。
 const CHIP_TEXT = { attention: "需要你", failed: "失败" };
+// 标签组的 Chrome 官方色值，卡片左侧色条要跟标签组颜色对得上
 const GROUP_CSS = {
   grey: "#5f6368",
   blue: "#1a73e8",
@@ -29,6 +32,7 @@ function host(url) {
 }
 
 function favicon(t) {
+  // favIconUrl 是页面自报的任意 URL，只放行图片语义明确的协议；其余给占位块
   const u = t.favIconUrl || "";
   if (/^(https?:|data:image\/)/.test(u)) {
     const img = document.createElement("img");
@@ -58,6 +62,15 @@ const SURFACE_TEXT = { cli: "CLI", app: "桌面端" };
  *
  * 每一段都是别人给的任意字符串，只用 textContent，不拼 HTML。
  */
+/**
+ * 为什么这么分行：前一行是「定位到哪个窗口」用的，三段都短，合起来还没有任务名长；
+ * 会话标题是句自然语言，长度不可控，跟它们挤在一行会把品牌顶出可视区——而品牌
+ * **绝不能截断**（「Claude De…」分不出 Claude Code 还是 Claude 桌面端，那就白显示了）。
+ * 所以第一行里只有工作区名可以省略号，第二行整行可以省略号，品牌和形态永远完整。
+ *
+ * 做成静音文字而不是彩色 chip：它是身份，不是状态。状态那几个 chip（失败 / 需要你 /
+ * 休眠）要能在一列卡片里跳出来，多一个同样醒目的东西就没人跳得出来了。
+ */
 function agentTag(t) {
   const frag = document.createDocumentFragment();
   const surface = SURFACE_TEXT[t.agentSurface] || null;
@@ -74,9 +87,14 @@ function agentTag(t) {
     if (t.agentWorkspace) {
       const ws = document.createElement("span");
       ws.className = "ws";
+      // 分隔点跟工作区同一个文本节点，前面那格空白由 flex 的 gap 给：
+      // 写成 " · xxx" 的话，行首那个空格会被折叠掉，显示成「CLI· xxx」
       ws.textContent = (who ? "· " : "") + t.agentWorkspace;
       line.append(ws);
     }
+    // 悬浮层只放卡片上**没有**的信息：版本号，和工作区的完整名字（卡片上可能被
+    // 省略号截断）连同它是仓库还是普通目录。品牌/形态/自报原文都不进来——前两样
+    // 卡片上就写着，自报原文是排查素材不是给用户的信息（要查去 popup-status 里看）
     const tip = [];
     if (t.agentVersion) tip.push(`版本 ${t.agentVersion}`);
     if (t.agentWorkspace) {
@@ -85,6 +103,11 @@ function agentTag(t) {
     if (tip.length) line.title = tip.join("\n");
     frag.append(line);
   }
+  // 会话名这一行还带上「这会儿是谁在动」：主会话派出去的 subagent 和主会话共用同一个
+  // 会话（客户端不给 subagent 单独的会话 id），卡片上只写主会话名的话，用户看到的是
+  // 一张永远显示着主会话名的卡，分不出正在开页的是主会话还是哪一路子任务。
+  // 两段一起写成「主会话名 › 子任务名」：前面那段回答「我哪个窗口的对话」，
+  // 后面那段回答「那段对话里的哪一路」。哪一段没有就只写另一段。
   if (t.agentSession || t.agentTask) {
     const line = document.createElement("div");
     line.className = "agent asess";
@@ -98,7 +121,10 @@ function agentTag(t) {
   return frag;
 }
 
+// 勾选放开模式：sessionKey -> Map(tabId -> 是否勾选)。放在 render 外面，
+// 1.5s 轮询重画整个列表时勾选状态不能跟着丢
 const selecting = new Map();
+// 最近一次的状态，勾选交互要立刻重画，不等下一轮轮询
 let lastStatus = null;
 function rerender() {
   if (lastStatus !== undefined) render(lastStatus);
@@ -108,12 +134,17 @@ function render(s) {
   lastStatus = s;
   const ok = s && s.connected;
   $("status").className = "status " + (ok ? "on" : "off");
+  // 文案与 about.js 保持一字不差：同一个 popup-status.connected，两处说法不同
+  // 只会让人以为是两回事。「链路未通」把 host 起来了但连不上 agent 那种情况也罩住了
   $("state").textContent = ok ? "已连接 agent" : "未连接（agent 未运行或链路未通）";
+  // 修理动作只在坏的时候出现：连接正常时「立即重连」是空操作，不该占人的注意力
   $("reconnect").hidden = !!ok;
+  // 版本号照实显示：重载完看它变没变，是确认「这次改动生效了没有」最直接的办法
   $("version").textContent = s && s.version ? `v${s.version}` : "";
   const target = $("target");
   target.innerHTML = "";
 
+  // 一个会话可能同时占好几个标签页：按会话分组，一张卡一个任务，卡内列它的标签页
   const list = (s && s.sessions) || [];
   const groups = new Map();
   for (const t of list) {
@@ -121,9 +152,13 @@ function render(s) {
     groups.get(t.session).push(t);
   }
 
+  // 会话没了（做完/被放开），它的勾选模式也该退场
   for (const key of [...selecting.keys()]) if (!groups.has(key)) selecting.delete(key);
 
+  // 孤儿组：账本上没有、但还开着的 agent 标签组（扩展重载/浏览器重启后遗留）。
+  // 不显示它们，用户看到的就是「列表空了页面还在」——那正是要消灭的状态不一致
   const orphans = (s && s.orphans) || [];
+  // 有专属窗口才给「打开 agent 窗口」这个入口——没有的时候按钮点了也没意义
   const openWin = $("openwin");
   if (openWin) openWin.hidden = !(s && s.agentWindow && s.agentWindow.id != null);
 
@@ -133,6 +168,7 @@ function render(s) {
     head.append("接管中");
     const count = document.createElement("span");
     count.className = "count";
+    // 页数和任务数是两个不同的量，只报一个数用户会拿它当另一个
     const nTabs = list.length + orphans.reduce((n, g) => n + g.tabs.length, 0);
     count.textContent = `${nTabs} 个页面 · ${groups.size + orphans.length} 个任务`;
     head.append(count);
@@ -141,6 +177,8 @@ function render(s) {
     for (const [key, tabs] of groups.entries()) {
       const first = tabs[0];
       const card = document.createElement("div");
+      // 异常态整卡染色：一个小 chip 在一列卡片里根本跳不出来。休眠不染色——
+      // 它不是问题，只是「这里暂时没人」，褪色的圆点已经说清楚了
       card.className =
         "sess" + (first.state === "failed" ? " bad" : first.state === "attention" ? " warn" : "") + (first.dormant ? " dormant" : "");
       if (GROUP_CSS[first.color]) card.style.setProperty("--sc", GROUP_CSS[first.color]);
@@ -148,12 +186,14 @@ function render(s) {
       const sel = selecting.get(key);
       if (sel) {
         card.classList.add("selecting");
+        // 勾选期间冒出来的新标签页默认勾上（和进入勾选模式时的默认全选一致）
         for (const t of tabs) if (!sel.has(t.tabId)) sel.set(t.tabId, true);
       }
 
       const headRow = document.createElement("div");
       headRow.className = "sess-head";
       if (sel) {
+        // 会话旁边的复选框 = 全选开关：勾它全选，任何一个页面取消它就跟着取消
         const allCb = document.createElement("input");
         allCb.type = "checkbox";
         allCb.checked = tabs.every((t) => sel.get(t.tabId) !== false);
@@ -164,17 +204,21 @@ function render(s) {
         });
         headRow.append(allCb);
       }
+      // 状态色点：和标签条上那个胶囊同色，两处一眼对得上
       const dot = document.createElement("span");
       dot.className = "sdot";
       const label = document.createElement("span");
       label.className = "label";
       label.textContent = first.label || first.title || "(无标题)";
       label.title = first.label || "";
+      // 任务名底下挂一行「谁在开」：标签条上只有颜色和任务名，同时开着 Claude Code
+      // 和 Cursor 时那两样都答不了这个问题
       const titleCol = document.createElement("div");
       titleCol.className = "sess-title";
       titleCol.append(label);
       titleCol.append(agentTag(first));
       headRow.append(dot, titleCol);
+      // 休眠的说清楚，否则用户只看到一个褪色的点，不知道是坏了还是没人管
       if (first.dormant) {
         const chip = document.createElement("span");
         chip.className = "chip dormant";
@@ -188,10 +232,14 @@ function render(s) {
         headRow.append(chip);
       }
       if (!sel) {
+        // 页数放在这里而不是数下面几行：卡片折起来看不见行数，这个数是唯一的线索
         const n = document.createElement("span");
         n.className = "tabn";
         n.textContent = `${tabs.length} 页`;
         headRow.append(n);
+        // 你接管中的页给一个「交还」的出口；其余的给「手动接管」的入口。
+        // 这对按钮取代了旧的「放开」：接管是暂停不是放弃——页面留在会话里，
+        // AI 再碰它会被明确叫停，你点「交给AI接管」（或直接叫它继续）就恢复
         const heldIds = tabs.filter((t) => t.held).map((t) => t.tabId);
         if (heldIds.length) {
           const back = document.createElement("button");
@@ -213,6 +261,7 @@ function render(s) {
         }
         const takeable = tabs.filter((t) => !t.held);
         if (takeable.length === 1) {
+          // 只有一页可接：直接接管，不摆一个只有一项可勾的选择题
           const rel = document.createElement("button");
           rel.className = "rel-btn";
           rel.textContent = "手动接管";
@@ -233,10 +282,12 @@ function render(s) {
         } else if (takeable.length > 1) {
           const rel = document.createElement("button");
           rel.className = "rel-btn";
+          // 省略号 = 这一步只是打开勾选，还没接管任何页面
           rel.textContent = "手动接管…";
           rel.title =
             "暂时从 agent 手里接过页面：点击后勾选要接管的页，再点「手动接管已选页面」生效。接管后调试提示条消失、你可以随意操作，agent 会被明确告知「用户接管中，等他说继续」。页面留在会话里，随时可以交还。";
           rel.addEventListener("click", () => {
+            // 默认一页都不勾：接管是明确的意图，让用户自己点名，而不是替他全选
             selecting.set(key, new Map(tabs.map((t) => [t.tabId, false])));
             rerender();
           });
@@ -252,13 +303,15 @@ function render(s) {
           const cb = document.createElement("input");
           cb.type = "checkbox";
           cb.checked = !t.held && sel.get(t.tabId) !== false;
-          cb.disabled = !!t.held;
+          cb.disabled = !!t.held; // 已经在你手上的页没有再接管一说
           cb.addEventListener("change", () => {
             sel.set(t.tabId, cb.checked);
             rerender();
           });
           row.append(cb);
         }
+        // 标题和域名并成一行：两行一页时三五个页就把弹窗撑到要滚动，
+        // 而域名只是佐证，不值得单占一行的高度
         const meta = document.createElement("div");
         meta.className = "tmeta";
         const title = document.createElement("span");
@@ -269,6 +322,8 @@ function render(s) {
         h.textContent = host(t.url);
         meta.title = `${t.title || ""}\n${t.url || ""}`;
         meta.append(title, h);
+        // 这一页当初是哪个子任务开的。并行子任务共用一张卡时，这是唯一分得清
+        // 「哪几页是谁的」的地方——卡头那行只说得出此刻在动手的那个
         if (t.openedBy) {
           const by = document.createElement("span");
           by.className = "tby";
@@ -334,13 +389,21 @@ function render(s) {
       dot.className = "sdot";
       const chip = document.createElement("span");
       chip.className = "chip orphan";
+      // 「遗留」和「待认领」是两种处境，混成一个词会让人以为扩展重载后组就废了：
+      // 账本上还记着是谁开的、又在认回窗口期内的，原主下一次调用就会把它连同
+      // 里面的页认回去（见 sw.js 的 reclaimForSid）。这时候自动解散那条路也让着它，
+      // 所以它会在列表里多待一会儿——不说清楚，用户看到的就是「遗留组变多了」
       chip.textContent = g.reclaimable ? "待认领" : "遗留";
       chip.title = g.reclaimable
         ? "扩展重载过，会话表清空了；这组的 agent 只要再有一次调用就会把它认回去。等不及就用下面两个按钮自己处置。"
         : "扩展重载或浏览器重启前留下的 agent 标签组，现在没有会话在管它";
+      // 会话表已经空了，名字是建组时记在组账本上的——「这组是谁留下的」往往
+      // 正是用户决定解散还是关掉时想知道的那一条
       const titleCol = document.createElement("div");
       titleCol.className = "sess-title";
       titleCol.append(label);
+      // 身份四段全从组账本上取（会话表早空了）。老账本条目只记过品牌那一行，
+      // 缺的几段就整段不出现——跟活会话卡是同一个渲染函数、同一条「没证据就不显示」的规矩
       if (g.agent || g.agentWorkspace || g.agentSession) {
         titleCol.append(
           agentTag({
@@ -392,6 +455,7 @@ function render(s) {
       close.className = "go";
       close.title = "关闭这组里的所有页面（不可撤销，要点两次确认）";
       close.textContent = "关闭这组";
+      // 关页面不可撤销，和全局红按钮一样要点两次
       let closeArmed = false;
       close.addEventListener("click", () => {
         if (!closeArmed) {
@@ -418,6 +482,7 @@ function render(s) {
       target.append(card);
     }
 
+    // 「拖 = 授权」一直只写在给模型看的说明里，用户在 UI 上得能看到
     const hint = document.createElement("div");
     hint.className = "drag-hint";
     hint.textContent = "提示：把标签页拖进某个会话的标签组，等于允许该会话使用它。";
@@ -433,6 +498,7 @@ function render(s) {
   }
 
   if (!ok && s && s.lastDisconnect) {
+    // 没连上时，把断开原因和下一步直接摆出来，别让人对着"未连接"发呆
     const box = document.createElement("div");
     box.className = "diag";
     const why = document.createElement("b");
@@ -481,6 +547,7 @@ function render(s) {
   }
 }
 
+
 // SW 里存的 title/url 是接管那一刻的快照；标签页此后可能导航过。
 // 弹窗有 tabs 权限，直接问浏览器要当下的标题和图标，问不到（标签页已关）就用快照。
 async function enrich(s) {
@@ -505,10 +572,13 @@ function refresh() {
   chrome.runtime.sendMessage({ type: "popup-status" }, async (s) => {
     if (chrome.runtime.lastError) return render(null);
     await enrich(s);
+    // 1.5s 轮询 + 异步补数据：只让最新一轮上屏，旧轮次迟到的结果直接扔掉
     if (seq === renderSeq) render(s);
   });
 }
 
+// 有新版才显示（结果缓存 6 小时，见 update-check.js）。商店版会自动更，
+// 「加载已解压」装的用户没有任何更新信号——这一行就是给他们的。
 (async () => {
   const current = chrome.runtime.getManifest().version;
   const { latest, hasUpdate, channel } = await window.aicUpdateCheck.check(current);
@@ -517,6 +587,8 @@ function refresh() {
   a.href = "https://github.com/Liang-HZ/stagefinch/releases";
   a.target = "_blank";
   a.textContent = `新版 ${latest} →`;
+  // 商店渠道只在落后 2 个 minor 以上才走到这里：那多半是商店更新卡住了，
+  // 提示的动作也不同——用户该去商店页看，而不是被指去装 npm 版
   a.title =
     channel === "store"
       ? `当前 ${current}，落后较多——商店更新可能卡住了，去 chrome://extensions 开自动更新或重装商店版`
@@ -524,6 +596,7 @@ function refresh() {
   $("update").append(a);
 })();
 
+// 关标签页不可撤销，要求点两次
 let armed = false;
 let armTimer = null;
 function disarm() {
@@ -565,6 +638,8 @@ $("reconnect").addEventListener("click", () => {
   chrome.runtime.sendMessage({ type: "popup-reconnect" }, () => setTimeout(refresh, 300));
 });
 
+// 「解除全部托管」影响所有会话（agent 的下一步会失败、要重新接管），做成图标后
+// 误触面变大了，跟 closeall 一样要点两次——但状态各自独立，别互相解除武装
 let releaseArmed = false;
 let releaseTimer = null;
 const RELEASE_TITLE = $("release").title;
@@ -596,6 +671,8 @@ $("release").addEventListener("click", () => {
 $("reload").addEventListener("click", () => {
   toast("重载中…约 1-2 秒");
   chrome.runtime.sendMessage({ type: "popup-reload" }, () => {
+    // 重载会把整个扩展卸掉重装，这个弹窗自己也是扩展页面，多半跟着一起关掉；
+    // 万一没关，这次刷新会把新版本号显示出来——版本号变了才算真的生效。
     setTimeout(() => {
       toast("");
       refresh();
@@ -603,8 +680,10 @@ $("reload").addEventListener("click", () => {
   });
 });
 
+// 操作光标开关。只在这里改，不做成 MCP 工具——它是给人调的偏好，不是模型该决定的事
 $("cursor").addEventListener("change", (e) => {
   chrome.runtime.sendMessage({ type: "popup-cursor", on: e.target.checked }, (r) => {
+    // 以 SW 回报的状态为准：写 storage 失败时复选框不该停在一个假的状态上
     if (!chrome.runtime.lastError && r) $("cursor").checked = !!r.on;
   });
 });
@@ -612,10 +691,13 @@ chrome.runtime.sendMessage({ type: "popup-cursor" }, (r) => {
   if (!chrome.runtime.lastError && r) $("cursor").checked = !!r.on;
 });
 
+// 「打开 agent 窗口」：只有用户点了才 focus + 全屏化。这是全代码里唯一一处主动把窗口
+// 拿到用户眼前的地方——自动路径上做这件事就是把人从他正看的画面上拽走（实测栽过）。
 $("openwin").addEventListener("click", () => {
   chrome.runtime.sendMessage({ type: "popup-open-agent-window" }, () => window.close());
 });
 
+// 独立窗口开关。同光标开关的讲究：以 SW 回报的状态为准，不停在假状态上
 $("sepwin").addEventListener("change", (e) => {
   chrome.runtime.sendMessage({ type: "popup-sepwin", on: e.target.checked }, (r) => {
     if (!chrome.runtime.lastError && r) $("sepwin").checked = !!r.on;
@@ -648,6 +730,7 @@ function cfgShow(r, changed) {
 }
 document.getElementById("profile").addEventListener("change", (e) => {
   chrome.runtime.sendMessage({ type: "popup-config", patch: { tools: { profile: e.target.value } } }, (r) => {
+    // 以落盘后的回读为准：写失败时单选钮不该停在一个假的状态上（同光标开关的讲究）
     if (!chrome.runtime.lastError) cfgShow(r, true);
   });
 });
@@ -658,6 +741,10 @@ chrome.runtime.sendMessage({ type: "popup-config" }, (r) => {
 // 凭据借出：cookie 导出的按域授权面板。真源是扩展自己的 storage.local（见 sw.js 的
 // cookieLoanGate），不经 host、不进 config.json——闸在扩展里执行，判据就得在扩展手边，
 // 否则 host 一断就成了失败开放。
+//
+// 这个面板是**授权的唯一入口**：agent 那边只有「被拒 + 一条待授权记录」，点是用户点的。
+// 每一段文字都用 textContent 落地：域名来自 cookie 存储，那是页面能影响的内容，
+// 拼进 innerHTML 就是把页面的字当标记执行。
 function cgRow(cls) {
   const d = document.createElement("div");
   d.className = "cg-row" + (cls ? " " + cls : "");
@@ -702,10 +789,12 @@ function cgShow(r) {
       const tag = document.createElement("span");
       tag.className = "cg-tag";
       tag.textContent = "敏感";
+      // 敏感域不给「记住」这件事必须说出口，否则用户会以为自己点过就不用再点了
       tag.title = "银行 / 支付 / 券商这类域只给一次性授权，不进长期名单——下次还要再点一次。";
       top.append(tag);
     }
     row.append(top);
+    // 「谁在申请」：光知道 github.com 要被借出去，还不足以做决定
     const who = [a.agent, a.label].filter(Boolean).join(" · ");
     if (who) {
       const w = document.createElement("div");
@@ -733,6 +822,7 @@ function cgShow(r) {
     askBox.append(row);
   }
 
+  // 已授权 + 还没用掉的一次性票，一起列，都可以撤销
   const grants = [...(r.grants || []), ...(r.onceGrants || [])];
   grantBox.hidden = !grants.length;
   for (const g of grants) {
@@ -767,6 +857,8 @@ function cgSend(action, domain) {
   });
 }
 cgSend(null);
+// 弹窗开着的时候 agent 可能正好被拒一次，待授权列表要自己冒出来。
+// 2s 一轮：它只是读一次 storage.local，比上面那条 1.5s 的状态轮询还轻
 setInterval(() => cgSend(null), 2000);
 
 refresh();

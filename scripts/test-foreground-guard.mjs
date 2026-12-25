@@ -1,4 +1,12 @@
 #!/usr/bin/env node
+// mcp/foreground-guard.mjs 的单测 + scripts/launcher-provenance.mjs 的单测。
+//
+// 两侧都跑到**真的子进程**上：
+//   · helper 路径用一个假 helper（本文件自己当脚本跑，见 FAKE_HELPER），
+//     它照真 helper 的行协议说话，于是「武装/确认/迟到/不确认」四种走的是真的 stdin/stdout；
+//   · 兜底路径用假的 /usr/bin/lsappinfo 和 /usr/bin/open（注入 spawn 拦下来），
+//     断言「什么时候真的会去 open -b、什么时候不会」。
+// 一个窗口系统的 API 都不碰，所以在 CI / 无 GUI 的机器上照样确定。
 
 import { spawn as realSpawn } from "node:child_process";
 import fs from "node:fs";
@@ -10,6 +18,8 @@ import { compareInstalledMcp, listMjs, provenanceReport, versionOf } from "./lau
 
 const SELF = fileURLToPath(import.meta.url);
 
+// ---------------------------------------------------------------- 假 helper
+// `node test-foreground-guard.mjs --fake-helper` 就是它。行协议和 aic-fg 一致。
 if (process.argv.includes("--fake-helper")) {
   process.stdout.write(JSON.stringify({ t: "ready", ms: Date.now(), front: "com.fake.Editor" }) + "\n");
   let armedUntil = 0;
@@ -26,6 +36,7 @@ if (process.argv.includes("--fake-helper")) {
       const now = Date.now();
       if (cmd === "arm") {
         armedUntil = now + Number(arg || 0);
+        // 「被抢」由环境变量摆布：FAKE_STEAL=0 就是「点了个不开新页的元素」
         stealAt = process.env.FAKE_STEAL === "0" ? 0 : now;
         process.stdout.write(JSON.stringify({ t: "armed", ms: now, base: "com.fake.Editor" }) + "\n");
       } else if (cmd === "confirm") {
@@ -47,9 +58,11 @@ if (process.argv.includes("--fake-helper")) {
   process.stdin.on("end", () => process.exit(0));
   setInterval(() => {}, 1 << 30);
 } else {
+  // 排在文件末尾的 main() 之后跑：下面那些 const 要先初始化
   queueMicrotask(() => main());
 }
 
+// ---------------------------------------------------------------------- 断言
 let pass = 0;
 let fail = 0;
 const failures = [];
@@ -66,6 +79,7 @@ function check(name, cond, extra = "") {
 const section = (s) => console.log(`\n\x1b[1m${s}\x1b[0m`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** 等到条件成立或超时。轮询是必须的：helper 的回话走真的管道，不是同步的 */
 async function until(fn, ms = 3000) {
   const end = Date.now() + ms;
   for (;;) {
@@ -80,7 +94,7 @@ function helperGuard(extraEnv = {}) {
   return createForegroundGuard({
     platform: "darwin",
     base: "/nonexistent",
-    exists: () => true,
+    exists: () => true, // 候选路径存不存在无所谓：spawn 被换成了假 helper
     spawn: (cmd, args, opts) =>
       realSpawn(process.execPath, [SELF, "--fake-helper"], { ...opts, env: { ...process.env, ...extraEnv } }),
     armTtlMs: 400,
@@ -188,7 +202,7 @@ async function main() {
   section("7. 武装过期 → 不还");
   {
     const g = helperGuard();
-    g.arm();
+    g.arm(); // armTtlMs = 400
     await until(() => g.events().find((e) => e.t === "armed"));
     await sleep(520);
     g.confirm();
@@ -217,6 +231,7 @@ async function main() {
     const calls = [];
     const fake = (cmd, args) => {
       calls.push({ cmd, args });
+      // 假 lsappinfo：第一次报 Editor 在前台，之后报 Browser（= 被抢了）
       const n = calls.filter((c) => c.cmd === "/usr/bin/lsappinfo").length;
       const bid = n <= 1 ? "com.fake.Editor" : "com.fake.Browser";
       const body = `1) "x" ASN:0x0-1: (in front) \n    bundleID="${bid}"\n`;
@@ -226,7 +241,7 @@ async function main() {
     };
     const g = createForegroundGuard({
       platform: "darwin",
-      exists: () => false,
+      exists: () => false, // 一个 helper 候选都不存在
       spawn: fake,
       armTtlMs: 3000,
     });
@@ -324,6 +339,8 @@ async function main() {
   {
     const repoBin = path.join(path.dirname(SELF), "..", "native-host", "mac-foreground", "aic-fg");
     if (process.platform !== "darwin" || !fs.existsSync(repoBin)) {
+      // 这不是「跳过一条该测的」：这台机器上根本没有这个二进制（非 macOS，或没装
+      // Xcode CLT）。它的缺席本身由第 9~11 节的兜底路径覆盖着。
       console.log(`  \x1b[90m·\x1b[0m 本机没有编好的 aic-fg（${process.platform}），这一节不适用——兜底路径已由第 9~11 节覆盖`);
     } else {
       const g = createForegroundGuard({ platform: "darwin", base: path.join(path.dirname(SELF), "..", "mcp") });
@@ -333,6 +350,7 @@ async function main() {
       check("走的是 helper 模式", g.stats().mode === "helper", JSON.stringify(g.stats()));
       const armed = await until(() => g.events().find((e) => e.t === "armed"));
       check("真 helper 认 arm", !!armed, JSON.stringify(g.events()));
+      // 前台此刻不是浏览器、也没有新页出生 → 必然是 no-steal，绝不能真去动谁的前台
       g.confirm();
       const sk = await until(() => g.events().find((e) => e.t === "skip"));
       check("没有被抢时真 helper 不动手", sk?.why === "no-steal", JSON.stringify(g.events()));

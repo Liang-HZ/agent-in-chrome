@@ -1,12 +1,47 @@
 // 页面侧快照采集、命中探测与文件上传标记注入函数（零导入纯叶模块，供 executeScript 序列化）
 
+/**
+ * 页面侧：摘掉一个「别的扩展塞进来的浮层宿主」，并记下原位好放回去。
+ * 这是恢复的**主力**——它是唯一不需要页面配合、也不需要那个扩展点头的动作。
+ *
+ * 为什么摘元素才是主力（2026-08-10 真机对照，Chrome 151 / Bitwarden 2026.7.0）：
+ * 撤焦点要 1.6s 才见效，而填充菜单的**列表**一旦展开就压根不吃 blur——
+ * 连撤 15s 焦点都救不回来。摘宿主两次、**130ms**，六轮全中。
+ * 而它的 iframe 在 closed shadow root 里够不着，只有把宿主摘掉那个帧才跟着消失。
+ *
+ * 判据分两档，**先确定的、后推定的**：
+ *
+ * ① **确定**：宿主的子树或它那个 open shadow root 里，真的挂着一个
+ *    `chrome-extension://` 的 iframe，而且不是我们自己的。这一档没有猜的成分。
+ * ② **推定**：自定义元素（标签名带连字符，标准 HTML 标签永远不带）+ 光 DOM 没有
+ *    子节点 + 没有可访问的 shadow root ——「里面的东西全藏在 closed shadow root 里」
+ *    的形状。Bitwarden 的填充菜单（`<MBNB-GCVB>` 这种随机名）和保存提示条
+ *    （`<BIT-NOTIFICATION-BAR-ROOT>`）都是这一档，因为 closed shadow root 里的 iframe
+ *    从页面侧根本看不见，① 认不出来。
+ *
+ * 第 ② 档挡不住「页面自己的根组件恰好长这样」——`<app-root>` 在水合之前就是这个形状，
+ * 摘了就是把整页删掉。所以调用方**每摘一个就立刻重挂验证，到最后仍然挂不上就原位放回**
+ * （见 recoverForeignFrame）：判据可以不完美，但绝不留下一个被我们拆过的页面。
+ *
+ * 同一档内从后往前摘：扩展是往 body 末尾追加的，先碰到的就是它。
+ * 一次只摘一个，好让调用方能一个一个验——摘对了就停手，少动别人的界面一点。
+ */
 function grabForeignOverlay() {
   const graveyard = (window.__aicOverlayGraveyard = window.__aicOverlayGraveyard || []);
   const gone = new Set(graveyard.map((g) => g.el));
+  // 内容脚本世界里 chrome.runtime.id 一定在
   const mine = "chrome-extension://" + (globalThis.chrome?.runtime?.id || "-") + "/";
   const roots = [];
   if (document.body) roots.push(...document.body.children);
   if (document.documentElement) roots.push(...document.documentElement.children);
+  // **`<html>` / `<head>` / `<body>` 绝对不许进候选。**
+  //
+  // 2026-09-04 真机撞到（Chrome 152，靶页里一个 div 装着外来扩展帧）：`documentElement`
+  // 的子节点里就有 `<body>`，而判据 ①「子树里有外来扩展的 iframe」对**任何祖先**都成立
+  // ——`<body>` 自然成立，而且它排在 roots 最后，`.pop()` 第一个挑中的就是它。
+  // 于是恢复路径直接把整个 `<body>` 摘走。更坏的是这一下**必定"成功"**：帧跟着 body
+  // 一起没了，重挂当场就通，于是"摘错了原位放回"那条兜底根本不会触发——
+  // 页面永久变成一张空白页，而工具全程报成功。这正是本项目最忌讳的静默做错事。
   const STRUCTURAL = new Set(["HTML", "HEAD", "BODY", "FRAMESET"]);
   const seen = new Set();
   const live = roots.filter((e) => {
@@ -16,6 +51,7 @@ function grabForeignOverlay() {
     return !String(e.id || "").startsWith("__aic");
   });
 
+  // ① 确定：宿主里看得见外来扩展的 iframe（open shadow root 也算得进来）
   const hasForeignFrame = (e) => {
     const hit = (root) => {
       if (!root || typeof root.querySelectorAll !== "function") return false;
@@ -30,11 +66,17 @@ function grabForeignOverlay() {
       return false;
     }
   };
+  // ② 推定：里面的东西全藏在 closed shadow root 里的自定义元素
   const looksLikeClosedHost = (e) =>
     String(e.nodeName).includes("-") && (e.children ? e.children.length === 0 : true) && !e.shadowRoot;
 
   let el = live.filter(hasForeignFrame).pop() || live.filter(looksLikeClosedHost).pop();
   if (!el) return null;
+  // 再收窄一次，理由同上：判据 ① 对**祖先也成立**，所以顶层那个候选往往比该摘的大得多
+  // （页面自己的 `<div id="root">` 里被塞了个浮层，照单摘走就是把整个应用删掉）。
+  // 能在光 DOM 里够到那个 iframe 时，从它往上只走"独生子"链、且不越过原候选——
+  // 摘掉的正好是那个帧连同包着它的空壳，页面别的东西一点不动。
+  // 密码管理器那一类够不着（帧在 closed shadow root 里），照旧摘宿主，主力路径不变。
   try {
     const frame = [...el.querySelectorAll('iframe[src^="chrome-extension://"]')].find(
       (f) => !String(f.src || "").startsWith(mine)
@@ -52,6 +94,7 @@ function grabForeignOverlay() {
   return String(el.nodeName);
 }
 
+/** 页面侧：把摘掉的那些原位放回去（后摘的先放，位置才对得上） */
 function putBackForeignOverlays() {
   const graveyard = window.__aicOverlayGraveyard || [];
   let n = 0;
@@ -65,6 +108,11 @@ function putBackForeignOverlays() {
   return n;
 }
 
+
+/**
+ * 页面侧：把看得见的外来扩展帧的地址列出来（穿 open shadow root）。
+ * 只在报错路径上跑一次，所以宁可老实遍历，也不为省时间漏掉一层。
+ */
 function listForeignExtFrames(mine) {
   const out = [];
   const seen = new Set();
@@ -85,6 +133,11 @@ function listForeignExtFrames(mine) {
   return out;
 }
 
+/**
+ * 页面侧：摘掉我们的覆盖层宿主（光标+光晕）。身份用 dataset 确认，绝不误删同名元素。
+ * `cutoff`（清扫/断开**决定**的时刻）挡竞速：注入落地总比决定晚，若此间原主已经
+ * 回来重挂并点亮了新覆盖层（出生戳 ≥ cutoff），它不是孤儿，一根毫毛都不能动。
+ */
 function removeOverlayAgent(cutoff) {
   const el = document.getElementById("__aic_cursor__");
   if (!el || !el.dataset || el.dataset.aicCursor !== "1") return;
@@ -92,9 +145,25 @@ function removeOverlayAgent(cutoff) {
   el.remove();
 }
 
+/**
+ * 所有跑在页面里的逻辑都塞进这一个函数。
+ *
+ * executeScript 是把函数序列化后注入的，函数体里引用不到外部作用域——
+ * 拆成好几个注入函数，就得把「穿透 shadow」「深度命中测试」「帧坐标换算」
+ * 这些公共辅助各复制一份，以后必然改一处漏一处。宁可一个函数长。
+ *
+ * op:
+ *   snapshot — 本帧的可交互元素 + 正文 + 几何信息（read_page）
+ *   frames   — 只要几何信息
+ *   resolve  — 解析 ref 并做可操作性检查，返回帧内坐标
+ *   locate   — 按 CSS 选择器找元素，登记成 ref 槽位（之后走的还是 resolve 那条路）
+ *   point    — 直接给坐标点击时，确认坐标在视口内、并报出该处是什么元素
+ */
 function pageAgent(op, arg) {
   const A = arg || {};
   const W = typeof window !== "undefined" ? window : globalThis;
+  // 幂等去重锁：同一次 injectStaged 的 idle 路与 injectImmediately 降级路共享同一个 _reqId；
+  // 降级路已跑完时，日后迟到苏醒的 idle 路立刻返回 null，绝不覆盖 __aicRefs 或掐断 __aicSettle。
   if (A && A._reqId) {
     const seen = W.__aicDoneReq || (W.__aicDoneReq = new Set());
     if (seen.has(A._reqId)) return null;
@@ -102,6 +171,27 @@ function pageAgent(op, arg) {
     if (seen.size > 128) seen.delete(seen.values().next().value);
   }
 
+  /**
+   * 帧身份握手：父帧给自己的每个 iframe 元素发一个随机 token，子帧把收到的 token
+   * 报上来。SW 据此得到「这个数字 frameId 就在父帧那个 iframe 元素里」的**确证**。
+   *
+   * 为什么必须这样，而不是按 URL 配对（老做法）：
+   *   - 页面上两个 src 相同的 iframe（广告位、重复卡片）根本分不出谁是谁
+   *   - iframe 加载后自己跳转过，当前地址与 src 对不上
+   *   - srcdoc / about:blank / JS 写入的帧压根没有可比的 URL
+   * 配错的后果是**静默算出一个错坐标点下去**，比配不上危险得多。
+   *
+   * 为什么不用 CDP 直接问（Page.getFrameTree + DOM.getFrameOwner）：实测那条路对
+   * 同进程的帧完全可行、坐标也准，但**看不见 OOPIF**——真正跨站的 iframe（YouTube
+   * 嵌入、Stripe 表单、reCAPTCHA，以及任何 sandbox 不带 allow-same-origin 的帧）
+   * 被 Chrome 放进独立进程，不在 Page.getFrameTree 里；Page.createIsolatedWorld 对
+   * 它们报 "No frame for given id found"，chrome.debugger.attach({targetId}) 也说
+   * "No target with given id"。postMessage 是唯一一条连 OOPIF 也走得通的通道。
+   *
+   * 安全：token 每次调用现生成。页面能看见发给自己的那条消息并转发给别的帧，
+   * 但那会让同一个 token 被多个帧报上来——SW 侧一旦发现重复就判为不可信、拒绝换算，
+   * 所以最坏结果是「点不了」，不会是「点错地方」。
+   */
   const listenProbe = () => {
     if (W.__aicProbeOn) return;
     W.__aicProbeOn = true;
@@ -110,22 +200,30 @@ function pageAgent(op, arg) {
       addEventListener("message", (e) => {
         const v = e && e.data && e.data.__aicFrameProbe;
         if (typeof v !== "string" || v.length > 80) return;
+        // 只认**直接来自父窗口**的那条。真实站点上有页面把收到的消息原样往下转
+        // （Stripe 的 m-outer 中继帧就是这么干的），转下去的 token 会让同一个 token
+        // 被多个帧报上来，本来能算的帧反而被判成身份存疑。跨源也比较得了 window 引用。
         try {
           if (e.source !== W.parent) return;
         } catch {
           return;
         }
+        // 只留最近几十个：页面不刷新时这个数组会一直涨，涨到上限就再也收不到新 token
         if (W.__aicGot.length > 60) W.__aicGot.splice(0, W.__aicGot.length - 30);
         W.__aicGot.push(v);
       });
     } catch {}
   };
 
+  /** 量一个 iframe 元素：内容盒原点（= 子帧视口原点）+ 内容盒尺寸 + 有没有被 CSS 变换过 */
   const measureFrameEl = (el) => {
     const b = box(el);
     const cs = styleOf(el);
     const bl = el.clientLeft || 0;
     const bt = el.clientTop || 0;
+    // 右/下边框单独量，不拿左/上的乘 2：四条边不等宽的 iframe（border-left 粗、
+    // 别的细）算出来的内容盒宽高会差出好几个像素，composeOffsets 那道「外面量到的
+    // 和帧内自报的差 2px 以上就算被缩放过」当场判它没法换算坐标，整帧点不了。
     const br = parseFloat(cs.borderRightWidth) || 0;
     const bb = parseFloat(cs.borderBottomWidth) || 0;
     const pl = parseFloat(cs.paddingLeft) || 0;
@@ -137,6 +235,8 @@ function pageAgent(op, arg) {
       h: Math.max(0, b.h - bt - bb - pt - (parseFloat(cs.paddingBottom) || 0)),
     };
     if (b.w < 1 || b.h < 1 || cs.display === "none" || cs.visibility === "hidden") out.hidden = true;
+    // 旋转/斜切之后，「帧内坐标 + 一个偏移量」这套换算根本不成立，必须认出来并拒绝，
+    // 不能硬算一个坐标下去。matrix(a,b,c,d,e,f) 里 b、c 非零就是转过或斜过
     const tr = String(cs.transform || "none");
     if (tr && tr !== "none") {
       const nums = tr.match(/-?[\d.]+(?:e[-+]?\d+)?/g);
@@ -149,9 +249,16 @@ function pageAgent(op, arg) {
     return out;
   };
 
+  /** 给本帧的每个 iframe 元素发身份 token；返回 [{tok, x, y, w, h, ...}] */
   const probeChildFrames = (nonce, els) => {
     const kids = [];
+    // 每轮先清空：token 每次调用现生成，上一轮的键此后再也不会被问起，留着只会
+    // 攒住已经卸载的 iframe 元素（SPA 长会话里就是一路涨的内存泄漏）。
+    // __aicGot 有 60 条上限，这张表原来一条都不删（2026-09-02 修）。
     W.__aicKidEls = {};
+    // nonce 是所有帧共用的一个随机串，光加序号会跨帧撞车（顶层的第 0 个子帧和
+    // 某个中间帧的第 0 个子帧会拿到同一个 token，于是两个帧都来认领同一个槽位）。
+    // 再掺一段本帧独有的随机串才是全局唯一的
     const mine = Math.random().toString(36).slice(2, 8);
     for (let i = 0; i < els.length; i++) {
       const el = els[i];
@@ -161,6 +268,8 @@ function pageAgent(op, arg) {
       try {
         m.src = String(el.getAttribute("src") || "").slice(0, 200);
       } catch {}
+      // 记在注入世界的全局里（不是页面 DOM 上）：待会儿要按 token 把它滚进视口，
+      // 而给页面 DOM 加属性会被页面自己的脚本和 MutationObserver 看见
       W.__aicKidEls[tok] = el;
       try {
         el.contentWindow.postMessage({ __aicFrameProbe: tok }, "*");
@@ -172,17 +281,42 @@ function pageAgent(op, arg) {
     return kids;
   };
 
+  // ------------------------------------------------------------ shadow DOM
+  //
+  // chrome.dom.openOrClosedShadowRoot 是扩展内容脚本专有的 API：连 closed 的
+  // shadow root 都拿得到。页面自己的脚本只能看到 open 的那些。
+  // 拿不到就退回 el.shadowRoot（closed 的于是被跳过，这是能力上限不是 bug）。
+
+  /**
+   * 挂得上 shadow root 的元素只有这些（HTML 规范写死的白名单），外加自定义元素
+   * （名字里必须有连字符）。别的元素上 attachShadow 直接抛 NotSupportedError，
+   * 所以问 chrome.dom.openOrClosedShadowRoot 必然是 null。
+   *
+   * 这不是启发式，是规范保证的——按它过滤是**无损**的。
+   * 为什么值得专门做：实测 6000 行的重页面（4.8 万节点，遍历上限 3 万），
+   * 逐个元素调那个扩展 API 要 41ms，占 read_page 页内耗时的六成；
+   * 按白名单过滤之后 24ms。它是这段代码里最贵的一笔，远超 getComputedStyle
+   * （2000 个元素 0.8ms）和 getBoundingClientRect（2000 个元素 2.2ms）。
+   */
   const SHADOW_HOSTS = new Set([
     "ARTICLE", "ASIDE", "BLOCKQUOTE", "BODY", "DIV", "FOOTER",
     "H1", "H2", "H3", "H4", "H5", "H6", "HEADER", "MAIN", "NAV", "P", "SECTION", "SPAN",
   ]);
 
+  /**
+   * 永远不渲染的容器，整棵子树跳过。
+   *
+   * 无损的理由：它们的后代根本不生成盒子，既不可见也点不到，现在这套逻辑
+   * （isVisibleEl 要求 w/h ≥ 1）本来也一个都不会收。图标雪碧图的 <defs>/<symbol>
+   * 在真实站点上动辄上千个节点，白扫一遍很亏。
+   */
   const SKIP_SUBTREE = new Set([
     "HEAD", "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE",
     "defs", "symbol", "clipPath", "mask", "pattern", "marker", "linearGradient", "radialGradient", "filter",
   ]);
 
   const shadowOf = (el) => {
+    // 先走便宜的属性访问：open 的 shadow root 绝大多数是这一类
     try {
       if (el.shadowRoot) return el.shadowRoot;
     } catch {}
@@ -196,6 +330,13 @@ function pageAgent(op, arg) {
     return null;
   };
 
+  /**
+   * 深度遍历：本 root 的元素按文档序访问，遇到 shadow host 就地递归进去。
+   *
+   * 用 TreeWalker 而不是 querySelectorAll("*")：后者要把几万个节点先物化成一个
+   * NodeList 再逐个下标取（实测 4.6ms/3 万节点），TreeWalker 边走边给（1.5ms），
+   * 而且能在过滤器里对不渲染的子树直接 REJECT，整棵不下去。
+   */
   const isSvgEl = (el) =>
     (typeof SVGElement !== "undefined" && el instanceof SVGElement) ||
     String((el && el.namespaceURI) || "") === "http://www.w3.org/2000/svg";
@@ -216,17 +357,20 @@ function pageAgent(op, arg) {
     const doc = root.ownerDocument || document;
     let w = null;
     try {
-      w = doc.createTreeWalker(root, 1 , {
+      w = doc.createTreeWalker(root, 1 /* SHOW_ELEMENT */, {
+        // 我们自己画的操作光标（见 cursorAgent）整棵跳过：它是覆盖层，不是页面内容。
+        // 比 tagName 那个 Set 多一次字符串比较，但 id 是属性直读，比 hasAttribute 便宜
         acceptNode: (el) => {
-          if (SKIP_SUBTREE.has(el.tagName) || el.id === "__aic_cursor__") return 2 ;
-          if (pruneHidden && isPrunableHiddenSubtree(el)) return 2 ;
-          return 1 ;
+          if (SKIP_SUBTREE.has(el.tagName) || el.id === "__aic_cursor__") return 2 /* FILTER_REJECT */;
+          if (pruneHidden && isPrunableHiddenSubtree(el)) return 2 /* FILTER_REJECT */;
+          return 1 /* FILTER_ACCEPT */;
         },
       });
     } catch {
       w = null;
     }
     if (!w) {
+      // 极老的实现没有 TreeWalker 时退回老路，功能不变、只是慢一点
       let list;
       try {
         list = root.querySelectorAll("*");
@@ -275,6 +419,7 @@ function pageAgent(op, arg) {
     }
   };
 
+  // ------------------------------------------------------------ 元素描述
   const txt = (el) => {
     try {
       return String(el.innerText || el.textContent || "").trim().replace(/\s+/g, " ");
@@ -283,6 +428,7 @@ function pageAgent(op, arg) {
     }
   };
 
+  /** 给人和模型看的元素标识，报错时用它指认「谁挡住了你」 */
   const desc = (el) => {
     if (!el) return "(空)";
     let s = "<" + String(el.tagName || "?").toLowerCase();
@@ -310,6 +456,7 @@ function pageAgent(op, arg) {
     }
   };
 
+  /** 统一成 {x,y,w,h}，同时兼容只给 x/y 不给 left/top 的实现 */
   const box = (el) => {
     let r;
     try {
@@ -328,10 +475,15 @@ function pageAgent(op, arg) {
 
   const accName = (el) => {
     try {
+      // 三条路都要截到 120：aria-label 是站点自己写的字符串，长度没有任何约束——
+      // 实测 Google 搜索页拿到过 "Press / to jump to the search box杭州天气 Choose
+      // what you're giving feedback on…" 这种上百字符的名字。兜底那条早就截了，
+      // 这两条不截，元素表就会被几个长名字吃掉大半预算
       const aria = el.getAttribute("aria-label");
       if (aria) return aria.trim().slice(0, 120);
       const by = el.getAttribute("aria-labelledby");
       if (by) {
+        // 同一个 shadow root 内的 id 只能在该 root 里查
         let root = document;
         try {
           const r = el.getRootNode && el.getRootNode();
@@ -345,6 +497,8 @@ function pageAgent(op, arg) {
         if (t) return t.slice(0, 120);
       }
       if (el.tagName === "INPUT") {
+        // 这几条同样要截：<label> 可以包住整张卡片，它的 textContent 是整卡的文字，
+        // 一个元素就能把元素表的预算吃掉大半（注释里一直说「三条路都截」，实际漏了）
         if (el.labels && el.labels.length) return (el.labels[0].textContent || "").trim().slice(0, 120);
         if (el.placeholder) return el.placeholder.trim().slice(0, 120);
         if (el.type === "image") {
@@ -357,6 +511,8 @@ function pageAgent(op, arg) {
         return String(el.alt || (el.getAttribute && el.getAttribute("alt")) || "").trim().slice(0, 120);
       }
     } catch {}
+    // 可编辑的凭据字段（「把恢复口令粘到这里」那类）：兜底的可访问名就是它自己的文字，
+    // 也就是口令原文。正文那一趟和元素表的 value 都已经把它挡住了，名字这条不挡等于白挡
     let secretCe = false;
     try {
       const ce = el.getAttribute("contenteditable");
@@ -364,6 +520,11 @@ function pageAgent(op, arg) {
     } catch {}
     const t = secretCe ? "" : txt(el).slice(0, 120);
     if (t) return t;
+    // 空的可编辑区兜底：富文本编辑器（Quill / ProseMirror 一类，本仓库的测试页也是）
+    // 的占位文字不写在 placeholder 属性上——那个属性只对 <input>/<textarea> 有效——
+    // 而是 aria-placeholder / data-placeholder，再用 CSS ::before 显示出来。
+    // 不看这两个属性的话，一个还没填的备注框在元素表里就是「没有名字的 textbox」，
+    // 调用方分不出它是哪个框
     try {
       const ce = el.getAttribute("contenteditable");
       if (ce !== null && ce !== "false") {
@@ -374,6 +535,21 @@ function pageAgent(op, arg) {
     return t;
   };
 
+  /**
+   * 这个输入框里装的是不是凭据。
+   *
+   * type=password 只挡得住一半：信用卡号、CVV、有效期、短信验证码用的都是普通
+   * text 输入框（很多站点还刻意用 inputmode=numeric 而不是 password，好让用户
+   * 看得见自己输的卡号）。autocomplete 是这些字段唯一稳定的共同标记——它是
+   * 规范定义的值，浏览器自动填充要靠它，站点不会乱写。
+   *
+   * **这份判据在本文件里有第二份**：cdpElementInfo 注入给 Runtime.callFunctionOn
+   * 的那段（browser_set 的返回值靠它决定回不回显原文）。两处没法共用一个函数——
+   * 这一份跟着 pageAgent 整个被 chrome.scripting 送进页面，那一份是拼进
+   * functionDeclaration 的字符串，各自在不同的 realm 里跑。**改一处必须改另一处**，
+   * 那边留了指回这里的注解。曾经就是没同步：那份漏了 type=hidden，于是 CSRF token、
+   * OAuth 的 state/code、会话标识这些隐藏域从那条路原样返回。
+   */
   const isSecretField = (el) => {
     try {
       const t = String(el.type || "").toLowerCase();
@@ -421,6 +597,10 @@ function pageAgent(op, arg) {
       if (t === "hidden") return "generic";
       return "textbox";
     }
+    // 可编辑区就是个文本框。判据用**属性**而不是 `el.isContentEditable`：后者会继承，
+    // 编辑区里的每一个子元素都是 true，按它判角色会把富文本编辑器里的每个 <p>
+    // 都算成 textbox（收集那一侧的 SEL 同理，见那里的注释）。放在原生标签之后：
+    // `<textarea contenteditable>` 这种写法罕见但存在，原生语义更准
     try {
       const ce = el.getAttribute("contenteditable");
       if (ce !== null && String(ce).toLowerCase() !== "false") return "textbox";
@@ -428,6 +608,8 @@ function pageAgent(op, arg) {
     return "generic";
   };
 
+  // pre 是已经量过的矩形：collectEl 紧接着还要用同一个矩形，重页面上几千个候选
+  // 就是几千次多余的 getBoundingClientRect（强制同步布局，是这一趟最贵的一步）
   const isVisibleEl = (el, pre) => {
     const b = pre || box(el);
     if (b.w < 1 || b.h < 1) return false;
@@ -437,6 +619,10 @@ function pageAgent(op, arg) {
     return true;
   };
 
+  // ------------------------------------------------------------ 命中测试
+  //
+  // document.elementFromPoint 只能看到顶层树：点在 shadow 内容上，它返回的是
+  // shadow host。所以要一层层往里问——ShadowRoot 自己也有 elementFromPoint。
   const deepHit = (doc, x, y) => {
     let node = null;
     try {
@@ -460,6 +646,7 @@ function pageAgent(op, arg) {
     return node;
   };
 
+  /** node 是不是 target 本身或它的后代（向上找时要能跨过 shadow 边界） */
   const inside = (target, node) => {
     let n = node;
     let guard = 0;
@@ -469,7 +656,7 @@ function pageAgent(op, arg) {
       try {
         p = n.parentNode || null;
       } catch {}
-      if (p && p.nodeType === 11) p = p.host || null;
+      if (p && p.nodeType === 11) p = p.host || null; // 越过 shadow 边界
       if (!p) {
         try {
           const r = n.getRootNode && n.getRootNode();
@@ -505,6 +692,12 @@ function pageAgent(op, arg) {
     return false;
   };
 
+  // ------------------------------------------------------------ 帧坐标换算
+  //
+  // 每个帧里的 getBoundingClientRect 都是相对**自己**的视口。CDP 的 Input 事件
+  // 要的是顶层视口坐标，所以要把祖先 iframe 的位置一层层加上去。
+  // 同源时靠 window.frameElement 直接走上去；跨源时这一步会被安全策略挡下，
+  // exact=false，由 service worker 那边用父帧上报的 iframe 矩形来补。
   const frameChain = (px, py, doCheck) => {
     let ox = 0;
     let oy = 0;
@@ -538,11 +731,15 @@ function pageAgent(op, arg) {
         cs = pwin.getComputedStyle(fe) || {};
       } catch {}
       if (r.w < 1 || r.h < 1 || cs.display === "none" || cs.visibility === "hidden") hiddenFrame = true;
+      // iframe 的内容原点 = 边框盒原点 + 边框 + 内边距
       ox += r.x + (fe.clientLeft || 0) + (parseFloat(cs.paddingLeft) || 0);
       oy += r.y + (fe.clientTop || 0) + (parseFloat(cs.paddingTop) || 0);
       if (doCheck && !blocked) {
+        // 外层页面可能有遮罩盖在整个 iframe 上——帧内的 elementFromPoint 看不见它
         const hx = px + ox;
         const hy = py + oy;
+        // 点落在外层视口之外时不做命中测试：那时 elementFromPoint 命中的是别的东西，
+        // 报成「被 X 挡住」会误导。这种情况交给最后的顶层视口越界检查，报 offscreen 更准确
         const pw = pwin.innerWidth || 0;
         const ph = pwin.innerHeight || 0;
         if (hx >= 0 && hy >= 0 && hx < pw && hy < ph) {
@@ -550,6 +747,8 @@ function pageAgent(op, arg) {
           try {
             hit = pwin.document.elementFromPoint(hx, hy);
           } catch {}
+          // 只比 hit !== fe：父文档的 elementFromPoint 永远返回不到 iframe **内部**的
+          // 节点（那是另一棵文档树），原来那句 fe.contains(hit) 恒为假
           if (hit && hit !== fe) blocked = desc(hit);
         }
       }
@@ -565,6 +764,18 @@ function pageAgent(op, arg) {
     return { ox, oy, exact: atTop, blocked, topViewport, hiddenFrame };
   };
 
+  /**
+   * 滚动一律用 behavior:"instant"，绝不用默认值。
+   *
+   * 页面（或任意一层滚动容器）设了 `scroll-behavior: smooth` 时，默认的
+   * scrollIntoView 是**动画**的：函数立刻返回，元素还在原处，紧跟着的
+   * getBoundingClientRect 量到的仍是旧坐标——于是判定「滚动后仍在视口外」，
+   * 整页折叠线以下的元素**全都点不了**。这是 offscreen 误报的头号原因，实测：
+   * smooth 页面上 scrollIntoView() 之后元素 y 仍是 2666（视口高 810），
+   * 换成 behavior:"instant" 立刻变成 726。
+   *
+   * 老浏览器不认这个枚举值会抛 TypeError，所以逐级降级，功能不变只是可能又变回动画。
+   */
   const scrollIn = (el, block) => {
     const inline = block === "center" ? "center" : "nearest";
     try {
@@ -582,6 +793,7 @@ function pageAgent(op, arg) {
     return false;
   };
 
+  /** 元素在内层 iframe 里时，祖先 iframe 自己也得滚进可视区，否则算出的坐标在视口外 */
   const scrollAncestorFrames = () => {
     let w = W;
     let guard = 0;
@@ -602,6 +814,7 @@ function pageAgent(op, arg) {
     }
   };
 
+  /** 向上一层：普通父元素 → （mock 里的）parentNode → 越过 shadow 边界到宿主 */
   const parentOf = (n) => {
     let p = null;
     try {
@@ -622,6 +835,16 @@ function pageAgent(op, arg) {
     return p;
   };
 
+  /**
+   * 找出「把这个元素裁在可视区之外」的那个祖先容器，并判断它还能不能滚。
+   *
+   * offscreen / occluded 报错必须靠它把两件事分开——下一步做什么完全不同：
+   *   · 容器还能滚（overflow:auto/scroll/hidden 且 scrollHeight > clientHeight）
+   *     → 滚那个容器就能把它露出来
+   *   · 容器滚不动（overflow:clip，或内容本来就没超出）
+   *     → 这个元素在当前视图下**根本露不出来**，再怎么滚也没用，得换入口
+   * 笼统报一句 occluded 会让人去找根本不存在的遮罩。
+   */
   const clipperOf = (el) => {
     const eb = box(el);
     let n = parentOf(el);
@@ -649,6 +872,7 @@ function pageAgent(op, arg) {
     return null;
   };
 
+  /** 自己或祖先是 fixed/sticky 时，滚页面改变不了它的位置——报错要说清这一点 */
   const stuckOf = (el) => {
     let n = el;
     let guard = 0;
@@ -660,6 +884,11 @@ function pageAgent(op, arg) {
     return null;
   };
 
+  // ------------------------------------------------------------ 可操作性
+  //
+  // 这一段存在的唯一理由：以前 click 只要能算出坐标就报成功，于是
+  // 「点在遮罩上」「点了个 disabled 按钮」都会返回 {"clicked": "..."}。
+  // 带着用户登录态在真实站点上，这种「静默做错事」比报错危险得多。
   const disabledOf = (el) => {
     try {
       if (el.disabled === true) return "disabled 属性";
@@ -669,6 +898,10 @@ function pageAgent(op, arg) {
     return null;
   };
 
+  /**
+   * 把「为什么露不出来」压成可跨进程传输的纯数据。
+   * 结果要经结构化克隆回 service worker，DOM 元素传过去只会变成 {}，所以只留描述串。
+   */
   const clipNote = (el) => {
     const c = clipperOf(el);
     const s = stuckOf(el);
@@ -682,9 +915,16 @@ function pageAgent(op, arg) {
     const vw = W.innerWidth || 0;
     const vh = W.innerHeight || 0;
 
+    // 先滚进视口再判断——大量元素只是还没滚到，不是真的不可操作
     let b = box(el);
     let scrolled = false;
     const offscreen = (r) => r.x + r.w <= 0 || r.y + r.h <= 0 || r.x >= vw || r.y >= vh;
+    // 矩形和视口有交叠、但沿被裁的那条轴只露出不足 SLIVER_MIN_PX 的一条窄边。
+    // 命中测试照样能从这条窄边里找到「技术上命中目标」的采样点，可那个点离元素
+    // 边缘只剩一两像素：坐标要经取整 + 跨进程换算才变成下发的位置，差出 1px 就
+    // 落在邻居身上（下发的命中测试和 elementFromPoint 不是同一套量化，DPR 非整时
+    // 尤其如此）。所以窄边不算「可见」，先滚出来再量；滚不动（根滚动器已到头、
+    // 容器 clip）就按原样继续，后面的检查照旧有机会拦。
     const SLIVER_MIN_PX = 6;
     const sliver = (r) => {
       if (r.x < 0 && r.x + r.w > 0 && r.x + r.w < SLIVER_MIN_PX) return true;
@@ -701,6 +941,18 @@ function pageAgent(op, arg) {
         scrolled = scrollIn(el, "center") || scrolled;
         b = box(el);
       } else {
+        // 矩形在视口里、但被一个**还能滚的**祖先容器裁着：同样先试着露出来。
+        //
+        // 不试的话，「拦下来」还是「点得到」完全取决于元素恰好在不在视口里——
+        // 因为矩形一旦掉到折线以下就会走上面那个分支，而 scrollIntoView 本来就
+        // **把所有可滚祖先一起滚**，容器顺带就滚开了、点击照样成功。
+        // 实测过同一个按钮的两种结局：视口 657px 时矩形在视口内 → 报 clipped 拦下；
+        // 前面的用例往页面里插了两个元素、矩形掉到 700px → 容器被一起滚开、点击成功。
+        // 同一个操作在两种几何下结论相反，是这里最该消掉的不确定性。
+        //
+        // 统一成「先试着露出来，露不出来才报 clipped」。安全网仍在：坐标是滚完
+        // 重新量的，下发那一刻还有 clickVerified 确认事件真落在目标身上——
+        // 虚拟滚动把节点换掉的情况骗不过它。
         const c0 = clipperOf(el);
         if (c0 && c0.canScroll) {
           scrolled = scrollIn(el, "center") || scrolled;
@@ -712,6 +964,7 @@ function pageAgent(op, arg) {
     const center = { x: Math.round(b.x + b.w / 2), y: Math.round(b.y + b.h / 2) };
     if (force) return { ok: true, x: center.x, y: center.y, scrolled, forced: true };
 
+    // 1) 可见
     if (b.w < 1 || b.h < 1) {
       return { code: "hidden", msg: `尺寸为 0（${Math.round(b.w)}×${Math.round(b.h)}）`, scrolled };
     }
@@ -722,10 +975,12 @@ function pageAgent(op, arg) {
     }
     if (String(s.opacity) === "0") return { code: "hidden", msg: "CSS opacity:0", scrolled };
 
+    // 2) 未禁用
     const dis = disabledOf(el);
     if (dis) return { code: "disabled", msg: dis, scrolled };
     if (s.pointerEvents === "none") return { code: "pointerEvents", msg: "CSS pointer-events:none", scrolled };
 
+    // 3) 在视口内（取元素与视口的交集）
     const ix0 = Math.max(0, b.x);
     const iy0 = Math.max(0, b.y);
     const ix1 = Math.min(vw, b.x + b.w);
@@ -735,10 +990,14 @@ function pageAgent(op, arg) {
         code: "offscreen",
         msg: `滚动后仍在视口外（元素在 ${Math.round(b.x)},${Math.round(b.y)} 尺寸 ${Math.round(b.w)}×${Math.round(b.h)}，视口 ${vw}×${vh}）`,
         scrolled,
+        // 「滚不进去」有好几种完全不同的成因，笼统报 offscreen 等于没说。见 clipperOf / stuckOf。
+        // 注意只回描述字符串：结果要跨进程结构化克隆，DOM 元素传不过去（会变成 {}）
         ...clipNote(el),
       };
     }
 
+    // 4) 未被遮挡：中心点优先；被挡就在可见区域里换几个点再试
+    //    （长链接换行、元素中间压着个图标这类情况，只试中心点会误报）
     const cx = (ix0 + ix1) / 2;
     const cy = (iy0 + iy1) / 2;
     const dx = Math.max(1, (ix1 - ix0) / 4);
@@ -767,6 +1026,10 @@ function pageAgent(op, arg) {
       }
       if (blocker === undefined) blocker = hit || null;
     }
+    // 元素矩形明明在视口里、却一个采样点都命中不到自己，最常见的原因不是「被谁盖住」
+    // 而是**被祖先容器裁掉了**（overflow:clip/hidden）——它的 getBoundingClientRect
+    // 照样报一个视口内的位置，但那块像素根本没画出来。
+    // 这两种情况下一步做的事完全相反（关遮罩 vs 滚容器/换入口），必须分开报。
     const note = clipNote(el);
     if (note.clippedBy) {
       return {
@@ -854,6 +1117,22 @@ function pageAgent(op, arg) {
     return `不可操作：${who} ${res.msg || ""}`;
   };
 
+  // ---------------------------------------------------------------- ref 槽位
+  //
+  // ref 号和元素是**永久绑定**的：同一个元素在这一页里永远是同一个号，新元素
+  // 追加到末尾，元素离开 DOM 就把槽位置空（不搬动别人）。
+  //
+  // 老做法是每次 read_page 从 1 开始重建，那有两个后果，一个坑人一个害人：
+  //   · 坑人：拿到的 ref 只在「下一次 read_page 之前」有效，用户被迫反复重读，
+  //     十几次调用里大半不是为了看内容，只是为了刷新 ref。
+  //   · 害人：页面顶部**插进来一个新元素**（横幅、通知、加载完才出现的按钮），
+  //     后面所有编号整体位移一格 —— 旧的 ref_1 现在指向那个新元素，而 click
+  //     照样返回 {"clicked": "ref_1 …"} 报告成功。实测复现过：页面上真正被点的是
+  //     后插进来的那个按钮。这正是本项目最忌讳的「报成功、做错事」。
+  // 绑死之后两件事一起解决：旧 ref 只要元素还在就一直能用，而且永远不会改指别人。
+  //
+  // 定义放在分派之前（而不是跟 snapshot 挤在一起），是因为 locate（按选择器寻址）
+  // 也要往这张表里登记元素——两条路共用同一张表，同一个元素拿到的号才不会打架。
   const slots = W.__aicRefs || (W.__aicRefs = []);
   let slotIndex = W.__aicRefIndex;
   if (!slotIndex) {
@@ -874,6 +1153,18 @@ function pageAgent(op, arg) {
     return n;
   };
 
+  // ------------------------------------------------------------------ 分派
+
+  /**
+   * 只量矩形，什么检查都不做。
+   *
+   * service worker 拿它做「元素停稳了没有」的采样：resolve 量完坐标之后要经好几次
+   * 进程往返才真的下发点击，中间页面还在动的话坐标就过期了。
+   * 为什么采样放在 SW 而不是页面里：**真实标签页里 requestAnimationFrame 会停**——
+   * 窗口被遮挡/后台时实测 400ms 内 rAF 触发 0 次而 setTimeout 触发 24 次，
+   * 把等待写在页面里靠 rAF 驱动，会让 click 整整挂死到 60s 超时（实测踩过）。
+   * SW 自己的定时器不受页面节流影响，这条路才是可靠的。
+   */
   if (op === "boxof") {
     const el = (W.__aicRefs || [])[Number(A.idx) - 1];
     if (!el) return { ok: false };
@@ -881,13 +1172,34 @@ function pageAgent(op, arg) {
     return { ok: true, box: [Math.round(b.x), Math.round(b.y), Math.round(b.w), Math.round(b.h)] };
   }
 
+  /**
+   * 下发前后各来一趟：记录浏览器**自己**在下发那一刻命中的是谁。
+   *
+   * 为什么光有下发前的检查不够：坐标是在页面里量的，回到 service worker 再经 CDP
+   * 下发，中间隔着好几次进程往返。这期间页面只要动一下（平滑滚动残留的那一帧、
+   * 懒加载撑开布局、迟到的遮罩），坐标就过期了，而工具照样报成功。
+   * 实测真机上 15 次里 14 次如此：click 事件确实合成了，但 mousedown 的 target
+   * 是页面里的垫片 <div>，不是那个按钮——「报成功、做错事」最隐蔽的一种。
+   *
+   * 判据取 pointerdown/mousedown 的 target：那是浏览器在真正下发的瞬间做的命中测试，
+   * 比我们事先算的任何东西都硬。两个都记是因为页面在 pointerdown 里
+   * preventDefault() 会把后面的 mousedown 吃掉（拖拽类库常这么写）。
+   * 顺带记 click 有没有被合成——按下和抬起之间要是元素动了，Chrome 就不合成 click。
+   *
+   * 监听器只装一次并常驻（装了就摘、摘了再装会在页面上留下痕迹，也更容易漏），
+   * 靠 armed 开关控制记不记。
+   */
   if (op === "witness") {
     const KINDS = ["pointerdown", "mousedown", "click"];
     let w = W.__aicWitness;
     if (!w) {
       w = W.__aicWitness = { armed: false, onTarget: [], elsewhere: [], el: null, fn: null };
+      // 全局这一路只用来「事后说清实际打在了什么上面」，不用来判定命中。
+      // 它看到的 target 会被 shadow DOM 重定向成宿主元素，拿它判命中会冤枉
+      // 所有 shadow 里的元素（mock 里当场就抓到了这一条）。
       const global = (e) => {
         if (!w.armed) return;
+        // 没有 target 的事件说明不了「打在了谁身上」，记下来只会让判定变成瞎猜
         if (!e || !e.target) return;
         if (w.el && sameControl(w.el, e.target)) {
           if (w.onTarget.length < 8 && !inside(w.el, e.target)) w.onTarget.push(e.type);
@@ -950,6 +1262,9 @@ function pageAgent(op, arg) {
       if (!el) return { ok: false };
       w.beforeState = snapState(el);
       w.beforePopups = countPopups();
+      // 判定命中只认**挂在目标元素自己身上**的这一路。
+      // 事件路径上只要经过它（它自己或它的后代被打中），这个监听器就会响；
+      // 而且不受 shadow 重定向影响——closed shadow root 里的元素也照样认得出。
       const fn = (e) => {
         if (!w.armed || w.onTarget.length >= 8) return;
         w.onTarget.push(e && e.type);
@@ -1013,6 +1328,7 @@ function pageAgent(op, arg) {
 
     scrollAncestorFrames();
     const res = actionable(el, !!A.force);
+    // 每条返回都带上此刻量到的矩形：SW 据此判断「量完到下发之间元素动没动」
     const rb = box(el);
     const nowBox = [Math.round(rb.x), Math.round(rb.y), Math.round(rb.w), Math.round(rb.h)];
     if (!res.ok)
@@ -1054,14 +1370,39 @@ function pageAgent(op, arg) {
     };
   }
 
+  /**
+   * 按 CSS 选择器在本帧里找元素，登记成 ref 槽位，只把槽位号报上去。
+   *
+   * 为什么只做「找到是哪一个元素」这一步，不自己量坐标、更不自己下发点击：
+   * click 的全部保证（滚进视口、等停稳、遮挡/禁用/裁剪检查、下发后验命中）都长在
+   * ref → 坐标那条管线上。selector 要是自带一条平行路径，两条路的行为迟早分叉，
+   * 而分叉出去的那一半没有任何校验兜底——那正是本项目最忌讳的「报成功、做错事」。
+   * 所以这里把选择器**变成一个真 ref**，后面原样走 resolve / boxof / witness，
+   * 一项检查都不少，selector 和 ref 的点击质量完全相同。
+   *
+   * 槽位来自 slotFor，和 read_page 用的是同一张表：同一个元素永远是同一个号，
+   * 所以报上去的 ref 之后还能接着用，也不会和 read_page 给出的号打架。
+   */
+  // contenteditable 按**属性**收，不按 `el.isContentEditable` 收：后者会继承，
+  // 编辑区里的每个子元素都是 true，按它收会把富文本编辑器里的每个 <p>、每个 <span>
+  // 都列成一条，元素表的名额瞬间被一个编辑器吃光。`:not([contenteditable="false"])`
+  // 排掉的是「在可编辑区里挖一块只读」的写法。裸 `contenteditable`（不写值）和
+  // `plaintext-only` 都算可编辑，所以不能只匹配 ="true"。
+  // 下游（cdpElementInfo 的 kind 判定、set_value 的 contenteditable 分支）本来就支持它，
+  // 缺的只是上游没把它列进元素表——于是「页面上明明有个备注框，读页面读不到」
   const SEL =
     'a[href], area[href], button, input:not([type="hidden" i]), select, textarea, summary, [role], [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false" i])';
+  // 真交互控件选择器（不含纯 [role] 与裸 [tabindex]）：既用来放行 <a href role="listitem"> /
+  // <div onclick>，也用来识别包裹着子交互控件的焦点阱/弹窗外框容器
   const TRUE_INTERACTIVE_SEL =
     'a[href], area[href], button, input:not([type="hidden" i]), select, textarea, summary, [onclick], [contenteditable]:not([contenteditable="false" i])';
   const CURSOR_WRAPPER_TAGS = new Set([
     "HTML", "BODY", "MAIN", "SECTION", "ARTICLE", "NAV", "ASIDE", "HEADER", "FOOTER",
     "UL", "OL", "TABLE", "TBODY", "THEAD", "TFOOT", "TR", "FORM", "FIELDSET",
   ]);
+  // 明确的**非交互**角色：纯语义/结构/装饰。它们靠 [role] 混进候选，占着元素表的名额，
+  // 真正能点的东西被挤到 maxElements 之外——列表页、卡片流上一挤就是几十个。
+  // 只列没有任何交互语义的那些；拿不准的（menuitem、tab、option、treeitem…）一律不列
   const NONINTERACTIVE_ROLES = {
     presentation: 1, none: 1, list: 1, listitem: 1, group: 1, region: 1, main: 1, img: 1,
     banner: 1, contentinfo: 1, navigation: 1, article: 1, complementary: 1, separator: 1,
@@ -1099,6 +1440,10 @@ function pageAgent(op, arg) {
       if (!isVisibleEl(el, b)) return null;
       const role = roleOf(el);
       const roleLow = String(role).toLowerCase();
+      // [role] 什么角色都收，但纯语义角色（列表、分区、图片、generic…）默认不占元素表名额。
+      // 真交互控件（<a href role="listitem">、<div onclick> 等）无条件放行；
+      // 裸 tabindex="0" 的 generic 元素仅放行非滚动且不含子交互控件的叶节点自定义小部件，
+      // 剔除 FocusTrap / ScrollArea / 表格滚动外框等容器，防止刷屏挤占 maxElements。
       if (NONINTERACTIVE_ROLES[roleLow] && (!allowExplicitRole || roleLow !== allowExplicitRole)) {
         let isTrueCtrl = false;
         try {
@@ -1368,11 +1713,20 @@ function pageAgent(op, arg) {
       };
     }
     const all = Array.prototype.slice.call(list || []);
+    // 光 DOM 里一个都没有，才去穿 shadow：querySelectorAll 穿不透 shadow 边界，
+    // 而 read_page 是看得见影子里的元素的——两边的可达范围不该差一截，
+    // 否则「read_page 列得出来、selector 却说没有」会像个 bug。
+    // 只在没命中时才花这趟遍历的钱（重页面上几十毫秒）。
     if (!all.length) {
       const bud = { n: 0, max: 30000, stop: false };
       queryShadowRoots(document, sel, all, bud);
     }
     if (!all.length) return { notFound: true, url: location.href, count: 0, hasFrames: hasAnyFrames() };
+    // 匹配到多个时取**第一个可见的**，而不是文档序第一个。
+    // 真实站点上「同一个选择器在折叠面板/移动端副本里还有一份隐藏的」极常见，
+    // 取第一个就会点到那份隐藏的上面，然后报 hidden——看起来像选择器写错了。
+    // 一个可见的都没有就退回第一个，让后面的可操作性检查去说清「为什么不可见」，
+    // 那句话比在这里含糊地说「没找到」有用得多。
     const visible = [];
     for (const el of all) {
       try {
@@ -1800,11 +2154,15 @@ function pageAgent(op, arg) {
     };
   }
 
+  // 只收「本帧收到了哪些身份 token」。跨源帧的坐标要靠父帧那条链拼，
+  // 而 postMessage 是下一个任务才送达，所以必须有这么一趟单独的、极便宜的回收。
   if (op === "collect") {
     listenProbe();
     return { got: (W.__aicGot || []).slice(), url: location.href };
   }
 
+  // 把本帧里某个 iframe 元素滚进视口。跨源子帧自己够不着承载自己的那个 iframe，
+  // 只能请父帧代劳——按 token 找，不按 URL 找（URL 会认错人）
   if (op === "scrollframe") {
     const el = (W.__aicKidEls || {})[String(A.tok)];
     if (!el) return { ok: false };
@@ -1813,7 +2171,11 @@ function pageAgent(op, arg) {
     return { ok: true, ...measureFrameEl(el) };
   }
 
+  // 给目标元素临时打一个记号，让 SW 能用 CDP 的穿帧命中测试确认「打到的就是它」。
+  // 跨源帧里的元素只有这一条路能查外层遮罩：帧内的 elementFromPoint 看不见外层，
+  // 父帧文档又拿不到。用完立刻擦掉。
   if (op === "markhit") {
+    // tok 给的是「本帧里那个 iframe 元素」，idx 给的是「本帧里那个 ref 元素」
     const el = A.tok ? (W.__aicKidEls || {})[String(A.tok)] : (W.__aicRefs || [])[Number(A.idx) - 1];
     if (!el) return { ok: false };
     try {
@@ -1825,10 +2187,15 @@ function pageAgent(op, arg) {
     }
   }
 
+  // ref_N（read_page 的槽位号）→ CDP 句柄的桥：给槽位元素打一个随机名的临时属性，
+  // SW 侧再用 DOM.performSearch 按这个属性把它换成 backendNodeId（见 handleFromRef）。
+  // 和上面的 markhit 是同一套做法，用途相反：那个是给命中测试留记号，
+  // 这个是把「页面里的槽位」翻译成「CDP 的节点」。clear:true 是收尾摘记号那一趟。
   if (op === "stampref") {
     const el = (W.__aicRefs || [])[Number(A.idx) - 1];
     if (!el) return { ok: false };
     try {
+      // 已经离开 DOM 的元素打了记号也搜不到，当场说不行，别让 SW 白搜一趟再报一个更糊的错
       if (el.isConnected === false) return { ok: false };
       if (A.clear) el.removeAttribute(String(A.attr));
       else el.setAttribute(String(A.attr), "");
@@ -1854,6 +2221,31 @@ function pageAgent(op, arg) {
     return { ok: true, hit: desc(hit), viewport: { w: vw, h: vh } };
   }
 
+  /**
+   * DOM 沉降的「观察」这一半：挂一个 MutationObserver 只记两件事——
+   * 变过多少次、最后一次是什么时候。判定「连续安静够久了没有」在 SW 侧做，
+   * 这里每被问一次就报一次「已经安静了多少毫秒」。read_page 的 settleMs 走这条路。
+   *
+   * 为什么观察在页面、计时在 SW（两半都放一边都不行）：
+   *   · 观察只能在页面。SW 够不着 DOM 的变更通知，退而求其次只能反复取快照做比对，
+   *     而「结构一样但整块换过一轮」这种变动比对不出来——那正是客户端渲染的常态。
+   *   · 计时只能在 SW。后台标签页的 setTimeout 会被 Chrome 节流（隐藏满 5 分钟起
+   *     intensive throttling 把定时器对齐到**每分钟**一次），把「连续安静 500ms」
+   *     写成页面里的 setTimeout(500)，在这种标签页上要睡到下一个整分钟才醒；
+   *     更糟的是总预算也是个定时器，跟着一起失灵，「最多等 3 秒」当场变成空话。
+   *     agent 开的标签页大半时间就是后台标签页，这不是边角情况。
+   *     SW 自己的定时器不受页面节流影响——和 resolveRef 那段「采样放 SW」同一个道理。
+   *   MutationObserver 的回调是微任务，不受定时器节流影响，所以「记录」放在页面里是稳的。
+   *
+   * 观察范围一律是整个 document，即使调用方给了 container：container 说的是
+   * 「读哪一棵子树」，而页面正在异步渲染时那棵子树本身可能还没出现、或正被整棵换掉，
+   * 把观察钉在容器元素上，容器一被替换观察就落空了（还看不出来）。代价是容器外的
+   * 变动也算数，由 SW 侧的总预算兜住。
+   *
+   * 谁来拆：read_page 由紧随其后的 snapshot 顺手拆（省一次往返，见下面 wantElements 那段）。
+   * find({settleMs}) 后面没有快照，SW 也可能中途被回收——那两种都靠页面侧的自拆
+   * （安静页面用定时器，一直在变的页面用回调里那道 30s 判定）。
+   */
   if (op === "settle") {
     const now = Date.now();
     if (A && A.stop) {
@@ -1869,11 +2261,17 @@ function pageAgent(op, arg) {
       }
       return { ok: true, stopped: true, isTop: !W.top || W === W.top, url: location.href };
     }
+    // 自拆定时器：MV3 的 SW 随时被回收，而 find({settleMs}) 这条路后面**没有快照**
+    // 来收摊（read_page 靠紧随其后的 snapshot 拆）。安静的页面上观察器回调一次都不跑，
+    // 光靠回调里那道 30s 判定等于永远不拆——每次 find 都在每一帧上多挂一个观察器，
+    // 而且它一直持有整份 document（2026-09-02 加）。
+    // 用页面自己的定时器：这是纯清理，被后台节流推迟几十秒也无所谓；真正的计时
+    // 仍然在 SW 侧（页面定时器不可信那条理由针对的是判定，不是收摊）。
     const armSelfDestruct = (st) => {
       try {
         if (st.timer) clearTimeout(st.timer);
         st.timer = setTimeout(() => {
-          if (W.__aicSettle !== st) return;
+          if (W.__aicSettle !== st) return; // 已经被别人收走了
           try {
             st.obs.disconnect();
           } catch (e) {}
@@ -1881,6 +2279,8 @@ function pageAgent(op, arg) {
         }, 30000);
       } catch (e) {}
     };
+    // 我们自己画的操作光标/光晕（覆盖层自愈、租约淡出、每次动作的箭头移动）不算
+    // 页面变动：不排除的话，renewOverlay 每续一次租都把沉降推后一整个 settleMs
     const isOursMutation = (r) => {
       try {
         const t = r && r.target;
@@ -1903,6 +2303,8 @@ function pageAgent(op, arg) {
         url: location.href,
       };
     }
+    // 第一趟只负责装上观察器，一律回 quietMs:0：装上之前页面变没变过我们无从得知，
+    // 不能替它宣称「已经安静了一会儿」——那正好是最该被识破的那种旧 DOM
     let obs = null;
     try {
       obs = new MutationObserver((recs) => {
@@ -1911,6 +2313,10 @@ function pageAgent(op, arg) {
         if (recs && recs.length && recs.every(isOursMutation)) return;
         st.n++;
         st.at = Date.now();
+        // 自拆保险：MV3 的 service worker 随时会被回收，回收了就没人来收摊，
+        // 观察器会一直挂在用户的页面上。超过 30s 没人来问就自己拆掉。
+        // 判定写在回调里而不是另起一个定时器：不变动的页面上它一次都不跑（零开销），
+        // 而真在疯狂变动的页面上它每次都跑——需要收摊的正是后者。
         if (st.at - st.polledAt > 30000) {
           try {
             if (st.timer) clearTimeout(st.timer);
@@ -1925,9 +2331,14 @@ function pageAgent(op, arg) {
         childList: true,
         subtree: true,
         attributes: true,
+        // characterData 也要看：read_page 交出去的正文和可访问名都是由文本节点决定的，
+        // 「只有文字变了」（倒计时、金额、状态字、流式输出的回答）在另外三项里一个都
+        // 看不见，不观察它就会在文字还在刷的时候宣称「稳了」，交出一份旧正文
         characterData: true,
       });
     } catch (e) {
+      // 装不上（内核太老、页面把 MutationObserver 改写过）就如实说没等成，
+      // 绝不假装等过——SW 侧会把这一帧一直算作「没安静」
       return { ok: false, why: String((e && e.message) || e).slice(0, 120), isTop: !W.top || W === W.top, url: location.href };
     }
     W.__aicSettle = { obs, n: 0, at: now, polledAt: now, timer: null };
@@ -1935,14 +2346,31 @@ function pageAgent(op, arg) {
     return { ok: true, quietMs: 0, mutations: 0, isTop: !W.top || W === W.top, url: location.href };
   }
 
+  // ---- snapshot / frames：都要几何信息，只有 snapshot 额外收集元素与正文 ----
+
   const budget = { n: 0, max: 30000, stop: false };
   const cursorBudget = { n: 0 };
   const items = [];
+  // 本帧里够格的元素总数（不看上限）。超上限之后只加这个数、不再取名字和坐标——
+  // 光给一个 elementsTruncated 布尔，调用方根本判断不出该把 maxElements 调到多大
   let total = 0;
   const wantElements = op === "snapshot";
+  // 同 maxText，按「有没有传」判断：0 的本意是「只要正文，别给元素表」，
+  // 用 `|| 200` 会把它吃成默认值。0 时照常走一遍 walk（只累加 total，不 slotFor、
+  // 不量坐标、不算可访问名——花钱的是那几步），好让返回值里仍有 elementsTotal
   const wantMaxEl = Number(A.maxElements);
-  const maxEl = Number.isFinite(wantMaxEl) ? Math.max(0, wantMaxEl) : 200;
+  const maxEl = Number.isFinite(wantMaxEl) ? Math.max(0, wantMaxEl) : 200; // 兜底值与 DEFAULT_MAX_ELEMENTS 对齐
 
+  // ------------------------------------------------------------------ 子树限定
+  //
+  // container 给了就只收这棵子树里的元素和正文。存在的理由：浮层/对话框打开之后，
+  // 底下那一整页元素**还挂在 DOM 里**——实测海德堡大学选课页打开筛选浮层：全页 593 个
+  // 可交互元素，浮层里的「Apply filters」排在文档序第 548 位，默认上限 200 根本够不着，
+  // 于是浮层里的按钮一个 ref 都拿不到，也就一个都点不了。
+  //
+  // 匹配不到就如实报上去（containerMatched:false），**绝不静默回落到整页**：那样调用方
+  // 会以为自己读的是子树、实际读的是全页，是最坏的一种失败方式。
+  // 多帧：选择器通常只命中其中一帧，别的帧报 false 是正常的，由 SW 侧汇总后再判断。
   const containerSel =
     wantElements && typeof A.container === "string" && A.container.trim() ? A.container.trim() : "";
   let containerEl = null;
@@ -1951,11 +2379,16 @@ function pageAgent(op, arg) {
     try {
       containerEl = document.querySelector(containerSel) || null;
     } catch {
-      containerInvalid = true;
+      containerInvalid = true; // 选择器语法就是错的，跟「这一帧里没有」是两回事
     }
   }
 
+  // ref 槽位表在上面（分派之前）就建好了，snapshot 这一趟只额外做一次清理：
   if (wantElements) {
+    // 顺手把沉降观察器拆了。快照是每次 settle 等待之后必然紧跟的一步，在这里拆
+    // 比专门再注入一趟「stop」省一次往返，而且 read_page 中途抛错也不会漏拆。
+    // 两个会话盯同一个标签页时，这一趟可能拆掉另一个会话正在用的观察器——后果只是
+    // 那边下一次轮询发现观察器没了、重装、重新从 0 开始等（最多多等一轮），不会误报稳定
     const st = W.__aicSettle;
     if (st && st.obs) {
       try {
@@ -1966,6 +2399,8 @@ function pageAgent(op, arg) {
       } catch {}
       W.__aicSettle = null;
     }
+    // 已经离开 DOM 的槽位置空：既释放引用（不然长页面反复重绘会一直攒着死节点），
+    // 又保证幸存槽位的编号纹丝不动
     for (let i = 0; i < slots.length; i++) {
       const e = slots[i];
       if (!e) continue;
@@ -1975,6 +2410,8 @@ function pageAgent(op, arg) {
       } catch {}
       if (gone) slots[i] = null;
     }
+    // 极端情况（无限滚动列表刷了几万个节点）下整体重置，宁可让旧 ref 明确报失效，
+    // 也不要让槽位数组无限涨
     if (slots.length > 20000) {
       slots.length = 0;
       try {
@@ -1997,6 +2434,8 @@ function pageAgent(op, arg) {
       } catch {}
     }
     total++;
+    // 超上限之后到此为止：不 slotFor（不能给根本不返回的元素占 ref 号）、
+    // 不量坐标、不算可访问名——那几步才是花钱的地方，光计数几乎不花钱
     if (items.length >= maxEl) return;
     const item = {
       i: slotFor(el),
@@ -2007,9 +2446,17 @@ function pageAgent(op, arg) {
     try {
       if ((el.tagName === "A" || el.tagName === "AREA") && el.href) item.href = String(el.href).slice(0, 300);
       if (typeof el.value === "string" && el.value) {
+        // 快照层就把凭据挡住，而不是等它流到 trace 再打码：read_page 的返回值会进
+        // 模型上下文、进对话记录，那两处都不该出现密码/卡号/验证码的原文。
+        // 只按 type=password 挡是不够的——银行卡号、CVV、短信验证码用的都是普通
+        // text 输入框，autocomplete 才是它们唯一的共同标记。
         if (isSecretField(el)) item.valueRedacted = `已填写（${el.value.length} 字符，值已隐去）`;
         else item.value = el.value.slice(0, 80);
       } else {
+        // contenteditable 没有 value，内容只在 textContent 里。不取的话元素表上
+        // 所有可编辑区永远显示成空的，调用方看不出填没填、填的对不对。
+        // 打码判据沿用 isSecretField：正文那一趟（raw 里的 [contenteditable] 循环）
+        // 已经把「被 autocomplete 标成凭据的可编辑区」挡住了，元素表不能开个后门
         const ce = el.getAttribute && el.getAttribute("contenteditable");
         if (ce !== null && ce !== undefined && String(ce).toLowerCase() !== "false") {
           const t = String(el.textContent || "").replace(/\s+/g, " ").trim();
@@ -2021,6 +2468,8 @@ function pageAgent(op, arg) {
       }
       if (el.disabled || (el.getAttribute && el.getAttribute("aria-disabled") === "true")) item.disabled = true;
       if (el.type === "checkbox" || el.type === "radio") item.checked = !!el.checked;
+      // <select> 附带紧凑选项摘要：跳过凭据字段（如 autocomplete="cc-exp-month"），单控件上限 20 项、
+      // 整页总预算 120 项，防止几十个长下拉把快照撑爆；超限时显式标 optionsTotal / optionsTruncated。
       if (el.tagName === "SELECT" && !isSecretField(el) && el.options && el.options.length) {
         const opts = Array.prototype.slice.call(el.options);
         const allow = Math.min(opts.length, 20, selectOptionsBudget);
@@ -2095,7 +2544,11 @@ function pageAgent(op, arg) {
     for (let i = 0; i < lightFrames.length; i++) pushFrame(lightFrames[i]);
   } catch {}
 
+  // 子树那一趟先跑：遍历预算（30000 个节点）万一见底，宁可丢掉几个 iframe 的坐标，
+  // 也不能丢掉调用方点名要的那棵子树
   if (containerEl) {
+    // TreeWalker 不会返回 root 自己，而容器本身很可能就是可交互元素（<dialog>、
+    // 带 role 的浮层壳子），这里补一次；它的 shadow root 同理，不补就整棵读不到
     if (!isPrunableHiddenSubtree(containerEl)) {
       visitNode(containerEl);
       const csr = shadowOf(containerEl);
@@ -2112,6 +2565,8 @@ function pageAgent(op, arg) {
           pushFrame(el);
           return;
         }
+        // 帧身份握手要靠这一趟走遍全文档把 iframe 都找出来，所以 container 模式下
+        // 它照跑（不然子树外的 iframe 拿不到 token，坐标就算不出来了），只是不收元素
         if (!wantElements) return;
         visitNode(el);
       },
@@ -2130,21 +2585,47 @@ function pageAgent(op, arg) {
     viewport: { w: W.innerWidth || 0, h: W.innerHeight || 0 },
     offset: { x: chain.ox, y: chain.oy, exact: chain.exact },
     hiddenFrame: chain.hiddenFrame,
+    // 给自己的每个子帧发身份 token，并报出它们各自在本帧视口里的位置
     childFrames: A.nonce ? probeChildFrames(String(A.nonce), frameEls) : [],
+    // 本帧此前收到过的 token（上一趟握手留下的，SW 会再补一趟 collect）
     got: (W.__aicGot || []).slice(),
   };
   if (!wantElements) return base;
 
+  // maxText 必须按「有没有传」判断，不能用 `Number(x) || 20000`：
+  // 传 0 的本意是「只要元素表，别给正文」，而 0 是 falsy，会被当成没传回落到 20000——
+  // 「轻量刷新」这条路于是根本不存在（用户一直以为有，实测下来是没有的）。
   const wantText = Number(A.maxText);
   const maxText = Math.max(0, Number.isFinite(wantText) ? wantText : 20000);
+  // 正文的续读起点。没有它的话，正文一旦被截断，后面那截就**永远拿不回来**了——
+  // 元素表有 maxElements/container 两条退路，eval 有 offset/length，唯独正文是死路：
+  // 调用方只能改用 browser_eval 重取一遍 innerText，而返回值里没有任何东西提示这条路。
+  // 这是本工具最后一处「静默丢失且无逃生舱」，补上它是为了让截断一律可恢复。
+  //
+  // textOffset 只对**顶层帧**有意义。SW 把同一个偏移量下发给每一帧，iframe 要是也按它
+  // 切一刀，它开头那 offset 个字符就任何一趟都拿不到：第一趟被 SW 的总额度挤掉，
+  // 第二趟被这一刀切掉。iframe 段一律从头给，装不装得下由 SW 那边决定。
   const wantTextOff = isTopFrame ? Number(A.textOffset) : 0;
   const rawTextOff = Number.isFinite(wantTextOff) ? Math.trunc(wantTextOff) : 0;
+  // container 给了就连正文也只取这棵子树的：读浮层却灌一整页背景文字，
+  // 既费上下文又容易让人误以为看到的是浮层内容
   const textRoot = containerSel ? containerEl : document.body;
   let raw = "";
   try {
     raw = String((textRoot && textRoot.innerText) || "").replace(/\n{3,}/g, "\n\n").trim();
+    // 正文是整棵树的 innerText，可编辑区里的内容一并端出来。绝大多数时候那正是
+    // 要读的东西（富文本编辑器、评论框），但被 autocomplete 标成凭据的 contenteditable
+    // 不是——「把恢复口令粘到这里」那类控件就长这样。
+    //
+    // 元素表那一趟够不着它：contenteditable 没有 `value`，走不到 valueRedacted 那条
+    // 分支（实测 read_page 的 elements 里根本不列它）。于是同一页上密码框被挡住了、
+    // 可编辑口令框却原样进了模型上下文和对话记录——实测复现过。
+    // 只动被标成凭据的那几个，普通可编辑区一个字都不改（打码正常内容比不打码更难用）。
     for (const ce of document.querySelectorAll("[contenteditable]")) {
       if (!isSecretField(ce)) continue;
+      // 和 raw 走**同一套**归一化（同一个来源还不够）：raw 上面做过
+      // replace(/\n{3,}/g,"\n\n")，这里不做的话，连着 3 个以上换行的口令框
+      // 字符串完全对不上，split/join 一个字都换不掉，凭据原样进模型上下文
       const t = String(ce.innerText || ce.textContent || "")
         .replace(/\n{3,}/g, "\n\n")
         .trim();
@@ -2164,18 +2645,48 @@ function pageAgent(op, arg) {
     elementsTotal: total,
     elementsTruncated: total > items.length || budget.stop,
     ...(canvases.length ? { canvases } : {}),
+    // 遍历预算见底了：total 只是个下限，SW 侧措辞要相应改成「至少」，不能张口就报一个准数
     ...(budget.stop ? { scanIncomplete: true } : {}),
     ...(containerSel ? { containerMatched: !!containerEl } : {}),
     ...(containerInvalid ? { containerInvalid: true } : {}),
     text: raw.slice(textOffset, textOffset + maxText),
+    // 正文总字符数。和 elementsTotal 同一个道理：光给一个 truncated 布尔，
+    // 调用方判断不出还剩多少、要续读几趟
     textTotal: raw.length,
     ...(textOffset || rawTextOff < 0 ? { textOffset } : {}),
     textTruncated: raw.length > textOffset + maxText,
   };
 }
 
-// ---------------------------------------------------------------- 文件上传
 
+// ---------------------------------------------------------------- 文件上传
+//
+// 走 CDP 的 DOM.setFileInputFiles。它只吃**文件路径**，由浏览器进程自己读盘，
+// 文件内容不经过 native messaging——所以「host→扩展单条 1MB」的限制与上传无关，
+// 传 1GB 的文件也不需要分片。（实测确认，见 README「已知限制」）
+//
+// 但它有三个静默做错事的坑，全部实测复现过，必须在这一层拦住：
+//   ① 路径不存在时它照样返回成功，input.files 里会出现一个 size=0 的幽灵文件
+//   ② 单选 input 给多个文件时它只留第一个，不报错
+//   ③ 文件所在目录浏览器进程无权读时（macOS TCC），size 可能对不上真实大小
+// 所以：路径存在性在 MCP server（Node 侧）先查，设置完还要把 input.files 读回来
+// 跟本机的名字/大小逐个对，对不上就报错——绝不只报「成功」。
+
+/**
+ * 在**当前帧**里定位上传目标，校验它确实是 <input type=file>，然后打一个随机属性做标记。
+ *
+ * 为什么要打标记而不是像点击那样取坐标：真实站点的文件输入框十有八九是
+ * display:none 的（外面套一个好看的按钮），按坐标根本定位不到，
+ * 而 setFileInputFiles 对隐藏元素照样有效（实测）。
+ *
+ * 标记留给 CDP 侧用 Runtime.evaluate 把元素捞成 objectId——注入脚本跑在
+ * ISOLATED world，拿不到 CDP 的 objectId，两边只能靠 DOM 属性对接。
+ * 属性挂在共享的 DOM 上，所以隔离世界打的标记主世界/别的会话都看得见，
+ * 「跨帧上传」正是靠这一点串起来的。
+ *
+ * token 传 null = **只探测不改页面**：selector 没指定帧时要先问一圈
+ * 「哪个帧里有这个元素」，那一圈不能在别人的帧上留下属性和监听器。
+ */
 function markFileInputInPage(ref, selector, token) {
   const probeOnly = !token;
   const frameInfo = {
@@ -2197,6 +2708,8 @@ function markFileInputInPage(ref, selector, token) {
     } catch (e) {
       return { ...frameInfo, error: `selector 语法有误（${selector}）：${e.message}` };
     }
+    // 普通 querySelector 穿不进 shadow root，而 web component 做的上传控件正是
+    // 把 <input type=file> 藏在里面。没命中就逐层 shadow root 再找一遍。
     if (!el) {
       const deep = (root) => {
         let hit = null;
@@ -2219,6 +2732,8 @@ function markFileInputInPage(ref, selector, token) {
       if (el) how = `selector ${selector}（在 shadow DOM 里）`;
     }
     if (!el) {
+      // 「本帧里没有」不等于「页面上没有」——外层会再去别的帧里找一圈，
+      // 最终那句面向模型的建议由外层拼（它才知道一共找过几个帧）。
       return { ...frameInfo, notFound: true, error: `本帧里没有匹配 ${selector} 的元素（shadow DOM 里也找过了）。` };
     }
   } else if (ref) {
@@ -2234,6 +2749,7 @@ function markFileInputInPage(ref, selector, token) {
   const tag = String(el.tagName || "").toLowerCase();
   const type = String(el.type || "").toLowerCase();
   if (tag !== "input" || type !== "file") {
+    // 报错时顺便把页面上真正的文件输入框列出来——模型的下一步全靠这行字
     const cands = [];
     const collect = (root) => {
       let all = [];
@@ -2278,13 +2794,27 @@ function markFileInputInPage(ref, selector, token) {
       error: `目标 <input type=file> 处于 disabled 状态，浏览器不会接受文件。页面通常要先完成某个前置步骤才会启用它。`,
     };
 
+  // 探测轮：只回答「这一帧里有没有」，不碰页面
   if (probeOnly) return { ...frameInfo, ok: true, probe: true, how, multiple: !!el.multiple, id: el.id || "", name: el.name || "" };
 
   el.setAttribute(token, "");
+  // 装一个一次性监听器，好在回读时**如实**报告页面到底有没有收到 change。
+  // 不装的话只能假设「Chrome 应该会触发」——这个项目吃过太多次「假设成立」的亏。
+  // 注意用 window 而不是裸 globalThis：注入脚本每次执行都是新作用域，
+  // 只有 window 上的东西能跨两次注入活下来（__aicRefs 也是这么存的）。
   const fired = (window.__aicUploadFired = window.__aicUploadFired || {});
   fired[token] = { change: false, input: false };
   const onChange = () => {
     fired[token].change = true;
+    // 顺手把**这一刻**的 input.files 抓下来。原因是「事后回读」这个设计有个真实的
+    // 盲区：文件确实进去了、change 也确实到了页面，但页面（Ant Design 的 ant-upload
+    // 是典型）常在自己的 change 处理里把整个 input 节点换掉——旧节点脱离文档，新节点
+    // 上没有任何我们的标记。等 readFileInputInPage 跑起来时，两条定位路（regs[token].el
+    // 和按 [token] 遍历 DOM）都会落空，于是把一次**成功的上传**报成「目标消失了」。
+    // 2026-10-12 闲鱼发帖页实测：t=7832 打标记 → t=7840 change 带文件触发 →
+    // t=7847 旧 input 被删、新 input 建出，4/4 复现误报，而缩略图早已在页面上。
+    // 证据只在这一刻存在于这个节点上，所以只能在这里抓；抓了不改变任何判定逻辑，
+    // 只是让回读在「节点没了」时有一条如实的退路（见 readFileInputInPage）。
     try {
       fired[token].filesAtChange = [...el.files].map((f) => ({
         name: f.name,
@@ -2312,6 +2842,7 @@ function markFileInputInPage(ref, selector, token) {
   };
 }
 
+/** 回读 input.files 做验证，顺手把标记属性和监听器清干净（不能在用户页面上留痕） */
 function readFileInputInPage(token) {
   const firedAll = window.__aicUploadFired || {};
   const fired = firedAll[token] || { change: false, input: false };
@@ -2321,6 +2852,7 @@ function readFileInputInPage(token) {
   const reg = regs[token];
   let el = reg && reg.el;
   if (!el || !el.isConnected) {
+    // 兜底：页面可能重新渲染过，按标记再找一遍（含 shadow root）
     const walk = (root) => {
       let hit = null;
       try {
@@ -2341,8 +2873,18 @@ function readFileInputInPage(token) {
     el = walk(document);
   }
   if (!el) {
+    // 节点找不到了。两种成因必须分开，否则会把成功的上传报成失败：
+    //   ① 页面在 change 之后把 input 换掉了（Ant Design / React 换节点是常态）。
+    //      文件进去了、change 到了页面、页面也处理了——只有「事后回读」踩空。
+    //      这种情况 onChange 里抓的 filesAtChange 有值，据实回报即可。
+    //   ② 页面压根没让文件落地（导航走了、节点被清掉、标记没打上）。
+    //      这时 filesAtChange 也是空的，仍然照原样报错。
+    // 判据是「change 有没有带着文件触发过」，不是「节点还在不在」——后者是页面
+    // 自己的渲染细节，跟上传成没成没有因果关系。
     const caught = fired.filesAtChange;
     if (caught) {
+      // 早退也必须清理：注册表和 fired 记录都挂在 window 上，留着就是跨调用累积的
+      // 垃圾（这个分支以前是漏的）。
       try {
         delete regs[token];
       } catch {}
@@ -2354,6 +2896,8 @@ function readFileInputInPage(token) {
         count: caught.length,
         changeFired: nativeChange,
         inputFired: nativeInput,
+        // 如实标注：这次是「change 时刻抓拍」验的，不是回读当前节点验的。
+        // 调用方据此知道校验依据换了，而不是被蒙在鼓里。
         elementReplaced: true,
       };
     }
@@ -2368,6 +2912,9 @@ function readFileInputInPage(token) {
     for (const f of el.files || []) files.push({ name: f.name, size: f.size, type: f.type || "" });
   } catch {}
 
+  // Chrome 自己会在 setFileInputFiles 之后派发 change（实测），这里只是兜底：
+  // 万一哪天不派发了，页面的 onchange 收不到就等于「文件放进去了但页面不知道」，
+  // 那是最难查的一类故障。补发的是不可信事件，所以要如实报告补发过。
   let dispatched = false;
   if (!nativeChange && files.length) {
     try {
@@ -2398,6 +2945,8 @@ function readFileInputInPage(token) {
   };
 }
 
+
+/** 在页面里摘掉临时属性。穿 shadow root——上传控件常把 input 藏在影子里 */
 function removeStampInPage(attr) {
   let n = 0;
   const walk = (root) => {
@@ -2422,6 +2971,7 @@ function removeStampInPage(attr) {
   } catch {}
   return n;
 }
+
 
 function boxOfRefInPage(_op, arg) {
   const W = typeof window !== "undefined" ? window : globalThis;

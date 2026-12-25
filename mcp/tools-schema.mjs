@@ -23,12 +23,24 @@ const S = {
   obj: (description) => ({ type: "object", description }),
   arr: (description, items) => ({ type: "array", description, items }),
 };
+// 没有必填参数时不发 `required: []`：空数组和不写这个字段在 JSON Schema 里等价，
+// 而 tools/list 是每个 agent 每次请求都带着的常驻载荷，25 个工具乘一遍就是白花的字节。
 const obj = (properties, required = []) =>
   required.length ? { type: "object", properties, required } : { type: "object", properties };
 
 /*
  * 每个操作类工具都有的可选参数：这一次作用在哪个标签页上。
  * 一个会话同时持有不止一个标签页时不带 tabId 会直接报错——扩展不会替你挑。
+ */
+/**
+ *
+ * 0.14.0 起 sid 按调用方派生（见 sidFor），主会话和每个 subagent 在扩展侧各自独立，
+ * 通常一个会话只持有一个标签页，隐式路径就够用——所以这段说明不必再教并行隔离，
+ * 只需交代「自己开了多个时要点名」。**持有不止一个时不带 tabId 会直接报错**，
+ * 扩展不会替你挑：挑错了就是在别的页面上点击、输入、提交，而且看起来一切正常。
+ *
+ * 它被 27 个工具共用，每多一个字就乘以 27 进每个 agent 的系统提示，写短是有价的；
+ * 「持有不止一个时必带 tabId」的硬规则已在连时注入的 INSTRUCTIONS 第 1 条交代。
  */
 const TAB_ID = S.num("Tab id");
 const SETTLE_MS_DESC = "Settle ms";
@@ -49,6 +61,12 @@ const WAIT_UNTIL_PROP = { type: "string", enum: ["load", "domcontentloaded", "co
 
 /*
  * 跑一个工具：prepare → 本地执行或过桥 → post → outFile 落盘，全程记 trace。
+ */
+/**
+ *
+ * 单独抽出来是因为 browser_batch 要**逐步复用同一条路**。批量执行最容易的翻车方式
+ * 是另写一条精简管线，于是批量里的点击不做点后验命中、批量里的上传不查文件存不存在——
+ * 「批量跑出来的结果和单步跑出来的不一样」是最难认的一类 bug。走同一个函数就没这回事。
  */
 const STRICT_BOOL_KEYS = new Set(["revealSecrets", "confirmSensitive", "takeover"]);
 const TOOL_ALIASES = {
@@ -474,6 +492,8 @@ const TOOLS = [
       selector: S.str("Unique CSS selector"),
       role: ROLE_PROP,
       name: NAME_PROP,
+      // 不写单 type（同 browser_fetch.json）：运行时同时收 string / boolean / number，
+      // 不写 type 比 union 数组更兼容只认单枚举 type 的客户端；coerceSafeScalars 不触碰无 type 字段。
       value: { description: "String/bool/num, YYYY-MM-DD, HH:MM, #rrggbb" },
       values: S.arr("Multi-select replacement", { type: "string" }),
       fields: S.arr(
@@ -796,6 +816,19 @@ const TOOLS = [
   },
 ];
 
+/**
+ * 开发者工具：只在 AGENT_IN_CHROME_DEV=1 时注册进 tools/list。
+ *
+ * 为什么单拎出来，而不是跟其他工具一起常驻：
+ *   · 它只对**正在开发这个扩展的人**有用，对正常浏览任务零价值；
+ *   · 但每个工具的 description 都会进每个 agent 的系统提示，占预算、并且多一个选错的机会；
+ *   · 而且它有破坏性副作用——重载会把**所有会话**接管中的标签页放开，
+ *     agent 手一滑就弄断了别的会话正在做的事。
+ *
+ * 扩展侧（extension/sw.js 的 reload_extension 处理器）照旧保留：这里关掉的只是
+ * 「通过 MCP 暴露给模型」，开发时仍可用 AGENT_IN_CHROME_DEV=1 起 server，或者直接点扩展弹窗
+ * 里的「重载扩展」按钮。
+ */
 const DEV_TOOLS = [
   {
     name: "browser_reload_extension",
@@ -816,6 +849,37 @@ const DEV_TOOLS = [
  *   · idempotentHint  true = 同样的参数反复调，对环境没有额外影响。同上只在非只读时有意义。默认 false。
  *   · openWorldHint   true = 会和「开放世界」的外部实体打交道（网页、网络）；false = 封闭域。默认 true。
  * 每个工具都必须在这张表里有一条，少一条 test-protocol 会红。
+ */
+/**
+ * 工具行为提示（`tools/list` 的 `annotations`，2025-06-18 起有，两个时代都发）。
+ *
+ * 客户端拿它做自动批准和风险提示——这是协议里**唯一**能把 `browser_status` 和
+ * `browser_close_all` 分开的信号。四个键的语义以规范 schema 的 JSDoc 为准：
+ *   · readOnlyHint  true = 这个工具**不改变它的环境**。默认 false。
+ *   · destructiveHint true = 可能做破坏性更新；false = 只做加法。**只在 readOnlyHint
+ *     为 false 时才有意义**。默认 true。
+ *   · idempotentHint true = 同样的参数反复调，对环境没有额外影响。同上只在非只读时有意义。
+ *     默认 false。
+ *   · openWorldHint  true = 会和「开放世界」的外部实体打交道（网页、网络）；false = 封闭域。
+ *     默认 true。
+ *
+ * 三条定档口径，逐条都能被反驳，所以写在这里而不是藏在脑子里：
+ *
+ * ① **「以用户身份发一次 GET」不算只读。**这是本仓库既有的口径，原话在
+ *    mcp/tool-tiers.mjs：「navigate 以用户登录身份发 GET（退订/注销/删除都可能是 GET）」。
+ *    所以 navigate / new_tab(url) 一律 readOnlyHint:false、destructiveHint:true。
+ *    失败方向刻意选成「多报一次风险」而不是「漏报一次」——annotations 是给人和客户端
+ *    做批准决定用的，漏报的代价不对称。
+ * ② **一个工具只有一个 hint，按它最重的那一面标。**wait_for 的 selector/textContains
+ *    是纯观察，但它的 `js` 参数是在页面**主世界**里跑的表达式（和 browser_eval 落在
+ *    同一个世界，见 sw.js 的 wait_for）；emulate 的视口/暗色是观察面，但同一个工具
+ *    还能替用户授予定位/摄像头权限。这两个都按重的那一面标。
+ * ③ **「清掉我们自己的抓包缓冲」算不算改环境**：按它是不是真的把数据弄没了分。
+ *    console / websocket 的 clear 真的抹掉缓冲，那份输出没有第二处可取 → 非只读；
+ *    network 的 clear 只标「已看过」（工具描述原话：「Nothing is deleted, requestIds
+ *    stay queryable」）→ 仍是只读。
+ *
+ * 每一条都必须有理由。加新工具时这张表少一条，test-protocol 会红。
  */
 const TOOL_ANNOTATIONS = {
   // 读本机 trace 文件，不过桥、不碰浏览器、不碰网络
@@ -902,6 +966,20 @@ const TOOL_ANNOTATIONS = {
 
 const BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
 
+/**
+ * DeepSeek Harness（dsh）的兼容垫片：发给它的工具描述里不能有字面 `{{`。
+ *
+ * dsh 把每个工具的 description 逐字嵌进 system prompt 的 tools:sdk 段，然后按严格
+ * {{var}} 模板扫描（dsh-system-prompt 的 interpolate），变量名不合 /^[a-z][a-z0-9_]*$/
+ * 就 throw——**整轮对话在拼装期崩掉**，报的正是我们 batch 描述里的
+ * `{{steps[0].matches[0].ref}}`（2026-08-19 真机会话日志实证；rc.6/rc.7 都没修）。
+ *
+ * 处理：认出 dsh（clientInfo 是它硬编码的 "dsh-mcp-client"）时，把 description 和
+ * inputSchema 里所有字符串的 `{{`/`}}` 改写成 `{ {`/`} }`。模型可能照着隔开的样子写
+ * 占位符，所以 batch 那头的 normPlaceholderSpacing 把这种写法也认了——两处是一对，
+ * 拆开任何一半都会把「不崩」变成「占位符失效」。
+ * 别的客户端一个字节都不改：这是绕 dsh 的 bug，不是新的描述格式。
+ */
 function defuseForDsh(tool, clientInfo) {
   if (clientInfo?.name !== "dsh-mcp-client") return tool;
   const fix = (v) => {
@@ -910,6 +988,7 @@ function defuseForDsh(tool, clientInfo) {
     if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fix(x)]));
     return v;
   };
+  // annotations 全是布尔量，不可能含 `{{`，原样带过去
   return { name: tool.name, description: fix(tool.description), inputSchema: fix(tool.inputSchema), annotations: tool.annotations };
 }
 

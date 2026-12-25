@@ -6,6 +6,14 @@ import path from "node:path";
 import { hasSecrets } from "./secret-shape.mjs";
 
 // ------------------------------------------------- 文件上传：Node 侧的把关
+//
+// 分工：扩展跑在浏览器里，碰不到文件系统，路径对不对它一无所知；
+// 本进程跑在 Node 里，能 stat。所以「文件存不存在、是不是目录、读不读得了、
+// 有多大」全在这一端查完再下发。
+//
+// 为什么非查不可：实测 DOM.setFileInputFiles 收到不存在的路径**照样返回成功**，
+// input.files 里会多出一个 size=0 的幽灵文件，然后表单提交上去一个空文件。
+// 不在这里拦，用户就要靠「传完发现对方收到空文件」来发现问题。
 
 /**
  * 明显的敏感路径。这个工具能把本机任意文件送上任意网页，而页面内容是不可信的
@@ -31,6 +39,27 @@ const SENSITIVE_PATTERNS = [
   [/(^|\/)(credentials|secrets?)(\.(json|ya?ml|txt|ini|toml))?$/i, "名字就叫 credentials/secret 的文件"],
 ];
 
+/**
+ * 路径守卫要比对的**所有形态**：原样字面量 + 规范化后的真实路径。两者任一命中即拦。
+ *
+ * 【为什么不能只比字面量】Windows 的 8.3 短名把开头那个点整个丢掉——`.ssh` → `SSH~1`、
+ * `.claude` → `CLAUDE~1`、`.agent-in-chrome` → `AGENT-~1`——而两张名单锚的都是长名
+ * 字面量，于是一条都匹配不上。偏偏 `path.resolve` **不展开短名**，落盘用的就是那个没
+ * 展开的路径：**名单看到的路径和 OS 真正写到的文件不是同一个**。实测（2026-08-18，
+ * 本机 zh-CN Win10）22 条 WRITE_DENY + 15 条 SENSITIVE_PATTERNS 在短名下**全部被绕过**，
+ * 一条都没拦住；写侧那条链是闭合的 RCE：页面正文 → 模型把短名当 outFile 回传 →
+ * 页面正文被写进 `CLAUDE~1\settings.json` 的 hook → 下次起 agent 即本机代码执行。
+ * realpath 顺带把符号链接也解开，那条同类绕过一并堵上。
+ *
+ * 【为什么两者都比、而不是只比规范化后的】只比后者会**放松**现有判定——比如 macOS 上
+ * `/tmp` 实际是 `/private/tmp` 的软链，只比 realpath 就不再匹配锚 `/tmp` 的规则。
+ * 安全守卫只能往严了改、不能往松了改，所以取并集：严格更多拦截，绝不更少。
+ * 这也保证了 POSIX 上的判定是「原有结果 ∪ 额外拦截」，不会有回归。
+ *
+ * 【为什么要逐级向上】outFile 指向的文件通常还不存在，直接 realpath 会 ENOENT。
+ * 短名又可能出现在**路径的任何一级**上，所以找到最近的、存在的祖先去 realpath，
+ * 再把下面剩的路径段原样接回去。
+ */
 function guardForms(p) {
   const abs = String(p);
   const forms = new Set([abs]);
@@ -41,16 +70,19 @@ function guardForms(p) {
     try {
       real = fs.realpathSync.native(head);
     } catch {
+      // 这一级还不存在，往上找
     }
     if (real !== null) {
       forms.add(tail.length ? path.join(real, ...tail.reverse()) : real);
       break;
     }
     const up = path.dirname(head);
-    if (!up || up === head) break;
+    if (!up || up === head) break; // 一路到根都不存在：没有可展开的东西
     tail.push(path.basename(head));
     head = up;
   }
+  // 两张名单都锚 "/"，Windows 的反斜杠路径会整表漏判——先归一化再比。
+  // 只在 win32 归一化：POSIX 文件名里反斜杠是合法字符，全平台替换会改判别的东西
   return [...forms].map((f) => (process.platform === "win32" ? f.split(path.sep).join("/") : f));
 }
 
@@ -119,6 +151,10 @@ function prepareUpload(args = {}) {
     expect.push({ name: path.basename(p), sizeBytes: st.size });
   }
 
+  // 只认布尔 true（2026-09-02）：原来是 `!args.confirmSensitive`，按真值判，
+  // 于是 `confirmSensitive:"false"` 也等于「用户同意了」。这个开关挡的是
+  // 「把 ~/.ssh/id_rsa 交给当前网页」，和 NO_PLACEHOLDER_ARGS 把它当安全开关看的
+  // 严肃程度不配。同 tab_use 的 takeover。
   if (flagged.length && args.confirmSensitive !== true)
     throw new Error(
       `这些路径看起来是敏感文件，已拦下：\n  ${flagged.join("\n  ")}\n` +
@@ -128,25 +164,43 @@ function prepareUpload(args = {}) {
     );
 
   const out = { ...args, files, expect };
-  delete out.confirmSensitive;
+  delete out.confirmSensitive; // 浏览器侧用不上，不必过桥
   return out;
 }
 
 /*
  * 把浏览器侧取回的大结果直接落盘，只回摘要。
  */
+/**
+ *
+ * 为什么必须在 Node 这一侧写：扩展是 service worker，没有 fs。而如果让数据先回到
+ * 模型上下文再由模型转写进 Write，几百行就已经不可行了——实测一所大学 380 个专业
+ * URL 就是 47KB / 约 13500 token，模型不可能逐字重打，只能去搭 node.js 的桥，
+ * 于是开始打转。这条通路就是为了让数据**根本不进上下文**。
+ */
 /*
  * 只在写入侧才危险的目标。读侧那份 SENSITIVE_PATTERNS 管的是「别把机密交出去」，
  * 这份管的是「别让页面内容变成会被执行的东西」——两件事，所以两份名单。
+ */
+/**
+ *
+ * 为什么非有不可：`outFile` 写进去的是 `browser_eval` / `browser_cdp` 的返回值，
+ * 也就是**攻击者控制的页面正文**。落到 ~/.zshrc（append）、~/.claude/settings.json
+ * 的 hook、或者本产品自己的运行时副本里，下一次开终端 / 下一次起 agent / 下一次起
+ * MCP 就是本机代码执行。读侧被 SENSITIVE_PATTERNS 拦得死死的，写侧一条规则都没有，
+ * 而写比读严重——读是泄露，写是 RCE。
  */
 const WRITE_DENY = [
   [/(^|\/)\.(zshrc|zshenv|zprofile|bashrc|bash_profile|profile|bash_login|inputrc)$/i, "shell 启动文件（下次开终端即执行）"],
   [/(^|\/)\.(zsh|bash)?_?(aliases|functions)$/i, "shell 别名/函数定义"],
   [/(^|\/)\.claude(\/|\.json$)/i, "Claude 配置（hooks 会被直接执行）"],
+  // 只挡本产品自己的**可执行副本与凭据**，不挡 screenshots/ cookies/ traces/ 这些数据目录
+  // ——那几个正是 outFile 的正当去处，一刀切会把默认用法自己堵死
   [/(^|\/)\.agent-in-chrome\/agent-in-chrome\//i, "Stagefinch 运行时代码（下次启动即执行）"],
   [/(^|\/)\.agent-in-chrome\/(token|config\.json)$/i, "Stagefinch 的令牌/工具配置"],
   [/(^|\/)Library\/(LaunchAgents|LaunchDaemons)\//i, "登录项（开机即执行）"],
   [/(^|\/)\.config\/(systemd|autostart)\//i, "开机自启配置"],
+  // Windows 的同一条判据：Startup 目录里的东西登录即执行，PowerShell profile 开终端即执行
   [/\/Start Menu\/Programs\/Startup\//i, "Windows 启动目录（登录即执行）"],
   [/\/(WindowsPowerShell|PowerShell)\/[^/]*profile[^/]*\.ps1$/i, "PowerShell profile（下次开终端即执行）"],
   [/(^|\/)\.git\/(hooks|config)/i, "git hooks / 仓库配置（下次 git 操作即执行）"],
@@ -154,6 +208,8 @@ const WRITE_DENY = [
   [/(^|\/)\.(npmrc|pypirc|netrc|gitconfig)$/i, "包管理器/凭据配置"],
   [/(^|\/)(package\.json|Makefile|\.mcp\.json)$/i, "会被工具链执行的工程文件"],
   [/\.(sh|bash|zsh|fish|command|scpt|app|plist|desktop|ps1|bat|cmd)$/i, "可执行脚本"],
+  // 下面这批和上面是同一条判据「落盘即执行」，只是当初没想全。共同点是**都不用谁去
+  // 双击**：换个目录、开一次编辑器、推一次代码，它就跑了
   [/(^|\/)\.envrc$/i, "direnv 配置（cd 进这个目录即执行）"],
   [/(^|\/)\.github\/workflows\//i, "GitHub Actions 工作流（下次 push 就在 CI 里执行）"],
   [/(^|\/)\.vscode\/(tasks|launch|settings)\.json$/i, "VS Code 任务/调试配置（打开工程即可能执行）"],
@@ -167,8 +223,17 @@ const WRITE_DENY = [
   ],
 ];
 
+/**
+ * 把 outFile 解析成绝对路径并挡掉危险目标。
+ *
+ * 顺带统一了 `~` 展开：saveCookies / saveShot 一直支持，saveToFile 没有，
+ * 而三处的参数说明都写着「~ 开头也行」——`~/x` 在 saveToFile 那里会被
+ * path.resolve 解成 `<cwd>/~/x`，安静地写到一个谁也想不到的地方。
+ */
 function resolveWritePath(outFile) {
   const abs = resolveUserPath(outFile);
+  // 字面量和 realpath 两种形态都要过表，理由见 guardForms——只比字面量的话，
+  // Windows 上一个 8.3 短名就能把整张拒绝表绕干净
   for (const probe of guardForms(abs)) {
     for (const [re, why] of WRITE_DENY) {
       if (re.test(probe))
@@ -183,6 +248,7 @@ function resolveWritePath(outFile) {
   return abs;
 }
 
+/** 数行数不建数组：split("\n") 会为一份几 MB 的载荷造出几十万个字符串，只为数一个数 */
 function countLines(s) {
   if (s === "") return 0;
   let n = 1;
@@ -193,9 +259,27 @@ function countLines(s) {
 /*
  * 「这次存了什么」——**形状的描述，不是内容的切片**。
  */
+/**
+ *
+ * 以前这里是 `payload.slice(0, 200)`，一段原文。两个毛病：
+ *
+ *   ① **它答错了问题。** outFile 的整个意义是「别把这坨东西塞进上下文」（实测 500KB 的
+ *      载荷带 outFile 之后返回值只有 456 字节），模型此刻要确认的是「我存对了吗、存哪了」，
+ *      而不是内容的开头。「JSON 数组，120 项，每项字段：name、href」回答得比 200 个
+ *      原文字符好，还便宜。
+ *   ② **它能把凭据带进上下文。** `browser_eval({expression:"document.cookie", outFile})`
+ *      的前 200 字符就是 cookie 原文。落盘之后那道 guardSecretResult 看到的 `data` 已经
+ *      是这份摘要了，这 200 字符能不能被认出来，取决于恰好凑没凑够内容判据——
+ *      「看起来安全、实际取决于运气」正是这一轮要清掉的东西。
+ *
+ * 所以现在：形状照给，原文按凭据检测决定给不给。检出凭据就一个字都不给。
+ * JSON 一律只报结构（项数 / 字段名），**从不**给值——字段名是形状，值才是内容。
+ */
 function describeSaved(payload, lines = countLines(payload), raw = undefined) {
   const chars = payload.length;
   const tail = `${lines} 行 / ${chars} 字符`;
+  // 手里已经有那个对象就直接用：payload 正是它 stringify 出来的，再 parse 回来
+  // 等于把同一份数据又扫一遍、又建一棵树（几 MB 的返回值上这一下很贵）
   let v = raw !== null && typeof raw === "object" ? raw : undefined;
   if (v === undefined) {
     const t = payload.trim();
@@ -203,6 +287,7 @@ function describeSaved(payload, lines = countLines(payload), raw = undefined) {
       try {
         v = JSON.parse(t);
       } catch {
+        // 解析不了就当文本走下面那条：这里不该因为一段坏 JSON 而失败
       }
     }
   }
@@ -217,7 +302,12 @@ function describeSaved(payload, lines = countLines(payload), raw = undefined) {
     return `JSON 对象，${keys.length} 个字段：${shown}${keys.length > 8 ? " 等" : ""}（${tail}）`;
   }
   const kind = /^\s*<(?:!doctype|html|\?xml|[a-z][a-z0-9-]*[\s>/])/i.test(payload) ? "标记文本（HTML/XML）" : "纯文本";
+  // 头一小段只在**没检出凭据**时给，且远短于从前那 200 字符。检出了就一个字不给——
+  // 判据复用落盘闸那一套（mcp/secret-shape.mjs），两处认的是同一件事。
+  // 这里只判有没有、不重建（hasSecrets 与 redactSecrets 是同一套判据的两种用法）
   if (hasSecrets(payload)) return `${kind}（${tail}）；开头没有摘出来——里面认出了凭据形状`;
+  // 开头 48 个字符只需要开头那一小段：对整份载荷做 trim + 全局空白折叠是两遍全扫。
+  // 前 4096 字符全是空白这种病态输入才退回整份扫（只为不把「开头」丢掉）
   let head = payload.slice(0, 4096).trim().replace(/\s+/g, " ").slice(0, 48);
   if (!head && payload.trim()) head = payload.trim().replace(/\s+/g, " ").slice(0, 48);
   return `${kind}（${tail}）${head ? `，开头：${head}${chars > head.length ? "…" : ""}` : ""}`;
@@ -227,6 +317,7 @@ function saveToFile(outFile, append, payload, raw = undefined) {
   const abs = resolveWritePath(outFile);
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   const buf = Buffer.from(payload, "utf8");
+  // 行数只数一次，摘要那边直接用（以前 saveToFile 和 describeSaved 各 split 一遍）
   const lines = countLines(payload);
   if (append) fs.appendFileSync(abs, buf);
   else fs.writeFileSync(abs, buf);
@@ -237,6 +328,7 @@ function saveToFile(outFile, append, payload, raw = undefined) {
     fileBytes: fs.statSync(abs).size,
     lines,
     appended: !!append,
+    // 名字刻意不叫 preview：那个词会招人往里塞内容，而这里放的是**形状**（见 describeSaved）
     savedShape: describeSaved(payload, lines, raw),
   };
 }
@@ -244,15 +336,37 @@ function saveToFile(outFile, append, payload, raw = undefined) {
 /*
  * 导出的 cookie 往哪去：落盘（仅本人可读）或者摘掉，绝不默认进上下文。
  */
+/**
+ *
+ * 为什么明文默认不回：那一份东西**等价于可直接冒用的完整会话凭据**（httpOnly 的值
+ * 也在里面）。进了返回值就同时进了模型上下文和 trace 文件，而它的用途——搬到另一个
+ * 实例上去——根本不需要模型看见内容，只需要一个文件路径。这和截图默认落盘不进上下文
+ * 是同一条理由，只是这里的代价不是 token 而是凭据泄漏。
+ *
+ * 文件按 0600 建（先 open 再写，不是先写再 chmod：中间那一瞬别人读得到）。
+ */
+/** 导出的 cookie 默认落在哪。export 落盘和 import 的白名单共用同一个口径 */
 function cookieDir() {
   return path.resolve(process.env.AGENT_IN_CHROME_COOKIE_DIR || path.join(os.homedir(), ".agent-in-chrome", "cookies"));
 }
 
+/**
+ * 这个路径是不是我们自己导出的 cookie 文件。
+ *
+ * 为什么要单独开这个口子：`SENSITIVE_PATTERNS` 里有一条 `.agent-in-chrome/`
+ * （对 upload_file 来说，「把导出的 cookies 上传到某个网页」正是要拦的事），
+ * 而那个目录恰恰是 `browser_cookies_export` 的默认落点。照搬那份名单会把
+ * cookie 搬运的默认用法自己堵死——导出给的路径，导入不认。
+ *
+ * 判据是**目录前缀**，不是「名字像」：路径要真的落在 cookieDir() 里面
+ * （末尾补分隔符，免得 `/x/cookies-evil` 被 `/x/cookies` 前缀蒙混过去）。
+ */
 function isOurCookieFile(abs) {
   const dir = cookieDir();
   return abs === dir || abs.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
 }
 
+/** `~` / `~/x` 展开成绝对路径。cookie 的 outFile 和 inFile 共用，两边口径必须一致 */
 function resolveUserPath(p) {
   p = String(p).trim();
   if (p === "~") p = os.homedir();
@@ -280,6 +394,8 @@ function saveCookies(data, outFile, reveal) {
     }
     saved = abs;
   } else if (!reveal) {
+    // 没说要落盘、也没说要原文：默认落到 ~/.agent-in-chrome/cookies/，这样「导出」这个动作
+    // 本身仍然是有产出的（有个路径可以交给 import 那一侧），而明文不进上下文。
     const dir = cookieDir();
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const abs = path.join(dir, `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}.json`);
@@ -290,6 +406,7 @@ function saveCookies(data, outFile, reveal) {
       fs.closeSync(fd);
     }
     saved = abs;
+    // 收拾旧的排在写入之后：先保证这一次的产出落了地，再回头清
     pruneCookieDir(dir, abs);
   }
   return {
@@ -304,6 +421,19 @@ function saveCookies(data, outFile, reveal) {
   };
 }
 
+/**
+ * 只留最近 keep 个、且不超过 days 天的默认导出文件。
+ *
+ * 截图有 pruneShots、trace 有 pruneTraceDir，唯独这个目录一直只增不删——而它装的是
+ * **完整会话凭据的明文**。攒着的代价不是占盘（一个才几 KB），是「三个月前那次导出的
+ * 登录态还躺在磁盘上」：cookie 本身早过期了、文件还在，多一份就多一处泄漏面。
+ * 所以这里比截图更该清，判据也更严：个数**和**天数两条都卡。
+ *
+ * 只动我们自己那套命名（`<36进制时间戳>-<随机后缀>.json`，见上面 saveCookies 里的
+ * 生成式）。名字形状卡得比「像个 json」严，是因为用户可能把自己的 jar 放进这个目录
+ * ——`prod.json`、`我的登录态.json` 都不该被我们清掉。三层保险：名字要对得上、
+ * 排在 keep 名之后或超了 days 天才动、刚写的那份显式跳过。
+ */
 function pruneCookieDir(dir, keepFile, { keep = 20, days = 7 } = {}) {
   try {
     const cutoff = Date.now() - days * 86400_000;
@@ -313,16 +443,18 @@ function pruneCookieDir(dir, keepFile, { keep = 20, days = 7 } = {}) {
       .map((p) => ({ p, t: fs.statSync(p).mtimeMs }))
       .sort((a, b) => b.t - a.t)
       .forEach((x, i) => {
-        if (x.p === keepFile) return;
+        if (x.p === keepFile) return; // 刚写的那份别删
         if (i >= keep || x.t < cutoff) fs.rmSync(x.p, { force: true });
       });
   } catch {}
 }
 
+/** 截图默认落到哪儿。和 trace 一样放 ~/.agent-in-chrome 下，好找也好清 */
 function shotDir() {
   return process.env.AGENT_IN_CHROME_SHOT_DIR || path.join(os.homedir(), ".agent-in-chrome", "screenshots");
 }
 
+/** 只留最近 N 张。截图是一次性的观察，攒着只会占盘 */
 function pruneShots(dir, keep = 100) {
   try {
     const files = fs
@@ -334,6 +466,13 @@ function pruneShots(dir, keep = 100) {
   } catch {}
 }
 
+/**
+ * 从图片字节里读出真实宽高。
+ *
+ * 只认 PNG 的 IHDR 和 JPEG 的 SOFn——够用了，而且不用引任何依赖。
+ * 报「1920×958」比报「clip 是这样的」有用得多：模型据此判断这张图值不值得读、
+ * 要不要改成只截一块。
+ */
 function imageSize(buf, mime) {
   try {
     if (mime === "image/png" && buf.length > 24 && buf.readUInt32BE(12) === 0x49484452) {
@@ -344,6 +483,7 @@ function imageSize(buf, mime) {
       while (i + 9 < buf.length) {
         if (buf[i] !== 0xff) { i++; continue; }
         const m = buf[i + 1];
+        // SOF0..SOF15，跳过 DHT(c4)/JPG(c8)/DAC(cc) 这几个不是尺寸段的
         if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
           return { height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
         }
@@ -391,12 +531,17 @@ function saveShot(data, outFile) {
 function toContent(data) {
   if (data && typeof data === "object" && data.image && data.mimeType) {
     const blocks = [{ type: "image", data: data.image, mimeType: data.mimeType }];
+    // inline + outFile 同给时图**也**落了盘（见 runTool 里的 imageFile 那段）。
+    // 路径必须回出去：只回一张图的话，「存哪了」这个问题谁也答不上来。
     if (data.file) {
       const { image, mimeType, ...meta } = data;
       blocks.push({ type: "text", text: JSON.stringify(meta) });
     }
     return blocks;
   }
+  // 紧凑序列化：缩进空白占过整包的 29%（read_page 5807 字节里 1661 字节是缩进，
+  // box 数组被拆成 6 行）。这是发给模型的通道，字节就是 token；给人看的那份在
+  // trace 里（trace.mjs 自己序列化，不走这里），不受影响。
   return [{ type: "text", text: JSON.stringify(data) }];
 }
 

@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+// 端到端测试用的本地站点。零依赖，WebSocket 握手和帧编解码手写。
+//
+// 为什么要自建而不是打真实网站：结果必须确定。外网站点会改版、限流、抖动，
+// 一旦测试红了分不清是我的 bug 还是对方的问题——那正是要避免的。
+//
+//   node scripts/fixture-server.mjs [port]
 
 import http from "node:http";
 import crypto from "node:crypto";
@@ -6,8 +12,15 @@ import crypto from "node:crypto";
 const PORT = Number(process.argv[2] || 0);
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+/**
+ * `/form-submit` 的原始取证账（最近 50 条）。服务端手上的字节，跟浏览器侧的
+ * 调试器/CDP 缓冲状态完全无关——「值到底提交上来没有」只认它。`GET /form-submits` 读。
+ */
 const FORM_SUBMITS = [];
 
+// ------------------------------------------------------------ WebSocket 编解码
+
+/** 服务端发出的帧不掩码；opcode 1=文本 */
 function encodeFrame(payload, opcode = 1) {
   const data = Buffer.from(payload, "utf8");
   const len = data.length;
@@ -28,6 +41,7 @@ function encodeFrame(payload, opcode = 1) {
   return Buffer.concat([header, data]);
 }
 
+/** 客户端发来的帧一定带掩码，要用 4 字节 key 逐字节异或还原 */
 function decodeFrames(buf) {
   const out = [];
   let off = 0;
@@ -62,6 +76,20 @@ function decodeFrames(buf) {
   return { frames: out, rest: buf.subarray(off) };
 }
 
+// ------------------------------------------------------------------- 测试页
+
+/**
+ * iframe 里的页面。可以再嵌一层（nest=下一层的路径），用来测嵌套 iframe。
+ *
+ * 点击后除了改自己的 #frame-log，还会把消息一路 postMessage 冒泡到顶层页面。
+ * 跨源 iframe 的 contentDocument 从顶层是读不到的，测试只能靠这条消息通道
+ * 来断言「那一下真的点在帧里的按钮上了」。
+ *
+ * 上传也一样：帧内的 #frame-file 收到文件后 change 处理函数把文件名报到顶层，
+ * #frame-upload 把它真的 POST 到服务端（服务端会算 sha256），
+ * 于是「文件真进了这个帧、这个帧真把它发出去了」两件事都能断言到，
+ * 断的全是页面/服务端的实际状态，不是工具返回值。
+ */
 function framePage(id, nest, nestSandbox, autopost) {
   const inner = nest
     ? `<iframe id="inner"${nestSandbox ? ' sandbox="allow-scripts"' : ""} src="${nest}" style="width:96%;height:110px;border:1px dotted #999"></iframe>`
@@ -71,6 +99,9 @@ function framePage(id, nest, nestSandbox, autopost) {
     `<p id="frame-text">我在 iframe 里（${id}）</p>` +
     `<button id="frame-btn">iframe 内的按钮 ${id}</button>` +
     `<input id="frame-file" type="file">` +
+    // 帧内的普通文本框：browser_set 拿 read_page 的 ref_N（含 OOPIF 里的 ref_N@fNN）
+    // 填这里，钉住「句柄带着那条子会话走」——不带的话同号的 backendNodeId 会被
+    // 拿到标签页会话上解释，静默填到主页面另一个控件里
     `<input id="frame-input" placeholder="帧内文本框 ${id}">` +
     `<button id="frame-upload">帧内提交 ${id}</button>` +
     `<div id="frame-log">未点击</div>` +
@@ -110,6 +141,23 @@ function framePage(id, nest, nestSandbox, autopost) {
   );
 }
 
+/**
+ * 专门给「跨帧寻址」用的页面。
+ *
+ * 这里每一个结构都对应老方案（父帧上报 iframe 的 src + 位置，子帧上报
+ * location.href，**按 URL 配对**）会算错坐标的一种情况：
+ *   dupA/dupB   两个 src 完全相同的跨源 iframe —— URL 配对根本分不出谁是谁
+ *   nav         加载后自己跳转，当前地址与 src 对不上
+ *   srcdoc/sbx  srcdoc 与 sandbox（不透明源），压根没有可比的 URL
+ *   blank       about:blank，由 JS 写内容
+ *   deepx       跨源套跨源
+ *   covered     跨源 iframe 被外层遮罩盖住 —— 帧内看不见外层的遮罩
+ *   rot/scaled  被 CSS 变换过 —— 「加个偏移量」这套换算根本不成立
+ *   hiddenf     display:none 的跨源 iframe
+ *
+ * 断言用 #report：各帧点击后 postMessage 上来，父页面按 **e.source** 记录是谁
+ * （两个 dup 帧内容一模一样，只能靠 window 引用区分）。
+ */
 const HARD_FRAMES = `<!doctype html>
 <meta charset="utf-8">
 <title>跨帧寻址测试页</title>
@@ -206,6 +254,30 @@ document.getElementById('nav').onload = function () {
 <\/script>
 `;
 
+/**
+ * 「交互人体工学」专用测试页。每个区块都对应一种实测复现过的翻车方式：
+ *
+ *   smooth      整页 scroll-behavior:smooth —— 默认的 scrollIntoView 是动画的，
+ *               调用后立刻量坐标必然还在原处，于是折叠线以下的元素全部误报 offscreen
+ *   clip        overflow:clip 的容器 —— 元素矩形算在视口里，但那块像素根本没画出来
+ *   scroller    overflow:auto 的容器 —— 滚容器就能露出来，和上面那条要分开报
+ *   virtual     overflow:hidden + 绝对定位内容 —— 第三种裁剪形态，容器仍可编程滚动
+ *   fixeddraw   position:fixed 放在视口外的抽屉 —— 滚多少都没用
+ *   racer       一按就开始长时间平滑滚动 —— 制造「量坐标 → 下发点击」之间的竞态
+ *   grow        文字慢慢变长的区块 + 会改文案的按钮 —— 只有 js 条件等得住
+ *   late        延迟出现的元素 —— 用来验证「旧 ref 不失效、新元素靠 refresh_refs 拿号」
+ *   intruder    往页面最前面插一个按钮 —— 老做法会让所有 ref 整体位移一格
+ */
+// 0.15.0 新增能力的测试页：悬停菜单、超出元素表上限的目标、批量填的表单、
+// 快照层该挡住的凭据字段、以及一个点了才发请求的按钮。
+/**
+ * 表单大全：常见的和不常见的控件各来一个，用来验证「填得进去、提交出去的值是对的」。
+ *
+ * 提交走 POST /form-submit，服务端把收到的每个字段原样回给页面显示——
+ * 断言看的是**服务端真正收到了什么**，而不是「工具报了成功」。这两件事经常不一致：
+ * 只派 change 不派 input，React 那类受控组件的 state 根本没更新，页面上看着填了，
+ * 提交出去的是空的。
+ */
 const FORMS = `<!doctype html>
 <meta charset="utf-8">
 <title>表单大全</title>
@@ -388,6 +460,44 @@ const ADOPT = `<!doctype html>
 </script>
 `;
 
+/**
+ * 模态浮层测试页。
+ *
+ * 为什么单独一页而不是塞进首页：满屏的模态会把首页那几十条断言（点按钮、填表、
+ * 抓接口）全挡下来。这一页专供 activeDialog / dialogAppeared 用。
+ *
+ * 刻意排布的几种形态，每一种对应一条真实站点上踩过的坑：
+ *   ① cookie 横幅：`role=dialog` + `aria-modal="false"`，只占一条，**一开始就在**。
+ *      它是**误报源**——真实站点上到处都是（2026-07-30 实测悉尼大学课程页上那个
+ *      Ketch 横幅就是这个形态）。要求：真弹窗开着时它必须**输**，只能落到 others 里。
+ *   ② 满屏浮层：`role=dialog` + `aria-modal="true"`，点按钮才出现，出现时把
+ *      body 锁成 position:fixed + overflow:hidden。这是悉尼大学那个偏好弹窗的形态：
+ *      有 role、有 aria-modal，但整条祖先链上**没有一个显式 z-index**——靠 z-index
+ *      判模态的逻辑会漏掉它。里面故意放 6 个按钮，好验证「用 activeDialog.container
+ *      重读就能把它们全拿到」。
+ *   ③ 原生 `<dialog>` + showModal()：唯一能被 `:modal` 认出来的形态，最强信号。
+ *   ④ shadow DOM 里的浮层：判定必须穿进影子（read_page 本来就穿），但
+ *      **container 选择器进不去**——要求 activeDialog 如实报 inShadow 且不给 container，
+ *      而不是给一个指不中的选择器。
+ *   ⑤ 一直藏着的浮层（display:none）：绝不能报出来。这种壳子真实站点上一抓一把。
+ * 所有开关都改 #modal-log，断言断的是**页面自己记下来的状态**，不是工具返回值。
+ */
+/**
+ * 跨进程 iframe（OOPIF）里的模态浮层专用测试页。
+ *
+ * 为什么另开一页而不是加到 /frames-hard 或 /modals 上：那两页各有一整套按数量和
+ * 「此刻有没有浮层」下的断言（元素表条数、帧数、「一个浮层都没有时不许出现
+ * activeDialog」），往里塞一个常开的跨进程浮层会把它们连带弄红——那些红跟本次改动
+ * 无关，只会掩盖真问题。
+ *
+ * `sandbox="allow-scripts"`（不带 allow-same-origin）⇒ 不透明源 ⇒ Chrome 才真的把帧
+ * 放进独立进程。光换端口不算跨 site（端口不进 site 的定义），那只是同进程的跨源帧。
+ *
+ * 三个帧各钉一件事：
+ *   #consent  铺满视口的同意浮层 —— 真实的 OneTrust / Ketch 就是这形态，必须被选为 active
+ *   #widget   小小的客服浮窗     —— 同样是模态，但只占一角，不许把 #consent 挤下去
+ *   #veiled   被父页面遮罩盖住   —— 帧内看不见那层遮罩，工具必须自己发现并拒绝下发
+ */
 const MODALS_OOPIF = `<!doctype html>
 <meta charset="utf-8">
 <title>跨进程浮层测试页</title>
@@ -426,6 +536,7 @@ document.getElementById('under').onclick = function () {
 <\/script>
 `;
 
+/** /modals-oopif 里那三个跨进程帧的内容：一个铺满本帧的模态浮层 */
 function modalOopifFrame(id) {
   return (
     `<!doctype html><meta charset="utf-8"><title>oopif-${id}</title>` +
@@ -553,6 +664,12 @@ document.getElementById('open-shadow').onclick = () => {
 <\/script>
 `;
 
+// 按键目标测试页：press_key 到底把键打给了谁。
+//
+// 病灶（2026-09-04 真机）：密码管理器的浮层让 Chrome 拒绝挂调试器，恢复第 ① 级把
+// 页面焦点撤掉，之后的 press_key 就打在 <body> 上，而工具照报 {pressed:"Escape"}。
+// 所以这一页的账**由页面自己记**：记下每个 keydown 的 target 身份和键名，
+// 断言只看这本账——工具返回值正是当初骗人的那个东西。
 const KEYS_PAGE = `<!doctype html>
 <meta charset="utf-8">
 <title>按键目标测试页</title>
@@ -585,6 +702,11 @@ window.__keysReset = function () {
 <\/script>
 `;
 
+// 页面自开新页测试页：agent 页上点出来的关联页要不要被接管。
+//
+// 真机取证用（2026-09-05）：target=_blank / window.open 在 chrome.tabs.onCreated
+// 那一刻，新页的 url 和 pendingUrl 常常两头都是空的（导航还没提交），所以「按出生
+// URL 白名单认领」会把这类页整类漏掉。这一页把五种开法摆齐，逐个点。
 const SPAWN = `<!doctype html>
 <meta charset="utf-8">
 <title>新页接管测试页</title>
@@ -609,6 +731,7 @@ const SPAWN = `<!doctype html>
 <a id="a-cmd" href="/spawn-child?via=cmd" target="_blank">Cmd+左键点它</a>
 `;
 
+// 被开出来的那一页。标题里带上开法，肉眼和断言都好认
 const SPAWN_CHILD = (via) => `<!doctype html>
 <meta charset="utf-8">
 <title>子页 ${via}</title>
@@ -726,6 +849,7 @@ window.aicBigString = (n) => '零一二三四五六七八九'.repeat(Math.ceil(n
 <\/script>
 `;
 
+/** 造节点用的重页面，测 read_page 在几万节点上的真实耗时 */
 function heavyPage(n, depth) {
   const rows = [];
   for (let i = 0; i < n; i++) {
@@ -737,6 +861,7 @@ function heavyPage(n, depth) {
         `<span class="x">${"文本填充 ".repeat(3)}${i}</span></div>`
     );
   }
+  // 一大块 display:none 的子树：可见性剪枝该把它整棵跳过（内容本来就既看不见也点不到）
   const hidden = [];
   for (let i = 0; i < Math.floor(n / 2); i++) {
     hidden.push(`<div><button>隐藏按钮 ${i}</button><a href="#h${i}">隐藏链接 ${i}</a><span>隐藏文本 ${i}</span></div>`);
@@ -1053,27 +1178,44 @@ document.getElementById('btn-prompt').onclick = () => {
 </script>
 `;
 
+// ------------------------------------------------------- multipart 解析（手写）
+//
+// 上传测试的关键断言是「服务端收到的字节和本机文件一模一样」，
+// 所以必须真的把 multipart 拆开、算 sha256，不能只看请求发出去了。
+// 零依赖原则照旧：解析器就二十来行，比拉一个 formidable 省事。
+
+/** 按 boundary 切分，返回 [{headers, body:Buffer}] */
 function parseMultipart(buf, boundary) {
   const parts = [];
   const delim = Buffer.from(`--${boundary}`);
   let idx = buf.indexOf(delim);
   while (idx !== -1) {
     const start = idx + delim.length;
+    // 结束标记是 --boundary--
     if (buf.subarray(start, start + 2).toString("latin1") === "--") break;
     const headerEnd = buf.indexOf("\r\n\r\n", start);
     if (headerEnd === -1) break;
     const headers = buf.subarray(start + 2, headerEnd).toString("utf8");
     const next = buf.indexOf(delim, headerEnd);
     if (next === -1) break;
+    // 分隔符前面那个 \r\n 属于协议，不属于文件内容——多切一个字节文件就损坏了
     parts.push({ headers, body: Buffer.from(buf.subarray(headerEnd + 4, next - 2)) });
     idx = next;
   }
   return parts;
 }
 
+/** 最近一次上传的元信息，供测试脚本回查 */
 let lastUpload = null;
+/** 服务端的 session 表：sid -> 用户。见 /auth/login、/auth/me */
 const AUTH_SESSIONS = new Map();
 
+// --------------------------------------------------------------------- 服务
+
+/**
+ * 跨源 iframe 要靠**第二个端口**来造：端口不同就是不同源，不用碰外网、不用改 hosts。
+ * 两个服务共用同一套路由，只有 "/" 主页面挂在主服务上。
+ */
 let ALT_BASE = "";
 let SELF_BASE = "";
 
@@ -1089,6 +1231,12 @@ const handler = async (req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     return res.end(PAGE.replace(/__ALT__/g, ALT_BASE));
   }
+  // 仿真验证页（browser_emulate）。两个变体由 ?nometa=1 切换：**带不带
+  // `<meta name=viewport>` 决定 mobile:true 会不会退回 980 宽**，而这正是
+  // 「CDP 报成功、页面其实不是那个视口」的真实来源，必须两种都能在真浏览器上跑到。
+  //
+  // 探针刻意读**计算后的样式**而不只是 matchMedia：暗色仿真要真的走到渲染，
+  // 只问 matchMedia 的话，媒体特性生效但样式没重算这种半生效状态验不出来。
   if (url.pathname === "/emulate") {
     const meta = url.searchParams.get("nometa") ? "" : `<meta name="viewport" content="width=device-width, initial-scale=1">`;
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -1139,12 +1287,14 @@ window.__emuFetch = function (bytes) {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     return res.end(FORMS);
   }
+  // 取证账本读回来。`?clear=1` 先清空（一节里跑多轮时把上一轮的隔开）
   if (url.pathname === "/form-submits") {
     const out = FORM_SUBMITS.slice();
     if (url.searchParams.get("clear") === "1") FORM_SUBMITS.length = 0;
     res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
     return res.end(JSON.stringify({ count: out.length, submits: out }));
   }
+  // 提交回显：断言看的是**服务端真正收到了什么**，不是页面上看着填了什么
   if (url.pathname === "/form-submit" && req.method === "POST") {
     let body = "";
     for await (const c of req) body += c;
@@ -1153,6 +1303,13 @@ window.__emuFetch = function (bytes) {
       if (k in got) got[k] = [].concat(got[k], v);
       else got[k] = v;
     }
+    // 服务端侧的**原始取证**：谁、什么时候、发了什么字节。
+    //
+    // 2026-09-07 桌面模式那次「服务端收到的每个字段都是 null」的现场，光看断言分不清
+    // 三件事：① 值真的没提交出去（真回归）；② 提交发生在填值之前（测试竞态）；
+    // ③ 值提交上来了、只是**断言读的那份回包丢了**。这份账把三者分开：它记的是
+    // 服务端此刻手上的字节，跟调试器在不在、CDP 缓冲断没断毫无关系。
+    // 用 `GET /form-submits` 读回来。
     FORM_SUBMITS.push({
       at: new Date().toISOString(),
       ua: req.headers["user-agent"] || null,
@@ -1166,6 +1323,9 @@ window.__emuFetch = function (bytes) {
       received: got,
     });
     if (FORM_SUBMITS.length > 50) FORM_SUBMITS.shift();
+    // Set-Cookie 是「过滤头 vs 网络层原始头」唯一干净的判别式：Chrome 从
+    // Network.responseReceived 里把它摘掉，只有 responseReceivedExtraInfo 有。
+    // 10j 靠它证明 request_detail 真的给的是原始头，而不是只信返回里那句自述。
     res.writeHead(200, {
       "content-type": "application/json; charset=utf-8",
       "set-cookie": "e2e_raw_hdr=1; Path=/; SameSite=Lax",
@@ -1184,6 +1344,19 @@ window.__emuFetch = function (bytes) {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     return res.end(SPAWN_CHILD(url.searchParams.get("via") || "?"));
   }
+  // Trusted Types 页：下发 `require-trusted-types-for 'script'`，和 YouTube / Gmail
+  // 线上那条 CSP 一字不差。这一页守的是**接管遮蔽的装机方式**：覆盖层的 shadow 内容
+  // 曾经用 innerHTML 拼字符串装，在这类页面上 TrustedHTML 校验直接抛异常，宿主根本
+  // 没进 DOM——光晕没有、输入护盾没有，而每次工具调用照样报成功（0.53.6 及之前，
+  // 用户报的形态是「YouTube 视频页托管后没有遮蔽」）。
+  //
+  // `?names=1` 再多一道，堵死「那就 createPolicy 绕过去」这个念头：CSP 里加
+  // `trusted-types page-policy` 限定**允许的策略名**，于是页面之外的任何一方
+  // （包括我们）连策略都建不出来——'default' 这个名字同样被拒。真实站点这么写很常见。
+  // 装机必须完全不碰策略才能在这一页成立。
+  //
+  // 注意别把变体做成「页面自己占掉 default 策略」：那种页面上 innerHTML 反而**不抛**
+  // （默认策略会把字符串转成 TrustedHTML），断言组会全绿但什么都没测到。
   if (url.pathname === "/trusted-types") {
     const names = !!url.searchParams.get("names");
     res.writeHead(200, {
@@ -1228,6 +1401,7 @@ document.getElementById('log').textContent = 'enforced=' + window.__ttEnforced +
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     return res.end(modalOopifFrame(url.searchParams.get("id") || "consent"));
   }
+  // /modals 里那个 iframe 的内容：一个盖满本帧的浮层，一开始就在
   if (url.pathname === "/modal-frame") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     return res.end(
@@ -1236,18 +1410,27 @@ document.getElementById('log').textContent = 'enforced=' + window.__ttEnforced +
         `#fd{position:fixed;inset:0;background:#eef;padding:8px}</style>` +
         `<div id="fd" role="dialog" aria-modal="true"><h2>帧内的浮层</h2>` +
         `<button id="fd-ok">帧内确认</button><button id="fd-close">帧内关掉</button></div>` +
+        // 关得掉才测得了「一个浮层都没有」和 dialogDismissed：只要它一直开着，
+        // activeDialog 在这一页上就永远非空
         `<script>document.getElementById('fd-ok').onclick=function(){document.title='frame-dialog-ok'};` +
         `document.getElementById('fd-close').onclick=function(){document.getElementById('fd').style.display='none';document.title='frame-dialog-closed'}<\/script>`
     );
   }
+  // 指定字节数的纯文本，用来量「多大的响应体能原样穿过整条链路」
   if (url.pathname === "/big") {
     const n = Math.min(Number(url.searchParams.get("n") || 1000), 40_000_000);
     const body = "0123456789".repeat(Math.ceil(n / 10)).slice(0, n);
     res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "content-length": Buffer.byteLength(body) });
     return res.end(body);
   }
+  // 正文分页的靶子：顶层一大段可寻址的正文 + 一个同源 iframe 也有一大段 + 一个隐藏
+  // iframe（它的文字一个字都不该出现）+ 一个超长 aria-label 的按钮。
+  // 每 10 个字符换一个字母，任意两段 slice 都不相同——「忽略 textOffset」这类 bug
+  // 用重复串（"0123456789" 循环）测会侥幸漏过：slice(0,40) 和 slice(40,80) 恰好相等。
   if (url.pathname === "/text-pager" || url.pathname === "/text-pager-frame") {
     const inFrame = url.pathname === "/text-pager-frame";
+    // 顶层用大写 A–T，帧内用小写 a–t：两边字母表不重叠，才断得了「iframe 的正文
+    // 混进来了没有」——同一套字母的话，顶层正文里本来就有一模一样的片段
     const seed = inFrame ? 97 : 65;
     const mark = (url.searchParams.get("mark") || "").replace(/[^A-Za-z]/g, "").slice(0, 20);
     const n = Math.min(Number(url.searchParams.get("n") || 3000), 200_000);
@@ -1288,6 +1471,9 @@ document.getElementById('log').textContent = 'enforced=' + window.__ttEnforced +
   if (url.pathname === "/api/user") {
     return json({ id: 7, name: "测试用户", roles: ["admin", "dev"], marker: "user-payload-marker" });
   }
+  // 只认 Cookie 的接口：给 as_curl 的「导出的命令能不能真的重放」当靶子。
+  // 少了 Cookie 就 401——这正是用户报的那个现场（导出的 curl 看着完好，一跑就 401）。
+  // 有它在，e2e 才能断「服务端真的认了这条重放」，而不是只断工具自己那句自述。
   if (url.pathname === "/needs-cookie") {
     const cookie = String(req.headers.cookie || "");
     if (!/\be2e_raw_hdr=1\b/.test(cookie)) {
@@ -1295,6 +1481,13 @@ document.getElementById('log').textContent = 'enforced=' + window.__ttEnforced +
     }
     return json({ ok: true, who: "cookie 认过了", marker: "needs-cookie-200" });
   }
+  // ---- 真鉴权：登录态由**服务端的 session 表**说了算，不是「cookie 字符串对上了」
+  //
+  // cookie 迁移那条能力只能这么验。判据必须是服务端认不认这个身份：如果只比对
+  // document.cookie 的字符串，那么「把值抄过去了」和「另一个实例真的免登陆了」
+  // 在测试里长得一模一样——而后者才是这条能力承诺的东西。
+  // sid 刻意做成 HttpOnly + 无 expires 的 session cookie：这两样正是登录态最常见的
+  // 形态，也正是「导出拿不到值」「导入后退化成持久 cookie」这两个坑的判别式。
   if (url.pathname === "/auth/login") {
     const sid = "S" + Math.random().toString(36).slice(2, 12);
     AUTH_SESSIONS.set(sid, { user: "alice", at: Date.now() });
@@ -1323,6 +1516,9 @@ document.getElementById('log').textContent = 'enforced=' + window.__ttEnforced +
     return json({ error: "内部错误", marker: "boom-marker" }, 500);
   }
   if (url.pathname === "/upload" && req.method === "POST") {
+    // sandbox 不带 allow-same-origin 的 iframe（也就是 OOPIF）源是**不透明**的，
+    // 它发出来的 fetch 一律算跨源。测试要断言「OOPIF 里的文件真的发得出去」，
+    // 就得让服务端收下——所以这里放开 CORS。测试站专用，无安全含义。
     res.setHeader("access-control-allow-origin", "*");
     const ct = req.headers["content-type"] || "";
     const m = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(ct);
@@ -1335,13 +1531,14 @@ document.getElementById('log').textContent = 'enforced=' + window.__ttEnforced +
       const cd = /content-disposition:.*/i.exec(p.headers)?.[0] || "";
       const field = /name="([^"]*)"/i.exec(cd)?.[1] ?? "";
       const filename = /filename="([^"]*)"/i.exec(cd)?.[1];
-      if (filename === undefined) continue;
+      if (filename === undefined) continue; // 普通字段，不是文件
       files.push({
         field,
         filename,
         contentType: /content-type:\s*(\S+)/i.exec(p.headers)?.[1] || "",
         size: p.body.length,
         sha256: crypto.createHash("sha256").update(p.body).digest("hex"),
+        // 小文件把内容也回显，方便断言「一个字节都没变」
         preview: p.body.length <= 2048 ? p.body.toString("utf8") : undefined,
       });
     }
@@ -1414,10 +1611,33 @@ document.getElementById('log').textContent = 'enforced=' + window.__ttEnforced +
   res.end("not found");
 };
 
+/**
+ * 测试站**绝不能被一个客户端弄死**。
+ *
+ * 事故形态（2026-09-05 查实）：`handler` 是 async 的，三条读请求体的路
+ * （`/form-submit`、`/api/order`、`/upload`）都用 `for await (const c of req)`。
+ * 浏览器在请求体还没发完时断开——**导航走掉、标签页被关、fetch 被 abort 都会**——
+ * Node 会给这个还没读完的 req 抛 `Error: aborted`（`abortIncoming`），落进 async
+ * handler 的返回 promise 里没人接，成了未处理拒绝，而 Node 默认
+ * `--unhandled-rejections=throw`：**整个测试站当场退出，退出码 1**。
+ * `/api/order` 还多一条：body 不是合法 JSON 时 `JSON.parse` 抛，同样打死它。
+ *
+ * 从 e2e 那边看到的样子是「几十项之后突然 `导航失败：ERR_CONNECTION_REFUSED`」——
+ * 没人在听了，当然拒。真机复现：真 Chrome 上 `fetch('/upload', 80MB)` 之后
+ * 立刻 `location.href='/forms'`，测试站 exit=1、stderr 335 字节、后续连接全部拒绝。
+ *
+ * 所以这里把每条请求的失败关在自己那一格里：客户端半路走掉是**正常现象**，
+ * 静默；真是路由里的 bug 就回 500 并往 stderr 写一行，让 e2e 的 stderr 尾巴捞到。
+ */
 const guarded = (req, res) => {
   Promise.resolve()
     .then(() => handler(req, res))
     .catch((err) => {
+      // 客户端自己走了：req 已经废了，写什么都是白写。
+      // 判据用 `req.complete`（请求体收全了没有），**不能用 `req.destroyed`**：
+      // `for await` 把请求流读到底之后 Node 会自动 destroy 它，于是正常读完请求体、
+      // 只是路由里抛了错的那条路会被误判成「客户端走了」，响应永远不发，
+      // 客户端从「当场 500」变成「一直挂着」——比崩了还难查。
       const gone = err?.code === "ECONNRESET" || /aborted/i.test(String(err?.message)) || !req.complete || res.destroyed;
       if (gone) return;
       process.stderr.write(`[fixture] ${req.method} ${req.url} 处理失败：${err?.stack || err}\n`);
@@ -1431,6 +1651,13 @@ const guarded = (req, res) => {
 const server = http.createServer(guarded);
 const altServer = http.createServer(guarded);
 
+/**
+ * 最后一道网：**测试站宁可带着伤跑完，也不许中途消失**。
+ *
+ * 它死掉的代价是「这一轮剩下的每一项都红，而且红得看不出原因」——上面那次事故就是
+ * 这么烧掉一整轮的。所以剩下的漏网之鱼（比如某条同步路径抛出来的）也只记录、不退出。
+ * 记录一律走 stderr：e2e 那边读着它，跑挂时会把尾巴打出来。
+ */
 process.on("uncaughtException", (err) => {
   process.stderr.write(`[fixture] 未捕获异常（已忽略，站点继续跑）：${err?.stack || err}\n`);
 });
@@ -1438,6 +1665,7 @@ process.on("unhandledRejection", (err) => {
   process.stderr.write(`[fixture] 未处理拒绝（已忽略，站点继续跑）：${err?.stack || err}\n`);
 });
 
+// WebSocket：回声 + 主动推送一条，两个方向都能被测到
 server.on("upgrade", (req, socket) => {
   const key = req.headers["sec-websocket-key"];
   if (!key) return socket.destroy();
@@ -1448,6 +1676,7 @@ server.on("upgrade", (req, socket) => {
       "Connection: Upgrade\r\n" +
       `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
+  // 连上就推一条，测「接收方向」不依赖客户端先发
   setTimeout(() => socket.writable && socket.write(encodeFrame(JSON.stringify({ push: "服务端主动推送", marker: "ws-push-marker" }))), 100);
 
   let buf = Buffer.alloc(0);
@@ -1465,11 +1694,13 @@ server.on("upgrade", (req, socket) => {
   socket.on("error", () => socket.destroy());
 });
 
+// 先起副服务，拿到它的端口才能把跨源 iframe 的地址写进主页面
 altServer.listen(0, "127.0.0.1", () => {
   ALT_BASE = `http://127.0.0.1:${altServer.address().port}`;
   server.listen(PORT, "127.0.0.1", () => {
     const p = server.address().port;
     SELF_BASE = `http://127.0.0.1:${p}`;
+    // 这两行会被测试脚本解析，格式别改
     console.log(`FIXTURE_READY http://127.0.0.1:${p}`);
     console.log(`FIXTURE_ALT ${ALT_BASE}`);
   });
