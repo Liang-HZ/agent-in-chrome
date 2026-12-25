@@ -1,7 +1,7 @@
 {
   "name": "stagefinch",
   "mcpName": "io.github.Liang-HZ/stagefinch",
-  "version": "0.63.0",
+  "version": "0.64.0",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {

@@ -2,7 +2,7 @@
 
 // 跨模块共享的可变标量状态单例（兼容 CLI chrome-shim 原地换绑）
 const S = {
-  version: "0.63.0",
+  version: "0.64.0",
   port: null,
   agentWindowId: null,
   netSeq: 0,

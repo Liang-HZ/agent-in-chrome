@@ -8,7 +8,7 @@
     "url": "https://github.com/Liang-HZ/stagefinch",
     "source": "github"
   },
-  "version": "0.63.0",
+  "version": "0.64.0",
   "icons": [
     {
       "src": "https://stagefinch.dev/icon-512.png",
@@ -20,7 +20,7 @@
     {
       "registryType": "npm",
       "identifier": "stagefinch",
-      "version": "0.63.0",
+      "version": "0.64.0",
       "transport": {
         "type": "stdio"
       }

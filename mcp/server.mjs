@@ -27,7 +27,7 @@ import { WAIT_TIMEOUT_CAP_MS, createBatchTool } from "./batch.mjs";
 import { initToolRegistry } from "./tools-schema.mjs";
 
 const NAME = "stagefinch";
-const VERSION = "0.63.0";
+const VERSION = "0.64.0";
 /** 本进程起来的时刻。CDP 模式下工具层就在本进程里，它也是「工具层代码的加载时刻」 */
 const PROCESS_STARTED_AT = Date.now();
 
