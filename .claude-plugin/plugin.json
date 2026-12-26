@@ -1,6 +1,6 @@
 {
   "name": "stagefinch",
-  "version": "0.65.0",
+  "version": "0.65.1",
   "description": "Stagefinch: Local AI browser automation & Chrome MCP plugin — drive your real signed-in Chrome tabs with zero cloud relay and zero telemetry.",
   "author": {
     "name": "Liang",

@@ -275,6 +275,8 @@ function createBridgeRuntime({
   const hostWaiters = new Set(); // () => void，host 上下线/晋升时立即唤醒等待中的调用
   const hostPings = new Map(); // pingId -> { conn, resolve, timer }
   let hostPingSeq = 0;
+  const hostFocusReqs = new Map(); // focusId -> { requesterConn, reqId, targetConn, timer }
+  let hostFocusSeq = 0;
 
   // 会话级路由状态（Owner 权威 + 本进程副本以便主切换后保活）
   const sessionBindings = new Map(); // Owner：sid -> profileId
@@ -1325,15 +1327,17 @@ function createBridgeRuntime({
       clearTimeout(entry.provisionalTimer);
       entry.provisionalTimer = null;
     }
+    if (isLegacy && entry.legacy && entry.key && hosts.get(entry.key) === entry) return;
     const prevKey = entry.key;
-    const existing = hosts.get(targetKey);
+    let resolvedKey = targetKey;
+    const existing = hosts.get(resolvedKey);
     if (existing === entry) {
       entry.provisional = false;
       entry.legacy = isLegacy;
-      entry.profileId = targetKey;
+      entry.profileId = resolvedKey;
       entry.conflictIssuedKey = null;
       if (runtimeId) entry.runtimeId = runtimeId;
-      recentlyDisconnected.delete(targetKey);
+      recentlyDisconnected.delete(resolvedKey);
       wakeHostWaiters();
       scheduleClusterBroadcast();
       return;
@@ -1341,55 +1345,84 @@ function createBridgeRuntime({
 
     if (existing && existing !== entry) {
       const sameRuntime = !!(existing.runtimeId && runtimeId && existing.runtimeId === runtimeId);
-      const canReplaceImmediately = isLegacy || sameRuntime || !existing.conn || existing.conn.destroyed;
+      const canReplaceImmediately = sameRuntime || !existing.conn || existing.conn.destroyed;
+      let evictTarget = canReplaceImmediately ? existing : null;
       if (!canReplaceImmediately) {
-        // 已向该连接发过同一 targetKey 的冲突轮换指令且旧连接仍存活：跳过重复探活与二次下发
-        if (entry.provisional && entry.conflictIssuedKey === targetKey) {
-          if (runtimeId) entry.runtimeId = runtimeId;
-          return;
-        }
-        // 不同 runtimeId 且旧连接仍未断：发 300ms host-ping 鉴别是扩展重载残影还是双开克隆配置
-        if (hosts.get(prevKey) === entry) hosts.delete(prevKey);
-        const checkSeq = ++entry.conflictSeq;
-        entry.conflictChecking = true;
-        entry.conflictCheckingKey = targetKey;
-        const alive = await probeHostAlive(existing);
-        if (entry.conflictSeq !== checkSeq) return;
-        entry.conflictChecking = false;
-        entry.conflictCheckingKey = null;
-        if (entry.conn.destroyed) return;
-        if (alive && hosts.get(targetKey) === existing && !existing.conn.destroyed) {
-          const suggestedId = generateUniqueProfileId();
-          entry.conflictIssuedKey = targetKey;
-          sendLine(entry.conn, { type: "profile-id-conflict", profileId: targetKey, suggestedId });
-          // 保留在 hostByConn 等待新连接轮换后重发 hello，绝不踢掉旧连接
-          entry.provisional = true;
-          entry.profileId = null;
-          return;
+        if (isLegacy) {
+          // 两个不带 profileId 的旧版扩展同时在线：先 300ms 探活已有 legacy；存活则分配 legacy_2/legacy_3... 不互踢
+          if (hosts.get(prevKey) === entry) hosts.delete(prevKey);
+          const checkSeq = ++entry.conflictSeq;
+          entry.conflictChecking = true;
+          entry.conflictCheckingKey = resolvedKey;
+          const alive = await probeHostAlive(existing);
+          if (entry.conflictSeq !== checkSeq) return;
+          entry.conflictChecking = false;
+          entry.conflictCheckingKey = null;
+          if (entry.conn.destroyed) return;
+          const curLegacy = hosts.get("legacy");
+          if (curLegacy && curLegacy !== entry && curLegacy.conn && !curLegacy.conn.destroyed && (alive || curLegacy !== existing)) {
+            let n = 2;
+            let slotKey = `legacy_${n}`;
+            while (hosts.has(slotKey)) {
+              n++;
+              slotKey = `legacy_${n}`;
+            }
+            resolvedKey = slotKey;
+          } else {
+            evictTarget = curLegacy && curLegacy !== entry ? curLegacy : null;
+          }
+        } else {
+          // 已向该连接发过同一 targetKey 的冲突轮换指令且旧连接仍存活：跳过重复探活与二次下发
+          if (entry.provisional && entry.conflictIssuedKey === resolvedKey) {
+            if (runtimeId) entry.runtimeId = runtimeId;
+            return;
+          }
+          // 不同 runtimeId 且旧连接仍未断：发 300ms host-ping 鉴别是扩展重载残影还是双开克隆配置
+          if (hosts.get(prevKey) === entry) hosts.delete(prevKey);
+          const checkSeq = ++entry.conflictSeq;
+          entry.conflictChecking = true;
+          entry.conflictCheckingKey = resolvedKey;
+          const alive = await probeHostAlive(existing);
+          if (entry.conflictSeq !== checkSeq) return;
+          entry.conflictChecking = false;
+          entry.conflictCheckingKey = null;
+          if (entry.conn.destroyed) return;
+          if (alive && hosts.get(resolvedKey) === existing && !existing.conn.destroyed) {
+            const suggestedId = generateUniqueProfileId();
+            entry.conflictIssuedKey = resolvedKey;
+            sendLine(entry.conn, { type: "profile-id-conflict", profileId: resolvedKey, suggestedId });
+            // 保留在 hostByConn 等待新连接轮换后重发 hello，绝不踢掉旧连接
+            entry.provisional = true;
+            entry.profileId = null;
+            return;
+          }
+          evictTarget = hosts.get(resolvedKey) === existing ? existing : null;
         }
       }
-      // 旧连接已死、同 runtimeId 重连或旧 legacy 替换：先清旧账再干净替换
-      const oldConn = existing.conn;
-      if (hosts.get(targetKey) === existing) hosts.delete(targetKey);
-      hostByConn.delete(oldConn);
-      failCallsForHostConn(oldConn, `浏览器配置文件 ${targetKey} 正在重连，请重试`);
-      try {
-        if (oldConn && !oldConn.destroyed) oldConn.destroy();
-      } catch {}
+      if (evictTarget) {
+        // 旧连接已死、同 runtimeId 重连或假死 legacy 替换：先清旧账再干净替换
+        const oldConn = evictTarget.conn;
+        if (hosts.get(resolvedKey) === evictTarget) hosts.delete(resolvedKey);
+        hostByConn.delete(oldConn);
+        failCallsForHostConn(oldConn, `浏览器配置文件 ${resolvedKey} 正在重连，请重试`);
+        try {
+          if (oldConn && !oldConn.destroyed) oldConn.destroy();
+        } catch {}
+      }
     }
 
     entry.conflictSeq++;
     entry.conflictChecking = false;
     entry.conflictCheckingKey = null;
     entry.conflictIssuedKey = null;
-    if (prevKey && prevKey !== targetKey && hosts.get(prevKey) === entry) hosts.delete(prevKey);
-    entry.key = targetKey;
-    entry.profileId = targetKey;
+    if (prevKey && prevKey !== resolvedKey && hosts.get(prevKey) === entry) hosts.delete(prevKey);
+    entry.key = resolvedKey;
+    entry.profileId = resolvedKey;
     entry.provisional = false;
     entry.legacy = isLegacy;
     if (runtimeId) entry.runtimeId = runtimeId;
-    recentlyDisconnected.delete(targetKey);
-    hosts.set(targetKey, entry);
+    recentlyDisconnected.delete(resolvedKey);
+    hosts.set(resolvedKey, entry);
     wakeHostWaiters();
     scheduleClusterBroadcast();
   }
@@ -2360,7 +2393,20 @@ function createBridgeRuntime({
             if (rawPid && CHROME_PROFILE_ID_RE.test(rawPid)) {
               installHostWithKey(entry, rawPid, { isLegacy: false, runtimeId: entry.runtimeId }).catch(() => {});
             } else if (msg.provisional === true) {
-              // 冷启动异步读 storage.local 之前的占位 hello：保持 anon:<connId>，不晋升 legacy
+              // 冷启动异步读 storage.local 之前的占位 hello：保持 anon:<connId>，清除 150ms 定时器改用 2000ms 安全兜底以免慢启动误晋升 legacy
+              if (entry.provisionalTimer) {
+                clearTimeout(entry.provisionalTimer);
+                entry.provisionalTimer = null;
+              }
+              if (entry.provisional && !entry.conn.destroyed && !entry.conflictChecking && hostByConn.get(conn) === entry) {
+                entry.provisionalTimer = setTimeout(() => {
+                  entry.provisionalTimer = null;
+                  if (entry.provisional && !entry.conn.destroyed && !entry.conflictChecking && hostByConn.get(conn) === entry) {
+                    installHostWithKey(entry, "legacy", { isLegacy: true, runtimeId: null }).catch(() => {});
+                  }
+                }, 2000);
+                entry.provisionalTimer.unref?.();
+              }
               wakeHostWaiters();
             } else {
               // 旧版扩展 / 兼容测试桩（不带 profileId 且非 provisional）：晋升为 legacy，只替换旧 legacy
@@ -2385,6 +2431,63 @@ function createBridgeRuntime({
           clearTimeout(hp.timer);
           hostPings.delete(msg.id);
           hp.resolve(true);
+        }
+        return;
+      }
+
+      if (kind === "host" && msg.type === "host-focus-profile") {
+        const reqId = msg.id;
+        const targetPid = typeof msg.profileId === "string" ? msg.profileId.trim() : "";
+        const target = targetPid ? activeHosts().find((h) => effectiveHostId(h) === targetPid) : null;
+        if (!target || !target.conn || target.conn.destroyed) {
+          sendLine(conn, {
+            type: "focus-profile-result",
+            id: reqId,
+            ok: false,
+            error: isZh() ? "目标窗口当前不在线" : "Target browser window is offline",
+          });
+          return;
+        }
+        if (target.legacy) {
+          sendLine(conn, {
+            type: "focus-profile-result",
+            id: reqId,
+            ok: false,
+            error: isZh() ? "该窗口扩展版本较旧，重载升级后即可定位" : "Reload that window's extension to v0.65+ to locate it",
+          });
+          return;
+        }
+        const fid = `hf_${++hostFocusSeq}`;
+        const timer = setTimeout(() => {
+          hostFocusReqs.delete(fid);
+          if (!conn.destroyed) {
+            sendLine(conn, {
+              type: "focus-profile-result",
+              id: reqId,
+              ok: false,
+              error: isZh() ? "目标窗口未响应定位请求" : "Target window did not respond",
+            });
+          }
+        }, 2500);
+        timer.unref?.();
+        hostFocusReqs.set(fid, { requesterConn: conn, reqId, targetConn: target.conn, timer });
+        sendLine(target.conn, { type: "focus-window", id: fid });
+        return;
+      }
+
+      if (kind === "host" && msg.type === "focus-window-ack") {
+        const fq = hostFocusReqs.get(msg.id);
+        if (fq && fq.targetConn === conn) {
+          clearTimeout(fq.timer);
+          hostFocusReqs.delete(msg.id);
+          if (fq.requesterConn && !fq.requesterConn.destroyed) {
+            sendLine(fq.requesterConn, {
+              type: "focus-profile-result",
+              id: fq.reqId,
+              ok: !!msg.ok,
+              ...(msg.error ? { error: String(msg.error) } : {}),
+            });
+          }
         }
         return;
       }
@@ -2900,7 +3003,12 @@ function createBridgeRuntime({
    * 3 次是给「同时起了好几个不同版本」留的余量，到顶就老老实实当主，多一跳转发而已。
    */
   const YIELD_MAX = 3;
+  const YIELD_COOLDOWN_MS = (() => {
+    const raw = Number(readEnv("TEST_YIELD_COOLDOWN_MS"));
+    return Number.isFinite(raw) && raw >= 50 ? Math.round(raw) : 30_000;
+  })();
   let yieldsDone = 0;
+  let lastYieldAt = 0;
   /**
    * 排空在飞调用最多等多久。超了就直接让位。
    *
@@ -2937,10 +3045,16 @@ function createBridgeRuntime({
    */
   function maybeYieldTo(conn, version) {
     if (CDP_MODE) return;
-    if (role !== "owner" || yielding || yieldsDone >= YIELD_MAX) return;
+    if (role !== "owner" || yielding) return;
+    const now = Date.now();
+    if (lastYieldAt && now - lastYieldAt >= YIELD_COOLDOWN_MS) {
+      yieldsDone = 0;
+    }
+    if (yieldsDone >= YIELD_MAX) return;
     if (!isNewerVersion(version, BRIDGE_VERSION)) return;
     yielding = true;
     yieldsDone++;
+    lastYieldAt = now;
     yieldTo(conn, version).catch((e) => {
       // 让位路上任何一步出岔子都不能把这个进程变成「既不是主也不是从」的孤儿
       // （startBridge 的 EEXIST 注释里记着那次事故：进程活着、没有桥接、再没有任何

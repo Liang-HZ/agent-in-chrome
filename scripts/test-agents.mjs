@@ -13,6 +13,7 @@
 //   node scripts/test-agents.mjs
 
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -22,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { runAgents, buildAgents } from "./agents.mjs";
 import * as install from "./install.mjs";
 import { pickMulti } from "./pick.mjs";
+import { detectExtensions, STORE_EXT_ID, UNPACKED_EXT_ID } from "../mcp/bridge-diag.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // 既有断言面向中文输出；本文件末尾另设双语专项用例显式验证 STAGEFINCH_LANG=en / --lang=en（零中文泄漏）
@@ -1809,6 +1811,263 @@ if (process.platform !== "win32") {
   fs.rmSync(sockDir, { recursive: true, force: true });
 
   fs.rmSync(home, { recursive: true, force: true });
+}
+
+// --------------------------------------------------------------- M3: 扩展闲置更新诊断与旧版(pre-0.65)桥接主节点告警
+if (process.platform !== "win32") {
+  console.log("\n\x1b[1mM3: bridge-diag 全配置扫描 + idle_install_info 诊断 + pre-0.65 滞留桥接主节点检测\x1b[0m");
+
+  // 1. detectExtensions() 不再提前短路，全量扫描所有配置并返回可选 profileDetails
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "sf-m3-diag-"));
+    SANDBOX_HOMES.push(home);
+    const chromeBase = fakeBrowserDir(home);
+
+    const profA = path.join(chromeBase, "Profile 1");
+    fs.mkdirSync(path.join(profA, "Extensions", STORE_EXT_ID, "0.65.0_0"), { recursive: true });
+    fs.writeFileSync(path.join(profA, "Extensions", STORE_EXT_ID, "0.65.0_0", "manifest.json"), "{}");
+    fs.mkdirSync(path.join(profA, "Extensions", UNPACKED_EXT_ID, "0.65.0_0"), { recursive: true });
+    fs.writeFileSync(path.join(profA, "Extensions", UNPACKED_EXT_ID, "0.65.0_0", "manifest.json"), "{}");
+    fs.writeFileSync(
+      path.join(profA, "Secure Preferences"),
+      JSON.stringify({
+        extensions: {
+          settings: {
+            [STORE_EXT_ID]: { location: 1, path: `${STORE_EXT_ID}/0.65.0_0`, manifest: { version: "0.65.0" } },
+            [UNPACKED_EXT_ID]: { location: 4, path: path.join(profA, "Extensions", UNPACKED_EXT_ID, "0.65.0_0"), manifest: { version: "0.65.0" } },
+          },
+        },
+      })
+    );
+
+    const profB = path.join(chromeBase, "Profile 4");
+    fs.mkdirSync(path.join(profB, "Extensions", STORE_EXT_ID, "0.63.0_0"), { recursive: true });
+    fs.writeFileSync(path.join(profB, "Extensions", STORE_EXT_ID, "0.63.0_0", "manifest.json"), "{}");
+    fs.writeFileSync(
+      path.join(profB, "Secure Preferences"),
+      JSON.stringify({
+        extensions: {
+          settings: {
+            [STORE_EXT_ID]: {
+              location: 1,
+              path: `${STORE_EXT_ID}/0.63.0_0`,
+              manifest: { version: "0.63.0" },
+              idle_install_info: { delay_install_reason: 2, manifest: { version: "0.65.0" } },
+            },
+          },
+        },
+      })
+    );
+
+    // 极简夹具（无 manifest）：各字段应为 null
+    const profC = path.join(chromeBase, "Profile Minimal");
+    fs.mkdirSync(profC, { recursive: true });
+    fs.writeFileSync(
+      path.join(profC, "Secure Preferences"),
+      JSON.stringify({
+        extensions: {
+          settings: {
+            [UNPACKED_EXT_ID]: { location: 4, path: path.join(profA, "Extensions", UNPACKED_EXT_ID, "0.65.0_0") },
+          },
+        },
+      })
+    );
+
+    const diagExt = detectExtensions({ home });
+    const prof4Detail = diagExt.profileDetails?.find((d) => d.profile === "Profile 4" && d.extId === STORE_EXT_ID);
+    const minDetail = diagExt.profileDetails?.find((d) => d.profile === "Profile Minimal" && d.extId === UNPACKED_EXT_ID);
+    check(
+      "M3: detectExtensions 扫描全部配置（即使 Profile 1 已命中 store+unpacked 也不短路跳过 Profile 4）",
+      diagExt.extensionDetected === true &&
+        diagExt.storeExtensionDetected === true &&
+        diagExt.unpackedExtensionDetected === true &&
+        Array.isArray(diagExt.profileDetails) &&
+        diagExt.profileDetails.length === 4,
+      JSON.stringify(diagExt.profileDetails)
+    );
+    check(
+      "M3: detectExtensions 准确提取 active version、idle_install_info.manifest.version 与 delay_install_reason=2",
+      prof4Detail?.version === "0.63.0" && prof4Detail?.pendingVersion === "0.65.0" && prof4Detail?.delayInstallReason === 2,
+      JSON.stringify(prof4Detail)
+    );
+    check(
+      "M3: detectExtensions 对无 manifest 的极简夹具保持字段为 null",
+      minDetail && minDetail.version === null && minDetail.pendingVersion === null && minDetail.delayInstallReason === null,
+      JSON.stringify(minDetail)
+    );
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+
+  // 2. install.mjs --check / --check --json：idle_install_info(delay_install_reason=2) 与极简夹具零误报
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "sf-m3-ext-"));
+    SANDBOX_HOMES.push(home);
+    const chromeBase = fakeBrowserDir(home);
+    const p2 = path.join(chromeBase, "Profile 2");
+    const p4 = path.join(chromeBase, "Profile 4");
+    fs.mkdirSync(path.join(p2, "Extensions", STORE_EXT_ID, "0.65.0_0"), { recursive: true });
+    fs.mkdirSync(path.join(p4, "Extensions", STORE_EXT_ID, "0.63.0_0"), { recursive: true });
+    fs.writeFileSync(
+      path.join(p2, "Secure Preferences"),
+      JSON.stringify({
+        extensions: {
+          settings: {
+            [STORE_EXT_ID]: { location: 1, path: `${STORE_EXT_ID}/0.65.0_0`, manifest: { version: "0.65.0" } },
+          },
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(p4, "Secure Preferences"),
+      JSON.stringify({
+        extensions: {
+          settings: {
+            [STORE_EXT_ID]: {
+              location: 1,
+              path: `${STORE_EXT_ID}/0.63.0_0`,
+              manifest: { version: "0.63.0" },
+              idle_install_info: { delay_install_reason: 2, manifest: { version: "0.65.0" } },
+            },
+          },
+        },
+      })
+    );
+    fs.mkdirSync(path.join(home, ".cursor"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cursor", "mcp.json"), "{}\n");
+    runInstaller(["--yes", "--agents=cursor"], home);
+
+    const jsonRes = runInstaller(["--check", "--json", "--offline", "--lang=en"], home, { STAGEFINCH_LANG: "en" });
+    const parsed = JSON.parse(jsonRes.out);
+    const p4Out = parsed?.extension?.profiles?.find((p) => p.profile === "Profile 4");
+    check(
+      "M3: check --json 在 extension.profiles 透出 pendingVersion 与 delayInstallReason=2 并产出相应 warnings",
+      p4Out?.version === "0.63.0" &&
+        p4Out?.pendingVersion === "0.65.0" &&
+        p4Out?.delayInstallReason === 2 &&
+        parsed.warnings?.includes("chrome_extension_update_waiting_for_idle") &&
+        parsed.warnings?.includes("chrome_extension_version_mismatch"),
+      JSON.stringify({ p4Out, warnings: parsed?.warnings })
+    );
+
+    const chkEn = runInstaller(["--check", "--lang=en"], home, { STAGEFINCH_LANG: "en" });
+    const chkZh = runInstaller(["--check", "--lang=zh"], home, { STAGEFINCH_LANG: "zh" });
+    check(
+      "M3: --check(EN/ZH) 清晰提示 WAIT_FOR_IDLE 卡住的待生效更新与版本不一致（EN 零中文）",
+      chkEn.out.includes("WAIT_FOR_IDLE") &&
+        chkEn.out.includes("0.65.0") &&
+        !/[\u4e00-\u9fff]/.test(chkEn.out) &&
+        chkZh.out.includes("WAIT_FOR_IDLE") &&
+        chkZh.out.includes("0.65.0"),
+      chkEn.out.slice(0, 500)
+    );
+
+    // 极简夹具（无 manifest 字段）：零扩展更新/版本误报
+    fs.rmSync(p2, { recursive: true, force: true });
+    fs.rmSync(p4, { recursive: true, force: true });
+    const pMin = path.join(chromeBase, "Default");
+    fs.mkdirSync(path.join(pMin, "Extensions", STORE_EXT_ID, "0.63.0_0"), { recursive: true });
+    fs.writeFileSync(path.join(pMin, "Preferences"), "{}");
+    const minJson = JSON.parse(runInstaller(["--check", "--json", "--offline", "--lang=en"], home, { STAGEFINCH_LANG: "en" }).out);
+    const minProf = minJson?.extension?.profiles?.[0];
+    check(
+      "M3: 无 manifest 的极简扩展夹具不产生版本/闲置更新误报",
+      minProf?.version === null &&
+        minProf?.pendingVersion === null &&
+        minProf?.delayInstallReason === null &&
+        !minJson.warnings?.some((w) => w.startsWith("chrome_extension_")),
+      JSON.stringify({ minProf, warnings: minJson?.warnings })
+    );
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+
+  // 3. diag unauthorized / unsupported（pre-0.65 滞留桥接主节点）检测与 staleOwnerPids 输出
+  for (const mode of ["unauthorized", "unsupported"]) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "sf-m3-"));
+    SANDBOX_HOMES.push(home);
+    const chromeBase = fakeBrowserDir(home);
+    fs.mkdirSync(path.join(chromeBase, "Default", "Extensions", STORE_EXT_ID, "0.65.0_0"), { recursive: true });
+    fs.writeFileSync(path.join(chromeBase, "Default", "Preferences"), "{}");
+    fs.mkdirSync(path.join(home, ".cursor"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".cursor", "mcp.json"), "{}\n");
+    runInstaller(["--yes", "--agents=cursor"], home);
+
+    const sockPath = path.join(home, ".stagefinch", "bridge.sock");
+    const fakeServerPathArg = path.join(home, ".stagefinch", "runtime", "server.mjs");
+    const fakeServerScript = `
+      const net = require("node:net");
+      const sock = process.argv[1];
+      const mode = process.argv[2];
+      const srv = net.createServer((c) => {
+        c.setEncoding("utf8");
+        c.write(JSON.stringify({ type: "challenge", nonce: "n1" }) + "\\n");
+        let buf = "";
+        c.on("data", (d) => {
+          buf += d;
+          if (!buf.includes("\\n")) return;
+          if (mode === "unauthorized") {
+            c.write(JSON.stringify({ type: "error", code: "unauthorized", message: "unknown role" }) + "\\n");
+          }
+          c.end();
+        });
+      });
+      srv.listen(sock, () => process.stdout.write("READY\\n"));
+      process.on("SIGTERM", () => { try { srv.close(); } catch {} process.exit(0); });
+    `;
+    const fakeProc = spawn(process.execPath, ["-e", fakeServerScript, sockPath, mode, fakeServerPathArg], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        let out = "";
+        const timer = setTimeout(() => reject(new Error(`fake pre-0.65 server timeout (${mode})`)), 4000);
+        fakeProc.stdout.setEncoding("utf8");
+        fakeProc.stdout.on("data", (d) => {
+          out += d;
+          if (out.includes("READY")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        fakeProc.on("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`fake server exited early: ${code}`));
+        });
+      });
+
+      const jsonRes = runInstaller(["--check", "--json", "--offline", "--lang=en"], home, { STAGEFINCH_LANG: "en" });
+      const parsed = JSON.parse(jsonRes.out);
+      check(
+        `M3[${mode}]: check --json 识别旧版桥接主节点，返回非空 warnings 与 staleOwnerPids`,
+        parsed?.bridge?.owner === "modern" &&
+          parsed?.bridge?.error === mode &&
+          Array.isArray(parsed?.bridge?.staleOwnerPids) &&
+          parsed.bridge.staleOwnerPids.includes(fakeProc.pid) &&
+          Array.isArray(parsed?.warnings) &&
+          parsed.warnings.some((w) => w.includes("bridge_owner_stale_pre_065") && w.includes(String(fakeProc.pid))),
+        JSON.stringify({ bridge: parsed?.bridge, warnings: parsed?.warnings })
+      );
+
+      const chkEn = runInstaller(["--check", "--lang=en"], home, { STAGEFINCH_LANG: "en" });
+      check(
+        `M3[${mode}]: --check(EN) 发出告警并列出候选 PID 且说明多配置面板被禁用`,
+        chkEn.out.includes(String(fakeProc.pid)) &&
+          /multi-profile routing and the dashboard are disabled/i.test(chkEn.out) &&
+          !/[\u4e00-\u9fff]/.test(chkEn.out),
+        chkEn.out.slice(-500)
+      );
+
+      const instZh = runInstaller(["--yes", "--no-agents", "--lang=zh"], home, { STAGEFINCH_LANG: "zh" });
+      check(
+        `M3[${mode}]: install 完成后也探测并告警滞留的 pre-0.65 主节点 PID`,
+        instZh.status === 0 && instZh.out.includes(String(fakeProc.pid)) && instZh.out.includes("多配置路由与多配置面板将被禁用"),
+        instZh.out.slice(-600)
+      );
+    } finally {
+      fakeProc.kill("SIGTERM");
+      await new Promise((r) => fakeProc.once("exit", r));
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
 }
 
 // --------------------------------------------------------------- 收尾

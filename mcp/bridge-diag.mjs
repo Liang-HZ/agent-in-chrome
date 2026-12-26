@@ -145,8 +145,9 @@ function hasInstalledExtDir(extDir, fsMod) {
 export function detectExtensions({ home, platform = process.platform, env = process.env, fsMod = fs } = {}) {
   let storeExtensionDetected = false;
   let unpackedExtensionDetected = false;
+  const profileDetails = [];
 
-  for (const [, base] of browserCandidates({ home, platform, env })) {
+  for (const [browserName, base] of browserCandidates({ home, platform, env })) {
     try {
       if (!fsMod.existsSync(base)) continue;
     } catch {
@@ -172,15 +173,33 @@ export function detectExtensions({ home, platform = process.platform, env = proc
         continue;
       }
 
-      if (!storeExtensionDetected && hasInstalledExtDir(path.join(dir, "Extensions", STORE_EXT_ID), fsMod)) {
+      const foundByExtId = new Map();
+      const ensureDetail = (extId) => {
+        let detail = foundByExtId.get(extId);
+        if (!detail) {
+          detail = {
+            browser: browserName,
+            profile: name,
+            extId,
+            version: null,
+            pendingVersion: null,
+            delayInstallReason: null,
+          };
+          foundByExtId.set(extId, detail);
+        }
+        return detail;
+      };
+
+      if (hasInstalledExtDir(path.join(dir, "Extensions", STORE_EXT_ID), fsMod)) {
         storeExtensionDetected = true;
+        ensureDetail(STORE_EXT_ID);
       }
-      if (!unpackedExtensionDetected && hasInstalledExtDir(path.join(dir, "Extensions", UNPACKED_EXT_ID), fsMod)) {
+      if (hasInstalledExtDir(path.join(dir, "Extensions", UNPACKED_EXT_ID), fsMod)) {
         unpackedExtensionDetected = true;
+        ensureDetail(UNPACKED_EXT_ID);
       }
 
       for (const prefName of ["Secure Preferences", "Preferences"]) {
-        if (storeExtensionDetected && unpackedExtensionDetected) break;
         const prefFile = path.join(dir, prefName);
         try {
           if (!fsMod.existsSync(prefFile)) continue;
@@ -189,18 +208,42 @@ export function detectExtensions({ home, platform = process.platform, env = proc
           if (st.size > 32 * 1024 * 1024) continue;
           const settings = JSON.parse(fsMod.readFileSync(prefFile, "utf8"))?.extensions?.settings;
           if (!settings || typeof settings !== "object") continue;
-          const storeEntry = settings[STORE_EXT_ID];
-          if (!storeExtensionDetected && storeEntry && typeof storeEntry === "object") {
-            if (!storeEntry.path || fsMod.existsSync(storeEntry.path)) storeExtensionDetected = true;
-          }
-          const unpackedEntry = settings[UNPACKED_EXT_ID];
-          if (!unpackedExtensionDetected && unpackedEntry && typeof unpackedEntry === "object") {
-            if (!unpackedEntry.path || fsMod.existsSync(unpackedEntry.path)) unpackedExtensionDetected = true;
+          for (const extId of [STORE_EXT_ID, UNPACKED_EXT_ID]) {
+            const entry = settings[extId];
+            if (!entry || typeof entry !== "object") continue;
+            const hasMeta =
+              entry.location != null ||
+              !!entry.path ||
+              !!entry.manifest ||
+              !!entry.idle_install_info;
+            if (!hasMeta) continue;
+            const pathOk =
+              !entry.path ||
+              fsMod.existsSync(entry.path) ||
+              fsMod.existsSync(path.join(dir, "Extensions", entry.path)) ||
+              (!path.isAbsolute(entry.path) && !!(entry.manifest || entry.idle_install_info));
+            if (!pathOk) continue;
+
+            if (extId === STORE_EXT_ID) storeExtensionDetected = true;
+            else unpackedExtensionDetected = true;
+
+            const detail = ensureDetail(extId);
+            if (detail.version == null && typeof entry.manifest?.version === "string") {
+              detail.version = entry.manifest.version;
+            }
+            if (detail.pendingVersion == null && typeof entry.idle_install_info?.manifest?.version === "string") {
+              detail.pendingVersion = entry.idle_install_info.manifest.version;
+            }
+            if (detail.delayInstallReason == null && typeof entry.idle_install_info?.delay_install_reason === "number") {
+              detail.delayInstallReason = entry.idle_install_info.delay_install_reason;
+            }
           }
         } catch {}
       }
 
-      if (storeExtensionDetected && unpackedExtensionDetected) break;
+      for (const detail of foundByExtId.values()) {
+        profileDetails.push(detail);
+      }
     }
   }
 
@@ -208,6 +251,7 @@ export function detectExtensions({ home, platform = process.platform, env = proc
     extensionDetected: storeExtensionDetected || unpackedExtensionDetected,
     storeExtensionDetected,
     unpackedExtensionDetected,
+    profileDetails,
   };
 }
 

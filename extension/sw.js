@@ -11,7 +11,7 @@
 const HOST_NAME = "dev.stagefinch.host";
 const LEGACY_HOST_NAME = "org.liangai.agent_in_chrome";
 
-import { DEFAULT_STATE, DORMANT_SWEEP_ALARM, ORPHAN_SWEEP_ALARM, S, SW_BOOTED_AT, SW_HOOKS, activeSessionCounts, agentBySid, agentLabel, attached, cancelledCalls, collectOpenHosts, detectBrowserName, ensureProfileIdentity, ensureRestored, genRuntimeId, groupLedgerDrop, groupLedgerTouch, humanHold, isValidProfileId, noteAgent, noteCancelled, ourTabs, persist, prefGet, prefSet, sessions, setProfileId, setProfileMeta, tabOwner, tabsOf } from "./sw/state.js";
+import { DEFAULT_STATE, DORMANT_SWEEP_ALARM, ORPHAN_SWEEP_ALARM, PENDING_UPDATE_KEY, S, SW_BOOTED_AT, SW_HOOKS, activeSessionCounts, agentBySid, agentLabel, attached, cancelledCalls, collectOpenHosts, detectBrowserName, ensureProfileIdentity, ensureRestored, genRuntimeId, groupLedgerDrop, groupLedgerTouch, humanHold, isValidProfileId, noteAgent, noteCancelled, ourTabs, persist, prefGet, prefSet, sanitizeProfileMeta, sessions, setProfileId, setProfileMeta, tabOwner, tabsOf } from "./sw/state.js";
 import { ensureAgentWindow, envelopePageFor, groupColor, handleDebuggerDetach, handleTabCreated, handleTabGroupRemoved, handleTabRemoved, handleTabUpdated, housekeeping, onSessionEnd, openAgentWindow, orphanGroups, reclaimForSid, releaseTab, sweepDormant, sweepOrphanGroups, syncGroupTitle, ungroupIfEmptying } from "./sw/tabs-and-groups.js";
 import { applyCursorPref, attach, collectAutoDismissed, collectFocusLosses, collectRecoveryReloads, detach, detachAll, ensureCursorPref, focusLossErrorSuffix, handleOverlayLeaseAlarm, handleStorageChanged, handleTabActivated, handleWindowFocusChanged } from "./sw/cdp-core.js";
 import { COOKIE_ASK_PREFIX, COOKIE_GRANT_PREFIX, COOKIE_ONCE_PREFIX, cookieDomainKey, cookieGateStore, cookieGrantCovers, cookiePendingAskCountCached, isSensitiveCookieDomain, pruneCookieGate } from "./sw/cookie-gate.js";
@@ -21,7 +21,7 @@ import { actTools } from "./sw/tools-act.js";
 import { debugTools } from "./sw/tools-debug.js";
 import { handleDebuggerEvent } from "./sw/network-and-redact.js";
 
-const VERSION = "0.65.0";
+const VERSION = "0.65.1";
 S.version = VERSION;
 if (!S.runtimeId) S.runtimeId = genRuntimeId();
 
@@ -87,8 +87,90 @@ function onMultiProfileTabEvent(info) {
 
 SW_HOOKS.send = (...a) => send(...a);
 SW_HOOKS.scheduleProfileState = scheduleProfileState;
+SW_HOOKS.maybeApplyPendingUpdate = () => maybeApplyPendingUpdate();
+
+const AUTO_RELOAD_GUARD_KEY = "aic-auto-reload-guard";
+const AUTO_RELOAD_GUARD_MS = 60_000;
+const AUTO_RELOAD_SETTLE_MS = 500;
+let inFlightCalls = 0;
+let pendingReloadTimer = null;
+let checkingPendingUpdate = false;
+let recheckPendingUpdate = false;
+
+function isSwIdleForUpdate() {
+  if (humanHold.size > 0 || attached.size > 0 || inFlightCalls > 0) return false;
+  for (const s of sessions.values()) {
+    if (tabsOf(s).length > 0) return false;
+  }
+  return true;
+}
+
+async function maybeApplyPendingUpdate() {
+  if (!S.pendingUpdateVersion) return;
+  if (checkingPendingUpdate) {
+    recheckPendingUpdate = true;
+    return;
+  }
+  checkingPendingUpdate = true;
+  try {
+    do {
+      recheckPendingUpdate = false;
+      await ensureRestored();
+      const ver = S.pendingUpdateVersion;
+      if (!ver || ver === VERSION) {
+        if (ver === VERSION) {
+          S.pendingUpdateVersion = null;
+          await chrome.storage.session.set({ [PENDING_UPDATE_KEY]: null }).catch(() => {});
+        }
+        break;
+      }
+      if (!isSwIdleForUpdate() || pendingReloadTimer) continue;
+      const got = await chrome.storage.local.get(AUTO_RELOAD_GUARD_KEY).catch(() => ({}));
+      const guard = got?.[AUTO_RELOAD_GUARD_KEY];
+      if (guard && guard.ver === ver && typeof guard.at === "number" && Date.now() - guard.at < AUTO_RELOAD_GUARD_MS) {
+        continue;
+      }
+      if (!isSwIdleForUpdate() || pendingReloadTimer || S.pendingUpdateVersion !== ver) continue;
+      pendingReloadTimer = setTimeout(async () => {
+        pendingReloadTimer = null;
+        if (!isSwIdleForUpdate() || S.pendingUpdateVersion !== ver) return;
+        const got2 = await chrome.storage.local.get(AUTO_RELOAD_GUARD_KEY).catch(() => ({}));
+        const g2 = got2?.[AUTO_RELOAD_GUARD_KEY];
+        if (g2 && g2.ver === ver && typeof g2.at === "number" && Date.now() - g2.at < AUTO_RELOAD_GUARD_MS) {
+          return;
+        }
+        if (!isSwIdleForUpdate() || S.pendingUpdateVersion !== ver) return;
+        await chrome.storage.local.set({ [AUTO_RELOAD_GUARD_KEY]: { ver, at: Date.now() } }).catch(() => {});
+        if (!isSwIdleForUpdate() || S.pendingUpdateVersion !== ver) {
+          await chrome.storage.local.remove?.(AUTO_RELOAD_GUARD_KEY).catch?.(() => {});
+          return;
+        }
+        try {
+          chrome.runtime.reload();
+        } catch {}
+      }, AUTO_RELOAD_SETTLE_MS);
+      pendingReloadTimer.unref?.();
+    } while (recheckPendingUpdate);
+  } finally {
+    checkingPendingUpdate = false;
+  }
+}
 
 // 顶层同步注册其余领域事件监听器（MV3 Service Worker 唤醒契约要求在模块首次同步求值阶段完成注册）
+chrome.runtime.onUpdateAvailable?.addListener?.((details) => {
+  const nextVer = details?.version ? String(details.version) : "";
+  if (!nextVer || nextVer === VERSION) {
+    S.pendingUpdateVersion = null;
+    chrome.storage.session.set({ [PENDING_UPDATE_KEY]: null }).catch(() => {});
+    return;
+  }
+  S.pendingUpdateVersion = nextVer;
+  chrome.storage.session
+    .set({ [PENDING_UPDATE_KEY]: nextVer })
+    .catch(() => {})
+    .then(() => maybeApplyPendingUpdate())
+    .catch(() => {});
+});
 chrome.debugger.onDetach.addListener(handleDebuggerDetach);
 chrome.debugger.onEvent.addListener(handleDebuggerEvent);
 chrome.tabs.onActivated.addListener(handleTabActivated);
@@ -111,6 +193,7 @@ chrome.alarms.onAlarm.addListener(handleOverlayLeaseAlarm);
 
 let lastDisconnect = null;
 let agentUp = true;
+let agentLinkUpAt = null;
 
 // ---------------------------------------------------------------- native port
 
@@ -168,6 +251,8 @@ function send(msg) {
     // 而实际一个字都发不出去（2026-09-02）
     lastDisconnect = explainDisconnect(String(e?.message || e));
     S.port = null;
+    S.clusterState = null;
+    agentLinkUpAt = null;
     return false;
   }
 }
@@ -250,6 +335,7 @@ function connect(hostName = HOST_NAME, { allowLegacyFallback = true, passiveProb
   // 新拉起的 host 会在自己连上/连不上 socket 时立刻推一帧过来把它盖掉；
   // 老 host 不推，就一直是 true（见 agentUp 的注释）
   agentUp = true;
+  agentLinkUpAt = Date.now();
   port.onMessage.addListener((msg) => {
     receivedHostMessage = true;
     return onHostMessage(msg);
@@ -262,6 +348,7 @@ function connect(hostName = HOST_NAME, { allowLegacyFallback = true, passiveProb
     const explained = explainDisconnect(raw);
     S.port = null;
     S.clusterState = null;
+    agentLinkUpAt = null;
     if (profileStateTimer) {
       clearTimeout(profileStateTimer);
       profileStateTimer = null;
@@ -355,6 +442,24 @@ function hostConfig(msg) {
   });
 }
 
+async function focusOwnBrowserWindow() {
+  let win = null;
+  try {
+    win = await chrome.windows?.getLastFocused?.({ windowTypes: ["normal"] });
+  } catch {}
+  if (!win || win.id == null) {
+    try {
+      const all = await chrome.windows?.getAll?.({ windowTypes: ["normal"] });
+      if (Array.isArray(all) && all.length) win = all.find((w) => w && w.focused) || all[0];
+    } catch {}
+  }
+  if (!win || win.id == null) return { ok: false, error: "No open browser window" };
+  const upd = { focused: true };
+  if (win.state === "minimized") upd.state = "normal";
+  await chrome.windows.update(win.id, upd);
+  return { ok: true, windowId: win.id };
+}
+
 
 async function onHostMessage(msg) {
   if (!msg || typeof msg !== "object") return;
@@ -369,7 +474,12 @@ async function onHostMessage(msg) {
   if (msg.type === "agent-link") {
     // host 报「到 agent 的 socket 通了 / 断了」。只影响弹窗显示，不碰任何状态
     agentUp = msg.up !== false;
-    if (!agentUp) S.clusterState = null;
+    if (!agentUp) {
+      S.clusterState = null;
+      agentLinkUpAt = null;
+    } else {
+      agentLinkUpAt = Date.now();
+    }
     return;
   }
   if (msg.type === "profile-id-conflict") {
@@ -424,7 +534,13 @@ async function onHostMessage(msg) {
     }
     return;
   }
-  if (msg.type === "config-result") {
+  if (msg.type === "focus-window") {
+    focusOwnBrowserWindow()
+      .then((r) => send({ type: "focus-window-ack", id: msg.id, ok: !!r.ok, ...(r.error ? { error: r.error } : {}) }))
+      .catch((e) => send({ type: "focus-window-ack", id: msg.id, ok: false, error: String(e?.message || e) }));
+    return;
+  }
+  if (msg.type === "config-result" || msg.type === "focus-profile-result") {
     const cb = cfgPending.get(msg.id);
     if (cb) {
       cfgPending.delete(msg.id);
@@ -480,6 +596,7 @@ async function onHostMessage(msg) {
   const sidStr = String(msg.session || "default");
   const callId = String(msg.id);
   const callCtx = { id: callId, cancelled: () => cancelledCalls.has(callId) };
+  inFlightCalls++;
   try {
     // SW 可能是刚被唤醒的，先把状态从 storage 捞回来再干活。
     // 光标开关同理：SW 一被回收 cursorOn 就回到默认值 true，用户关掉的设置会自己活过来
@@ -544,6 +661,9 @@ async function onHostMessage(msg) {
     if (!cancelledCalls.delete(callId)) {
       send({ id: msg.id, type: "result", ok: false, error: text, page: envelopePageFor(sidStr, msg.args, null) });
     }
+  } finally {
+    inFlightCalls = Math.max(0, inFlightCalls - 1);
+    await maybeApplyPendingUpdate().catch(() => {});
   }
 }
 
@@ -564,7 +684,13 @@ chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === DORMANT_SWEEP_ALARM) sweepDormant().catch(() => {});
   if (a.name === ORPHAN_SWEEP_ALARM) sweepOrphanGroups().catch(() => {});
   // 延迟 detach 到点：期间没有任何 call（清 alarm 的那条路没走到）才把调试器还给用户
-  if (a.name === "aic-late-detach" && !sawCallSinceConnect) detachAll();
+  if (a.name === "aic-late-detach" && !sawCallSinceConnect) {
+    const ids = [...attached];
+    detachAll();
+    Promise.allSettled(ids.map((id) => detach(id)))
+      .then(() => maybeApplyPendingUpdate())
+      .catch(() => {});
+  }
 });
 // 周期孤儿清扫必须常驻：冷启动家务（housekeeping）只在 SW 冷启动跑一次，而 native
 // port 常连时 SW 可以几十小时不冷启动——复活组（见 ungroupIfEmptying）就在这种时段
@@ -576,7 +702,9 @@ chrome.alarms.create(ORPHAN_SWEEP_ALARM, { periodInMinutes: 10, delayInMinutes: 
 // 用户可能先关了窗口——那一下就是永久的保存组，再也够不着（见 dissolveOrphanGroups）
 // SW 一起来就把家务踢起来，不等谁来调用：遗留组要是等到「下一次有人用 agent」才清，
 // 用户可能先关了窗口——那一下就是永久的保存组，再也够不着（见 dissolveOrphanGroups）
-ensureRestored();
+ensureRestored()
+  .then(() => maybeApplyPendingUpdate())
+  .catch(() => {});
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener((details) => {
   connect();
@@ -658,6 +786,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
           nativeInstalled: !!S.port,
           sawCall: !!sawCallSinceConnect,
           version: VERSION,
+          pendingUpdateVersion: S.pendingUpdateVersion || null,
+          staleBridgeOwner: !!(S.port && agentUp && !S.clusterState && agentLinkUpAt && Date.now() - agentLinkUpAt > 800),
           lastDisconnect,
           attached: [...attached],
           orphans,
@@ -735,6 +865,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
         S.port.disconnect();
       } catch {}
       S.port = null;
+      S.clusterState = null;
+      agentLinkUpAt = null;
     }
     resetDialTier(); // 用户手动重连 = 期待立即恢复，退避从头来
     connect();
@@ -878,21 +1010,49 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   } else if (msg?.type === "popup-profile-save") {
     ensureProfileIdentity()
       .then(async () => {
-        const clean = await setProfileMeta({ label: msg.label, note: msg.note });
-        if (!S.profileId) return { ok: false, error: "配置文件 ID 未就绪", meta: clean };
+        const requestedId = typeof msg.profileId === "string" && msg.profileId.trim() ? msg.profileId.trim() : null;
+        const isSelfTarget = !requestedId || requestedId === S.profileId;
+        if (isSelfTarget) {
+          const clean = await setProfileMeta({ label: msg.label, note: msg.note });
+          if (!S.profileId) return { ok: false, error: "配置文件 ID 未就绪", meta: clean };
+          const res = await hostConfig({
+            type: "config-set",
+            patch: { chromeProfiles: { profiles: { [S.profileId]: { label: clean.label, note: clean.note } } } },
+          });
+          if (S.clusterState && Array.isArray(S.clusterState.profiles)) {
+            const mine = S.clusterState.profiles.find((p) => p && p.profileId === S.profileId);
+            if (mine) {
+              mine.label = clean.label;
+              mine.note = clean.note;
+            }
+          }
+          scheduleProfileState(0);
+          return { ...res, profileId: S.profileId, meta: clean, savedLocalOnly: !res.ok };
+        }
+        if (!isValidProfileId(requestedId)) return { ok: false, error: "无效的窗口 ID" };
+        const clean = sanitizeProfileMeta({ label: msg.label, note: msg.note });
         const res = await hostConfig({
           type: "config-set",
-          patch: { chromeProfiles: { profiles: { [S.profileId]: { label: clean.label, note: clean.note } } } },
+          patch: { chromeProfiles: { profiles: { [requestedId]: { label: clean.label, note: clean.note } } } },
         });
-        if (S.clusterState && Array.isArray(S.clusterState.profiles)) {
-          const mine = S.clusterState.profiles.find((p) => p && p.profileId === S.profileId);
-          if (mine) {
-            mine.label = clean.label;
-            mine.note = clean.note;
+        if (res?.ok && S.clusterState && Array.isArray(S.clusterState.profiles)) {
+          const hit = S.clusterState.profiles.find((p) => p && p.profileId === requestedId);
+          if (hit) {
+            hit.label = clean.label;
+            hit.note = clean.note;
           }
         }
-        scheduleProfileState(0);
-        return { ...res, profileId: S.profileId, meta: clean, savedLocalOnly: !res.ok };
+        return { ...res, profileId: requestedId, meta: clean };
+      })
+      .then(reply)
+      .catch((e) => reply({ ok: false, error: String(e?.message || e) }));
+  } else if (msg?.type === "popup-profile-focus") {
+    ensureProfileIdentity()
+      .then(async () => {
+        const requestedId = typeof msg.profileId === "string" && msg.profileId.trim() ? msg.profileId.trim() : null;
+        if (!requestedId || requestedId === S.profileId) return focusOwnBrowserWindow();
+        if (!isValidProfileId(requestedId)) return { ok: false, error: "无效的窗口 ID" };
+        return hostConfig({ type: "host-focus-profile", profileId: requestedId });
       })
       .then(reply)
       .catch((e) => reply({ ok: false, error: String(e?.message || e) }));

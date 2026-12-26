@@ -16,6 +16,7 @@ const S = {
   runtimeId: null,
   profileMeta: { label: "", note: "" },
   clusterState: null,
+  pendingUpdateVersion: null,
 };
 
 // 低层模块到高层生命周期函数的单向回调槽（打破循环依赖，由高层模块加载时同步挂载）
@@ -438,6 +439,7 @@ function tabsOf(s) {
 // 语义正好对得上「一次浏览器会话内有效」。
 
 const STATE_KEY = "aic-sessions-v1";
+const PENDING_UPDATE_KEY = "aic-pending-update-ver";
 let restoring = null;
 
 /**
@@ -469,11 +471,24 @@ async function persist() {
   // 工具栏图标跟着状态走。挂在 persist 上而不是逐个调用点上：状态一变就会 persist，
   // 这里是唯一的收口，不用去数「还有哪儿改了会话」——那种清单迟早会漏一处。
   if (SW_HOOKS.syncActionIcon) await SW_HOOKS.syncActionIcon();
+  SW_HOOKS.maybeApplyPendingUpdate?.();
 }
 
 async function restore() {
   try {
-    const got = await chrome.storage.session.get(STATE_KEY);
+    const [got, updGot] = await Promise.all([
+      chrome.storage.session.get(STATE_KEY),
+      chrome.storage.session.get(PENDING_UPDATE_KEY).catch(() => ({})),
+    ]);
+    const pendingVer = updGot?.[PENDING_UPDATE_KEY];
+    if (typeof pendingVer === "string" && pendingVer) {
+      if (pendingVer === S.version) {
+        S.pendingUpdateVersion = null;
+        await chrome.storage.session.set({ [PENDING_UPDATE_KEY]: null }).catch(() => {});
+      } else if (!S.pendingUpdateVersion) {
+        S.pendingUpdateVersion = pendingVer;
+      }
+    }
     const d = got && got[STATE_KEY];
     if (!d) return;
     for (const [k, v] of d.sessions || []) if (!sessions.has(k)) sessions.set(k, v);
@@ -1142,6 +1157,7 @@ export {
   HIT_BINDING,
   LOG_RING,
   ORPHAN_SWEEP_ALARM,
+  PENDING_UPDATE_KEY,
   PROFILE_ID_KEY,
   PROFILE_ID_RE,
   PROFILE_META_KEY,

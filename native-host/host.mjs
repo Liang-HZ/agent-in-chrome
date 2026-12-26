@@ -19,6 +19,7 @@ const SOCK = RAW_SOCK || path.join(os.homedir(), ".stagefinch", "bridge.sock");
 const LOG = path.join(os.homedir(), ".stagefinch", "host.log");
 const PING_MS = 20_000;
 const RECONNECT_MS = 1_000;
+const STABILITY_MS = 1_500;
 /**
  * 重连退避的上限。
  *
@@ -355,6 +356,33 @@ function connectSocket() {
   let greeted = false; // hello 已经发出去了
   let provedWith = null; // 作答时用的主随机数；走老握手时为 null
   let verified = false; // 对面证明了它握着同一份令牌
+  let dropped = false;
+  let impostor = false; // 反向证明失败：占着端点的进程拿不出令牌
+  let stabilityTimer = null;
+  let legacyTimer = null;
+  let handshakeNotified = false;
+
+  const markHandshakeReady = () => {
+    if (sock !== s || s.destroyed || dropped) return;
+    outboundReady = true;
+    if (!handshakeNotified) {
+      handshakeNotified = true;
+      notifyAgentLink(true);
+    }
+    if (!stabilityTimer) {
+      stabilityTimer = setTimeout(() => {
+        stabilityTimer = null;
+        if (sock !== s || s.destroyed || dropped) return;
+        const hadDrop = lastDropWhy !== null;
+        if (dropRepeats > 0) flushDropRepeats();
+        lastDropWhy = null;
+        reconnectDelay = RECONNECT_MS;
+        if (hadDrop) log("已连上 agent:", SOCK);
+      }, STABILITY_MS);
+      stabilityTimer.unref?.();
+    }
+    flushOutbound();
+  };
 
   /**
    * 打招呼。
@@ -399,10 +427,12 @@ function connectSocket() {
     // 管道/新握手不走这里——出站闸要等 welcome（对面先证明它握着同一份令牌）再开：
     // 在那之前把扩展的帧放出去，等于往一个还没验明正身的对端送料。
     if (LEGACY_TOKEN_HELLO_OK) {
-      outboundReady = true;
-      lastDropWhy = null;
-      reconnectDelay = RECONNECT_MS;
-      flushOutbound();
+      if (!snonce) {
+        markHandshakeReady();
+      } else {
+        outboundReady = true;
+        flushOutbound();
+      }
     }
   };
   // 「丢弃未验明正身的帧」只记一次：抢占者可以一直灌，每帧记一行就是把日志交给它写
@@ -428,13 +458,15 @@ function connectSocket() {
     sock = s;
     sockBuf = "";
     outboundReady = false; // 新连接，第一行还得是我们自己的 hello
-    flushDropRepeats();
-    log("已连上 agent:", SOCK);
-    notifyAgentLink(true);
-    // 不再一连上就发令牌。等主出题；只有 unix socket 上才允许等不到就退回老握手
+    if (lastDropWhy === null) log("已连上 agent:", SOCK);
+    // 不再一连上就发令牌，也不再连上即报 agent-link:true；等主出题并握手完成后才通知。
+    // 只有 unix socket 上才允许等不到就退回老握手
     if (LEGACY_TOKEN_HELLO_OK) {
-      const t = setTimeout(() => greet(null), LEGACY_HELLO_WAIT_MS);
-      t.unref?.();
+      legacyTimer = setTimeout(() => {
+        legacyTimer = null;
+        greet(null);
+      }, LEGACY_HELLO_WAIT_MS);
+      legacyTimer.unref?.();
     }
     // 让 agent 知道浏览器这头已经就绪
     toChrome({ type: "ping" });
@@ -457,6 +489,10 @@ function connectSocket() {
       if (!msg || typeof msg !== "object") continue;
       // ---- 握手：这两帧只属于 host 与主之间，绝不往扩展转发
       if (msg.type === "challenge") {
+        if (legacyTimer) {
+          clearTimeout(legacyTimer);
+          legacyTimer = null;
+        }
         if (typeof msg.nonce === "string" && msg.nonce) greet(msg.nonce);
         continue;
       }
@@ -471,11 +507,8 @@ function connectSocket() {
           drop("对面拿不出反向证明：占着这个端点的不是主（令牌没有发出去）");
           continue;
         }
-        // 双向都验完了，出站闸才开：这条连接从第一行起全是我们说了算的帧
-        outboundReady = true;
-        lastDropWhy = null;
-        reconnectDelay = RECONNECT_MS;
-        flushOutbound();
+        // 双向都验完了，出站闸才开并开启 1.5s 稳定窗口（满 1.5s 才复位退避与折叠计数）
+        markHandshakeReady();
         continue;
       }
       // 主用于探测同 profileId 碰撞时的存活性探针：只要扩展 stdin 管道仍活着即立刻应答。
@@ -520,14 +553,20 @@ function connectSocket() {
     }
   });
 
-  let dropped = false;
-  let impostor = false; // 反向证明失败：占着端点的进程拿不出令牌
   const drop = (why) => {
     // 'error' 和 'close' 会各来一次同一件事。以前没有这个闸，所以每次失败记两行——
     // 空转期日志 2 行/秒就是这么来的
     if (dropped) return;
     dropped = true;
     clearTimeout(hsTimer);
+    if (stabilityTimer) {
+      clearTimeout(stabilityTimer);
+      stabilityTimer = null;
+    }
+    if (legacyTimer) {
+      clearTimeout(legacyTimer);
+      legacyTimer = null;
+    }
     if (initialPipeTimer) {
       clearTimeout(initialPipeTimer);
       initialPipeTimer = null;

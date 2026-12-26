@@ -137,14 +137,31 @@ function agentTag(t) {
 // 勾选放开模式：sessionKey -> Map(tabId -> 是否勾选)。放在 render 外面，
 // 1.5s 轮询重画整个列表时勾选状态不能跟着丢
 const selecting = new Map();
-// 多配置文件面板交互状态（放在 render 外面，1.5s 轮询重画时不冲掉展开与内联编辑态）
+// 多窗口面板交互状态（放在 render 外面，1.5s 轮询重画时不冲掉展开与内联编辑态）
 const PROFILE_DOT_KEYS = ["blue", "green", "purple", "orange", "cyan", "pink"];
+const PROFILE_ID_VALID_RE = /^p_[0-9a-f]{8}$/;
 let profDrawerOpen = false;
-let profDrawerEditing = false;
+let profEditingId = null;
 let profDrawerDraft = { label: "", note: "" };
 let profPrefsDirty = false;
 let profPrefsSaving = false;
 let profConfigCache = null;
+
+function profilePresets() {
+  return isZh()
+    ? [
+        { label: "工作", note: "公司内网、办公协作" },
+        { label: "个人", note: "日常浏览、个人账号" },
+        { label: "活动 / VPN", note: "活动专用网络或海外环境" },
+        { label: "测试", note: "开发调试与验证" },
+      ]
+    : [
+        { label: "Work", note: "Corporate apps & work accounts" },
+        { label: "Personal", note: "Everyday browsing & personal accounts" },
+        { label: "VPN / Promo", note: "Dedicated VPN or regional testing" },
+        { label: "Testing", note: "Development & QA verification" },
+      ];
+}
 
 function profileDotColor(profileId) {
   const s = String(profileId || "");
@@ -153,11 +170,39 @@ function profileDotColor(profileId) {
   return GROUP_CSS[PROFILE_DOT_KEYS[h % PROFILE_DOT_KEYS.length]];
 }
 
-function profileDisplayName(p) {
+function isEditableProfileId(pid) {
+  return typeof pid === "string" && PROFILE_ID_VALID_RE.test(pid);
+}
+
+function profileShortId(pid) {
+  if (typeof pid !== "string" || !pid) return "";
+  return pid.startsWith("p_") && pid.length === 10 ? `#${pid.slice(2, 6)}` : pid;
+}
+
+function profileDisplayName(p, opts = {}) {
   const label = typeof p?.label === "string" ? p.label.trim() : "";
   if (label) return label;
-  const unnamed = L("未命名", "Unnamed");
-  return p?.profileId ? `${unnamed} · ${p.profileId}` : unnamed;
+  if (p?.legacy) return L("旧版窗口", "Legacy window");
+  if (opts.isSelf) return L("当前窗口（未命名）", "This window (Unnamed)");
+  if (typeof opts.index === "number") return L(`未命名窗口 ${opts.index + 1}`, `Unnamed window ${opts.index + 1}`);
+  const short = profileShortId(p?.profileId);
+  const unnamed = L("未命名窗口", "Unnamed window");
+  return short ? `${unnamed} ${short}` : unnamed;
+}
+
+function profileOpenDomainsText(p) {
+  const hosts = Array.isArray(p?.openHosts) ? p.openHosts : [];
+  if (!hosts.length) return "";
+  const shown = hosts
+    .slice(0, 3)
+    .map((h) => {
+      if (!h || !h.host) return "";
+      return Number(h.count) > 1 ? `${h.host} ×${h.count}` : h.host;
+    })
+    .filter(Boolean);
+  if (!shown.length) return "";
+  const extra = hosts.length > 3 ? (isZh() ? ` 等 ${hosts.length} 个站点` : ` +${hosts.length - 3} more`) : "";
+  return (isZh() ? "已开：" : "Open: ") + shown.join(" · ") + extra;
 }
 
 function profileActivityText(p) {
@@ -170,6 +215,9 @@ function profileActivityText(p) {
     const tLbl = active === 1 ? "1 task" : `${active} tasks`;
     const pLbl = pages === 1 ? "1 tab" : `${pages} tabs`;
     return pages > 0 ? `${tLbl} · ${pLbl}` : tLbl;
+  }
+  if (open > 0) {
+    return isZh() ? `空闲 · ${open} 页` : `Idle · ${open} ${open === 1 ? "tab" : "tabs"}`;
   }
   return L("空闲", "Idle");
 }
@@ -186,17 +234,58 @@ function setDefaultProfile(profileId) {
       setTimeout(() => toast(""), 4000);
       return;
     }
-    toast(profileId ? L("已更新默认配置文件", "Default profile updated") : L("已取消默认配置文件", "Default profile cleared"));
+    toast(
+      profileId
+        ? L("已设为默认操作窗口（随时可切回 AI 自动选窗）", "Pinned as default window (switch back to Auto anytime)")
+        : L("已恢复为 AI 按任务自动选窗", "Switched to AI auto-select")
+    );
     setTimeout(() => toast(""), 3000);
     refresh();
   });
 }
 
-function saveSelfProfile(label, note, onDone) {
-  profPrefsSaving = true;
-  chrome.runtime.sendMessage({ type: "popup-profile-save", label, note }, (r) => {
-    profPrefsSaving = false;
-    const hint = $("prof-prefs-hint");
+function focusProfileWindow(profileId, isSelf) {
+  chrome.runtime.sendMessage({ type: "popup-profile-focus", ...(profileId ? { profileId } : {}) }, (r) => {
+    if (chrome.runtime.lastError || !r || !r.ok) {
+      const err = r?.error || chrome.runtime.lastError?.message || L("未知错误", "unknown error");
+      toast(L(`定位窗口失败：${err}`, `Could not locate window: ${err}`));
+      setTimeout(() => toast(""), 3500);
+      return;
+    }
+    if (isSelf) {
+      toast(L("这就是你当前正在操作的窗口", "This is the window you are currently viewing"));
+      setTimeout(() => toast(""), 2500);
+    }
+  });
+}
+
+function setShareHostsEnabled(want, checkboxEl) {
+  chrome.runtime.sendMessage({ type: "popup-profile-share-hosts", enabled: want }, (r) => {
+    if (chrome.runtime.lastError || !r || !r.ok) {
+      if (checkboxEl) checkboxEl.checked = !want;
+      const err = r?.error || chrome.runtime.lastError?.message || L("未知错误", "unknown error");
+      toast(L(`保存失败：${err}`, `Save failed: ${err}`));
+      setTimeout(() => toast(""), 4000);
+      return;
+    }
+    if (r.value?.chromeProfiles) profConfigCache = r.value.chromeProfiles;
+    refresh();
+  });
+}
+
+function saveProfileMeta(targetProfileId, label, note, onDone) {
+  const selfId = lastStatus?.selfProfile?.profileId || null;
+  const isSelf = !targetProfileId || targetProfileId === selfId;
+  if (isSelf) profPrefsSaving = true;
+  const payload = {
+    type: "popup-profile-save",
+    label,
+    note,
+    ...(targetProfileId && !isSelf ? { profileId: targetProfileId } : {}),
+  };
+  chrome.runtime.sendMessage(payload, (r) => {
+    if (isSelf) profPrefsSaving = false;
+    const hint = isSelf ? $("prof-prefs-hint") : null;
     if (chrome.runtime.lastError || !r) {
       const msg = chrome.runtime.lastError?.message || L("未知错误", "unknown error");
       if (hint) hint.textContent = L(`保存失败：${msg}`, `Save failed: ${msg}`);
@@ -205,16 +294,18 @@ function saveSelfProfile(label, note, onDone) {
       if (onDone) onDone(false);
       return;
     }
-    profPrefsDirty = false;
+    if (isSelf) profPrefsDirty = false;
     if (r.ok) {
       if (r.value?.chromeProfiles) profConfigCache = r.value.chromeProfiles;
-      const savedTxt = L("已保存", "Saved");
+      const savedTxt = L("已保存 ✓", "Saved ✓");
       if (hint) hint.textContent = savedTxt;
-      toast(L("配置文件信息已保存", "Profile saved"));
+      toast(L("窗口名称与说明已保存", "Window name & hint saved"));
       setTimeout(() => {
-        if (hint && hint.textContent === savedTxt) hint.textContent = "";
+        if (hint && hint.textContent === savedTxt) {
+          hint.textContent = L("输入后回车或切走自动保存", "Press Enter or unfocus to auto-save");
+        }
         toast("");
-      }, 3000);
+      }, 2600);
       if (onDone) onDone(true);
       refresh();
     } else if (r.savedLocalOnly) {
@@ -230,6 +321,25 @@ function saveSelfProfile(label, note, onDone) {
       if (onDone) onDone(false);
     }
   });
+}
+
+function renderPresetChips(container, getCurrentLabel, onPick) {
+  if (!container) return;
+  container.innerHTML = "";
+  const lbl = document.createElement("span");
+  lbl.className = "prof-preset-lbl";
+  lbl.textContent = L("快捷命名：", "Presets:");
+  container.append(lbl);
+  const cur = String(getCurrentLabel() || "").trim();
+  for (const preset of profilePresets()) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "prof-preset" + (cur === preset.label ? " on" : "");
+    chip.textContent = preset.label;
+    chip.title = preset.note;
+    chip.addEventListener("click", () => onPick(preset));
+    container.append(chip);
+  }
 }
 
 function renderProfiles(s) {
@@ -273,9 +383,28 @@ function renderProfiles(s) {
           ? selfProfile.shareHostHints !== false
           : true;
 
-  // 偏好页的「当前配置文件」区块（单配置下也可用，方便提前命名）
+  // 偏好页的「当前浏览器窗口」区块（单窗口下提供预先命名卡片；多窗口下折叠为单行入口，杜绝两处重复表单）
+  const prefsJump = $("prof-prefs-jump");
+  const prefsJumpTxt = $("prof-prefs-jump-txt");
+  const prefsJumpSub = $("prof-prefs-jump-sub");
+  const prefsSingle = $("prof-prefs-single");
+  const showJump = online.length >= 2 || !!cluster?.offlineDefault;
+  if (prefsJump) prefsJump.hidden = !showJump;
+  if (prefsSingle) prefsSingle.hidden = showJump;
+  if (showJump) {
+    if (prefsJumpTxt) {
+      const curTitle = selfLabel || L("未命名窗口", "Unnamed window");
+      prefsJumpTxt.textContent = L(`本窗口：${curTitle}`, `This window: ${curTitle}`);
+    }
+    if (prefsJumpSub) {
+      prefsJumpSub.textContent = L(
+        `共 ${online.length} 个窗口在线 · 统一管理命名与路由`,
+        `${online.length} windows online · Names & routing`
+      );
+    }
+  }
   const prefsName = $("prof-prefs-name");
-  if (prefsName) prefsName.textContent = selfLabel || L("未命名", "Unnamed");
+  if (prefsName) prefsName.textContent = selfLabel || L("未命名窗口", "Unnamed window");
   const prefsId = $("prof-prefs-id");
   if (prefsId) prefsId.textContent = selfId || "";
   const labelInput = $("prof-prefs-label");
@@ -286,14 +415,26 @@ function renderProfiles(s) {
   if (noteInput && !profPrefsDirty && !profPrefsSaving && !isInputFocused(noteInput)) {
     noteInput.value = selfNote;
   }
+  renderPresetChips(
+    $("prof-prefs-presets"),
+    () => (labelInput ? labelInput.value : selfLabel),
+    (preset) => {
+      if (!labelInput) return;
+      labelInput.value = preset.label;
+      const nextNote = noteInput && noteInput.value.trim() ? noteInput.value : preset.note;
+      if (noteInput && !noteInput.value.trim()) noteInput.value = preset.note;
+      saveProfileMeta(null, preset.label, nextNote);
+    }
+  );
   const shareEl = $("prof-share-hosts");
   if (shareEl && !profPrefsSaving) shareEl.checked = !!shareHosts;
 
   if (!strip || !drawer) return;
-  // 单配置在线：零视觉变化，保持 [hidden]
-  if (online.length < 2) {
+  const offlineDefault = cluster?.offlineDefault || null;
+  // 单窗口在线且无离线默认阻塞：零视觉变化，保持 [hidden]
+  if (online.length < 2 && !offlineDefault) {
     profDrawerOpen = false;
-    profDrawerEditing = false;
+    profEditingId = null;
     strip.hidden = true;
     strip.innerHTML = "";
     drawer.hidden = true;
@@ -302,38 +443,92 @@ function renderProfiles(s) {
   }
 
   const defaultId = cluster?.defaultProfileId || null;
-  const selfObj = selfInCluster || selfProfile || online[0];
+  const selfObj = selfInCluster || selfProfile || online[0] || offlineDefault;
   const selfIsDefault = !!(selfId && defaultId === selfId) || !!selfObj?.isDefault;
+  const defaultOnlineObj = defaultId ? online.find((p) => p.profileId === defaultId) || null : null;
+  const selfVersion = s?.version || "";
+  const hasVersionSkew =
+    online.length >= 2 &&
+    online.some((p) => (p.version && selfVersion && p.version !== selfVersion) || p.legacy);
+
+  const toggleDrawer = () => {
+    profDrawerOpen = !profDrawerOpen;
+    if (!profDrawerOpen) profEditingId = null;
+    else drawer.innerHTML = "";
+    rerender();
+  };
 
   strip.hidden = false;
   strip.innerHTML = "";
+  strip.onclick = (ev) => {
+    const t = ev?.target;
+    if (t && t !== strip && (t.tagName === "BUTTON" || t.closest?.("button"))) return;
+    toggleDrawer();
+  };
+
   const dot = document.createElement("span");
   dot.className = "pdot";
   dot.style.setProperty("--pc", profileDotColor(selfObj?.profileId));
   const pname = document.createElement("span");
   pname.className = "pname";
-  pname.textContent = profileDisplayName(selfObj);
+  pname.textContent = profileDisplayName(selfObj, { isSelf: true });
   pname.title = [selfObj?.label || selfObj?.profileId || "", selfObj?.note || ""].filter(Boolean).join(" — ");
   strip.append(dot, pname);
-  if (selfIsDefault) {
+
+  if (offlineDefault) {
+    const offChip = document.createElement("span");
+    offChip.className = "pchip warn";
+    offChip.id = "prof-offline-default-chip";
+    offChip.textContent = L("默认离线", "Default offline");
+    offChip.title = L(
+      "当前默认窗口未打开，点击展开查看或取消默认",
+      "Default window is closed — click to inspect or clear default"
+    );
+    strip.append(offChip);
+  } else if (selfIsDefault) {
     const defChip = document.createElement("span");
     defChip.className = "pchip";
-    defChip.textContent = L("默认", "Default");
+    defChip.textContent = L("★ 默认", "★ Default");
+    defChip.title = L("未指定窗口时 AI 默认操作本窗口（展开可切换）", "AI defaults to this window when unspecified (expand to change)");
     strip.append(defChip);
+  } else if (defaultOnlineObj) {
+    const otherDefChip = document.createElement("span");
+    otherDefChip.className = "pchip cur";
+    const dName = profileDisplayName(defaultOnlineObj);
+    otherDefChip.textContent = L(`默认: ${dName}`, `Default: ${dName}`);
+    strip.append(otherDefChip);
+  } else {
+    const autoChip = document.createElement("span");
+    autoChip.className = "pchip cur";
+    autoChip.textContent = L("AI 自动", "Auto");
+    autoChip.title = L("AI 按任务上下文与窗口说明自动匹配窗口", "AI picks the matching window automatically");
+    strip.append(autoChip);
   }
+
+  if (hasVersionSkew) {
+    const skewChip = document.createElement("span");
+    skewChip.className = "pchip warn";
+    skewChip.id = "prof-skew-chip";
+    skewChip.textContent = L("版本不一", "Mixed ver");
+    skewChip.title = L(
+      "部分在线窗口的扩展版本不一致，展开查看详情",
+      "Some online windows are running a different extension version — expand for details"
+    );
+    strip.append(skewChip);
+  }
+
   const toggle = document.createElement("button");
   toggle.type = "button";
   toggle.className = "prof-toggle";
   toggle.setAttribute("aria-expanded", String(profDrawerOpen));
   toggle.setAttribute("aria-controls", "prof-drawer");
   toggle.textContent = L(
-    `共 ${online.length} 个在线 ${profDrawerOpen ? "▴" : "▾"}`,
+    `${online.length} 窗口 ${profDrawerOpen ? "▴" : "▾"}`,
     `${online.length} online ${profDrawerOpen ? "▴" : "▾"}`
   );
-  toggle.addEventListener("click", () => {
-    profDrawerOpen = !profDrawerOpen;
-    if (!profDrawerOpen) profDrawerEditing = false;
-    rerender();
+  toggle.addEventListener("click", (ev) => {
+    ev.stopPropagation?.();
+    toggleDrawer();
   });
   strip.append(toggle);
 
@@ -343,20 +538,103 @@ function renderProfiles(s) {
     return;
   }
   // 正在内联编辑时跳过重绘抽屉 DOM，避免 1.5s 轮询打断输入与焦点
-  if (profDrawerEditing && drawer.querySelector && drawer.querySelector(".prof-edit")) {
+  if (profEditingId && drawer.querySelector && drawer.querySelector(".prof-edit")) {
     return;
   }
   drawer.innerHTML = "";
 
+  // 1. 顶部 AI 选窗策略切换栏（一键在「AI 自动选窗」与「固定默认窗口」之间切换，彻底消除设了默认无法取消的死胡同）
+  const modeBox = document.createElement("div");
+  modeBox.className = "prof-mode-box";
+  const modeHead = document.createElement("div");
+  modeHead.className = "prof-mode-head";
+  modeHead.textContent = L("AI 默认选窗方式", "Default AI window routing");
+  const modeSeg = document.createElement("div");
+  modeSeg.className = "prof-mode-seg";
+  const isPinned = !!defaultId;
+  const autoBtn = document.createElement("button");
+  autoBtn.type = "button";
+  autoBtn.id = "prof-mode-auto";
+  autoBtn.className = "prof-mode-btn";
+  autoBtn.setAttribute("aria-pressed", String(!isPinned));
+  autoBtn.textContent = L("AI 按任务自动选（推荐）", "AI auto-select");
+  autoBtn.addEventListener("click", () => {
+    if (isPinned) setDefaultProfile(null);
+  });
+  const pinBtn = document.createElement("button");
+  pinBtn.type = "button";
+  pinBtn.id = "prof-mode-pin";
+  pinBtn.className = "prof-mode-btn";
+  pinBtn.setAttribute("aria-pressed", String(isPinned));
+  pinBtn.textContent = L("固定默认窗口", "Pin a default");
+  pinBtn.addEventListener("click", () => {
+    if (isPinned) return;
+    const candidate = isEditableProfileId(selfId)
+      ? selfId
+      : online.find((p) => isEditableProfileId(p.profileId))?.profileId || null;
+    if (candidate) setDefaultProfile(candidate);
+  });
+  modeSeg.append(autoBtn, pinBtn);
+
+  const modeDesc = document.createElement("div");
+  modeDesc.className = "prof-mode-desc";
+  if (!isPinned) {
+    modeDesc.textContent = L(
+      "给窗口起名或写句用途，AI 会自动匹配目标窗口；拿不准时会先问你。",
+      "Name your windows or add a short routing hint below so AI picks the right one automatically."
+    );
+  } else if (defaultOnlineObj) {
+    const dName = profileDisplayName(defaultOnlineObj, { isSelf: defaultOnlineObj.profileId === selfId });
+    modeDesc.textContent = L(
+      `当前固定默认走「${dName}」；点上方「AI 按任务自动选」或窗口行的「★ 默认」可随时取消。`,
+      `Currently pinned to "${dName}". Click "AI auto-select" above or "★ Default" on the row to unpin.`
+    );
+  } else {
+    modeDesc.textContent = L(
+      "当前固定的默认窗口未打开，可重新打开它或切回 AI 自动选窗。",
+      "Your pinned default window is closed. Reopen it or switch back to AI auto-select."
+    );
+  }
+  modeBox.append(modeHead, modeSeg, modeDesc);
+  drawer.append(modeBox);
+
+  // 2. 默认窗口离线告警条（醒目一键恢复）
+  if (offlineDefault) {
+    const banner = document.createElement("div");
+    banner.className = "prof-offline-banner";
+    const txt = document.createElement("div");
+    txt.className = "prof-offline-text";
+    const bTitle = document.createElement("b");
+    const odName = profileDisplayName(offlineDefault);
+    bTitle.textContent = L(`默认窗口「${odName}」当前离线`, `Default window "${odName}" is offline`);
+    const bSub = document.createElement("span");
+    bSub.textContent = L(
+      "为防误操作其他窗口，未指定窗口的调用已暂停。",
+      "Calls without an explicit profile are paused for safety."
+    );
+    txt.append(bTitle, bSub);
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "prof-btn pri";
+    clearBtn.textContent = L("取消默认", "Clear default");
+    clearBtn.addEventListener("click", () => setDefaultProfile(null));
+    banner.append(txt, clearBtn);
+    drawer.append(banner);
+  }
+
+  // 3. 全部在线窗口卡片列表（支持直接给任意窗口改名、一键定位物理窗口、随时设/取消默认、展示已开域名线索）
   const ordered = [
     ...(selfInCluster ? [selfInCluster] : []),
     ...online.filter((p) => !selfInCluster || p.profileId !== selfInCluster.profileId),
   ];
-  const selfVersion = s?.version || "";
 
-  for (const p of ordered) {
+  ordered.forEach((p, idx) => {
     const isSelf = !!(selfId && p.profileId === selfId);
     const isDef = !!(defaultId && p.profileId === defaultId) || !!p.isDefault;
+    const canEdit = isEditableProfileId(p.profileId) && !p.legacy;
+    const isEditing = canEdit && profEditingId === p.profileId;
+    const hasCustomLabel = !!(typeof p.label === "string" && p.label.trim());
+
     const row = document.createElement("div");
     row.className = "prof-row" + (isSelf ? " self" : "");
     row.style.setProperty("--pc", profileDotColor(p.profileId));
@@ -368,82 +646,86 @@ function renderProfiles(s) {
     rdot.style.setProperty("--pc", profileDotColor(p.profileId));
     const rname = document.createElement("span");
     rname.className = "pname";
-    rname.textContent = profileDisplayName(p);
+    rname.textContent = profileDisplayName(p, { isSelf, index: idx });
     rname.title = p.profileId || "";
     top.append(rdot, rname);
 
     if (isSelf) {
       const curChip = document.createElement("span");
       curChip.className = "pchip cur";
-      curChip.textContent = L("当前", "Current");
+      curChip.textContent = L("本窗口", "This window");
       top.append(curChip);
-    } else if (p.version && selfVersion && p.version !== selfVersion) {
+    }
+    if ((p.version && selfVersion && p.version !== selfVersion) || p.legacy) {
       const warnChip = document.createElement("span");
       warnChip.className = "pchip warn";
-      warnChip.textContent = `v${p.version}`;
-      warnChip.title = L(
-        `该配置文件扩展版本为 v${p.version}，与当前 v${selfVersion} 不一致`,
-        `This profile runs extension v${p.version} (current profile is v${selfVersion})`
-      );
+      warnChip.textContent = p.version ? `v${p.version}` : L("旧版", "Legacy");
+      warnChip.title = p.version
+        ? L(
+            `该窗口扩展版本为 v${p.version}，与当前 v${selfVersion} 不一致`,
+            `This window runs extension v${p.version} (current window is v${selfVersion})`
+          )
+        : L(
+            "该窗口正在运行旧版扩展（重载升级后支持命名与定位）",
+            "This window runs a legacy extension (reload to v0.65+ to name or locate)"
+          );
       top.append(warnChip);
     }
-
-    const acts = document.createElement("div");
-    acts.className = "prof-acts";
-    if (isDef) {
-      const defChip = document.createElement("span");
-      defChip.className = "pchip";
-      defChip.textContent = L("默认", "Default");
-      acts.append(defChip);
-    } else if (p.profileId) {
-      const defBtn = document.createElement("button");
-      defBtn.type = "button";
-      defBtn.className = "prof-btn";
-      defBtn.textContent = L("设为默认", "Set default");
-      defBtn.addEventListener("click", () => setDefaultProfile(p.profileId));
-      acts.append(defBtn);
-    }
-    if (isSelf && !profDrawerEditing) {
-      const editBtn = document.createElement("button");
-      editBtn.type = "button";
-      editBtn.className = "prof-btn";
-      editBtn.textContent = L("编辑", "Edit");
-      editBtn.addEventListener("click", () => {
-        profDrawerEditing = true;
-        profDrawerDraft = { label: p.label || "", note: p.note || "" };
-        drawer.innerHTML = "";
-        rerender();
-      });
-      acts.append(editBtn);
-    }
-    top.append(acts);
     row.append(top);
 
-    if (isSelf && profDrawerEditing) {
+    if (isEditing) {
       const form = document.createElement("div");
       form.className = "prof-edit";
+
       const inLabel = document.createElement("input");
       inLabel.type = "text";
       inLabel.className = "prof-input";
       inLabel.maxLength = 40;
-      inLabel.placeholder = L("配置文件名称（建议 ≤24 字）", "Profile name (e.g. Work / Personal)");
+      inLabel.placeholder = L("窗口名称（如：工作 / 个人 / 活动VPN）", "Window name (e.g. Work / Personal / VPN)");
       inLabel.value = profDrawerDraft.label;
-      inLabel.addEventListener("input", () => {
-        profDrawerDraft.label = inLabel.value;
-      });
+
       const inNote = document.createElement("input");
       inNote.type = "text";
       inNote.className = "prof-input";
       inNote.maxLength = 120;
-      inNote.placeholder = L("用途备注（建议 ≤80 字）", "Purpose note (e.g. Jira, corporate email)");
+      inNote.placeholder = L(
+        "AI 选窗说明（如：活动专用 VPN、公司内网）",
+        "AI routing hint (e.g. Promo VPN, intranet)"
+      );
       inNote.value = profDrawerDraft.note;
+
+      const presetsRow = document.createElement("div");
+      presetsRow.className = "prof-presets";
+      const refreshPresets = () => {
+        renderPresetChips(
+          presetsRow,
+          () => inLabel.value,
+          (preset) => {
+            inLabel.value = preset.label;
+            profDrawerDraft.label = preset.label;
+            if (!inNote.value.trim()) {
+              inNote.value = preset.note;
+              profDrawerDraft.note = preset.note;
+            }
+            refreshPresets();
+            inNote.focus();
+          }
+        );
+      };
+      refreshPresets();
+
+      inLabel.addEventListener("input", () => {
+        profDrawerDraft.label = inLabel.value;
+        refreshPresets();
+      });
       inNote.addEventListener("input", () => {
         profDrawerDraft.note = inNote.value;
       });
+
       const submitEdit = () => {
-        saveSelfProfile(inLabel.value, inNote.value, (ok) => {
+        saveProfileMeta(p.profileId, inLabel.value, inNote.value, (ok) => {
           if (ok) {
-            profDrawerEditing = false;
+            profEditingId = null;
             drawer.innerHTML = "";
           }
         });
@@ -451,7 +733,7 @@ function renderProfiles(s) {
       const onKey = (ev) => {
         if (ev.key === "Enter") submitEdit();
         else if (ev.key === "Escape") {
-          profDrawerEditing = false;
+          profEditingId = null;
           drawer.innerHTML = "";
           rerender();
         }
@@ -461,12 +743,27 @@ function renderProfiles(s) {
 
       const editActs = document.createElement("div");
       editActs.className = "prof-edit-acts";
+      if (p.label || p.note) {
+        const clearMetaBtn = document.createElement("button");
+        clearMetaBtn.type = "button";
+        clearMetaBtn.className = "prof-btn prof-clear";
+        clearMetaBtn.textContent = L("清空", "Clear");
+        clearMetaBtn.addEventListener("click", () => {
+          saveProfileMeta(p.profileId, "", "", (ok) => {
+            if (ok) {
+              profEditingId = null;
+              drawer.innerHTML = "";
+            }
+          });
+        });
+        editActs.append(clearMetaBtn);
+      }
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.className = "prof-btn";
       cancelBtn.textContent = L("取消", "Cancel");
       cancelBtn.addEventListener("click", () => {
-        profDrawerEditing = false;
+        profEditingId = null;
         drawer.innerHTML = "";
         rerender();
       });
@@ -476,55 +773,118 @@ function renderProfiles(s) {
       saveBtn.textContent = L("保存", "Save");
       saveBtn.addEventListener("click", submitEdit);
       editActs.append(cancelBtn, saveBtn);
-      form.append(inLabel, inNote, editActs);
+      form.append(presetsRow, inLabel, inNote, editActs);
       row.append(form);
+      setTimeout(() => {
+        inLabel.focus();
+        inLabel.select?.();
+      }, 0);
     } else {
       if (p.note) {
         const noteEl = document.createElement("div");
         noteEl.className = "prof-note";
         noteEl.textContent = p.note;
-        noteEl.title = p.note;
         row.append(noteEl);
       }
+      const domainsTxt = profileOpenDomainsText(p);
+      if (domainsTxt) {
+        const domEl = document.createElement("div");
+        domEl.className = "prof-domains";
+        domEl.textContent = domainsTxt;
+        domEl.title = (p.openHosts || []).map((h) => `${h.host} (${h.count})`).join(", ");
+        row.append(domEl);
+      }
+      if (p.legacy) {
+        const legHint = document.createElement("div");
+        legHint.className = "prof-meta";
+        legHint.textContent = L(
+          "去该窗口 chrome://extensions 重载 Stagefinch 后即可命名与定位",
+          "Reload Stagefinch in that window's chrome://extensions to name or locate it"
+        );
+        row.append(legHint);
+      }
+
+      const metaBar = document.createElement("div");
+      metaBar.className = "prof-meta-bar";
       const meta = document.createElement("div");
       meta.className = "prof-meta";
       const parts = [profileActivityText(p)];
-      if (p.browser) parts.push(p.browser);
       if (Number(p.cookieAsks) > 0) parts.push(L(`${p.cookieAsks} 待授权`, `${p.cookieAsks} pending`));
-      if (p.profileId) parts.push(p.profileId);
+      if (p.profileId && !p.legacy) parts.push(profileShortId(p.profileId));
       meta.textContent = parts.join(" · ");
-      row.append(meta);
+      if (p.profileId) meta.title = `STAGEFINCH_CHROME_PROFILE=${p.profileId}`;
+
+      const acts = document.createElement("div");
+      acts.className = "prof-acts";
+      if (!p.legacy && (isSelf || canEdit)) {
+        const locBtn = document.createElement("button");
+        locBtn.type = "button";
+        locBtn.className = "prof-btn";
+        locBtn.textContent = L("定位", "Locate");
+        locBtn.title = isSelf
+          ? L("确认这就是当前正在查看的浏览器窗口", "Confirm this is the current browser window")
+          : L("将该浏览器窗口弹到前台，方便确认它是哪一个账号/窗口", "Bring that Chrome window to the front to see which one it is");
+        locBtn.addEventListener("click", () => focusProfileWindow(p.profileId, isSelf));
+        acts.append(locBtn);
+      }
+      if (canEdit) {
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "prof-btn" + (!hasCustomLabel ? " pri" : "");
+        editBtn.textContent = hasCustomLabel ? L("改名", "Edit") : L("命名", "Name");
+        editBtn.title = L("设置窗口名称与给 AI 的用途说明", "Set window name and AI routing hint");
+        editBtn.addEventListener("click", () => {
+          profEditingId = p.profileId;
+          profDrawerDraft = { label: p.label || "", note: p.note || "" };
+          drawer.innerHTML = "";
+          rerender();
+        });
+        acts.append(editBtn);
+
+        if (isDef) {
+          const defBtn = document.createElement("button");
+          defBtn.type = "button";
+          defBtn.className = "prof-btn def-on";
+          defBtn.textContent = L("★ 默认", "★ Default");
+          defBtn.title = L("当前为默认窗口，点击即可取消固定默认（恢复 AI 自动选窗）", "Pinned as default — click to unpin and return to AI auto-select");
+          defBtn.addEventListener("click", () => setDefaultProfile(null));
+          acts.append(defBtn);
+        } else {
+          const defBtn = document.createElement("button");
+          defBtn.type = "button";
+          defBtn.className = "prof-btn";
+          defBtn.textContent = L("设为默认", "Set default");
+          defBtn.title = L("未指定窗口时固定走此窗口（随时可点一下取消）", "Route unspecified calls to this window (click again anytime to unpin)");
+          defBtn.addEventListener("click", () => setDefaultProfile(p.profileId));
+          acts.append(defBtn);
+        }
+      }
+      metaBar.append(meta, acts);
+      row.append(metaBar);
     }
     drawer.append(row);
-  }
+  });
 
-  if (cluster?.offlineDefault) {
-    const od = cluster.offlineDefault;
-    const row = document.createElement("div");
-    row.className = "prof-row offline";
-    const top = document.createElement("div");
-    top.className = "prof-top";
-    const rdot = document.createElement("span");
-    rdot.className = "pdot";
-    rdot.style.setProperty("--pc", profileDotColor(od.profileId));
-    const rname = document.createElement("span");
-    rname.className = "pname";
-    rname.textContent = L(`${profileDisplayName(od)} · 当前离线`, `${profileDisplayName(od)} · Offline`);
-    const defChip = document.createElement("span");
-    defChip.className = "pchip";
-    defChip.textContent = L("默认", "Default");
-    const acts = document.createElement("div");
-    acts.className = "prof-acts";
-    const clearBtn = document.createElement("button");
-    clearBtn.type = "button";
-    clearBtn.className = "prof-btn";
-    clearBtn.textContent = L("取消默认", "Clear default");
-    clearBtn.addEventListener("click", () => setDefaultProfile(null));
-    acts.append(defChip, clearBtn);
-    top.append(rdot, rname, acts);
-    row.append(top);
-    drawer.append(row);
-  }
+  // 4. 抽屉底部紧凑开关：域名线索（一站式闭环，不用再切去偏好页找）
+  const foot = document.createElement("label");
+  foot.className = "prof-drawer-foot";
+  const footTxt = document.createElement("span");
+  footTxt.className = "prof-drawer-foot-txt";
+  footTxt.textContent = L(
+    "允许 AI 参考已开网页域名（仅域名，不含路径与标题）辅助认窗",
+    "Share open domain names (hostnames only) to help AI identify windows"
+  );
+  const swWrap = document.createElement("span");
+  swWrap.className = "switch";
+  const swIn = document.createElement("input");
+  swIn.type = "checkbox";
+  swIn.checked = !!shareHosts;
+  swIn.addEventListener("change", (e) => setShareHostsEnabled(!!e.target.checked, swIn));
+  const swTrack = document.createElement("span");
+  swTrack.className = "track";
+  swWrap.append(swIn, swTrack);
+  foot.append(footTxt, swWrap);
+  drawer.append(foot);
 }
 
 function makeCopyBtn(label, text) {
@@ -566,6 +926,58 @@ function render(s) {
   renderProfiles(s);
   const target = $("target");
   target.innerHTML = "";
+
+  if (s && s.pendingUpdateVersion) {
+    const box = document.createElement("div");
+    box.className = "diag info";
+    box.id = "ext-update-ready";
+    const title = document.createElement("b");
+    title.textContent = L(
+      `扩展新版本 v${s.pendingUpdateVersion} 已就绪`,
+      `Extension update v${s.pendingUpdateVersion} is ready`
+    );
+    const body = document.createElement("div");
+    body.textContent = L(
+      "Chrome 已下载新版扩展，正等待空闲生效。点击下方按钮可立即重载升级。",
+      "Chrome has downloaded the new extension version and is waiting for idle activation. Click below to reload and apply it now."
+    );
+    const acts = document.createElement("div");
+    acts.className = "diag-acts";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "ext-update-reload";
+    btn.textContent = L("立即重载更新", "Reload to update");
+    btn.addEventListener("click", () => {
+      toast(L("重载更新中…约 1-2 秒", "Reloading to update… (~1-2s)"));
+      chrome.runtime.sendMessage({ type: "popup-reload" }, () => {
+        setTimeout(() => {
+          toast("");
+          refresh();
+        }, 2000);
+      });
+    });
+    acts.append(btn);
+    box.append(title, body, acts);
+    target.append(box);
+  }
+
+  if (ok && s.staleBridgeOwner) {
+    const box = document.createElement("div");
+    box.className = "diag info";
+    box.id = "stale-owner-notice";
+    const title = document.createElement("b");
+    title.textContent = L(
+      "本机 MCP 桥接为旧版本",
+      "Local MCP bridge is running an older version"
+    );
+    const body = document.createElement("div");
+    body.textContent = L(
+      "当前占用桥接服务的 MCP 进程不支持多配置文件与状态面板。请在 AI 客户端重载或重连 MCP（如 Claude Code 输入 /mcp），或重启旧的 MCP 进程以切换到新版。",
+      "The active MCP bridge owner does not support multi-profile routing or the dashboard. Reload/reconnect MCP in your AI client (e.g. /mcp in Claude Code) or restart the older MCP process to upgrade."
+    );
+    box.append(title, body);
+    target.append(box);
+  }
 
   // 一个会话可能同时占好几个标签页：按会话分组，一张卡一个任务，卡内列它的标签页
   const list = (s && s.sessions) || [];
@@ -939,8 +1351,8 @@ function render(s) {
         note.id = "prof-other-note";
         note.className = "prof-other-note";
         note.textContent = L(
-          `当前配置文件空闲（其他在线配置文件正有 ${otherActive} 个活跃任务）`,
-          `This profile is idle (${otherActive} active ${otherActive === 1 ? "task" : "tasks"} in other online profiles)`
+          `当前窗口空闲（其他已连接窗口正有 ${otherActive} 个活跃任务）`,
+          `This window is idle (${otherActive} active ${otherActive === 1 ? "task" : "tasks"} in other open windows)`
         );
         d.append(note);
       }
@@ -1248,35 +1660,46 @@ chrome.runtime.sendMessage({ type: "popup-config" }, (r) => {
   if (!chrome.runtime.lastError) cfgShow(r, false);
 });
 
+const submitSelfPrefs = () => {
+  if (profPrefsSaving) return;
+  saveProfileMeta(null, $("prof-prefs-label")?.value || "", $("prof-prefs-note")?.value || "");
+};
 if ($("prof-prefs-label")) {
   $("prof-prefs-label").addEventListener("input", () => {
     profPrefsDirty = true;
+  });
+  $("prof-prefs-label").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submitSelfPrefs();
+  });
+  $("prof-prefs-label").addEventListener("blur", () => {
+    if (profPrefsDirty) submitSelfPrefs();
   });
 }
 if ($("prof-prefs-note")) {
   $("prof-prefs-note").addEventListener("input", () => {
     profPrefsDirty = true;
   });
+  $("prof-prefs-note").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submitSelfPrefs();
+  });
+  $("prof-prefs-note").addEventListener("blur", () => {
+    if (profPrefsDirty) submitSelfPrefs();
+  });
 }
 if ($("prof-prefs-save")) {
-  $("prof-prefs-save").addEventListener("click", () => {
-    saveSelfProfile($("prof-prefs-label")?.value || "", $("prof-prefs-note")?.value || "");
+  $("prof-prefs-save").addEventListener("click", submitSelfPrefs);
+}
+if ($("prof-prefs-jump-btn")) {
+  $("prof-prefs-jump-btn").addEventListener("click", () => {
+    profDrawerOpen = true;
+    rerender();
+    $("tab-tasks")?.click();
+    window.scrollTo?.(0, 0);
   });
 }
 if ($("prof-share-hosts")) {
   $("prof-share-hosts").addEventListener("change", (e) => {
-    const want = !!e.target.checked;
-    chrome.runtime.sendMessage({ type: "popup-profile-share-hosts", enabled: want }, (r) => {
-      if (chrome.runtime.lastError || !r || !r.ok) {
-        e.target.checked = !want;
-        const err = r?.error || chrome.runtime.lastError?.message || L("未知错误", "unknown error");
-        toast(L(`保存失败：${err}`, `Save failed: ${err}`));
-        setTimeout(() => toast(""), 4000);
-        return;
-      }
-      if (r.value?.chromeProfiles) profConfigCache = r.value.chromeProfiles;
-      refresh();
-    });
+    setShareHostsEnabled(!!e.target.checked, e.target);
   });
 }
 

@@ -95,66 +95,171 @@
   }
   .lang-pill:hover { color: var(--fg); border-color: var(--acc); }
 
-  /* ---- 多配置文件状态条与抽屉：单配置时 [hidden]，零视觉占用 ---- */
+  /* ---- 多窗口状态条与统一管理抽屉：单窗口时 [hidden]，零视觉占用 ---- */
   .prof-strip {
     margin: 10px 16px 0;
-    padding: 6px 10px;
-    min-height: 34px;
+    padding: 7px 10px;
+    min-height: 36px;
     display: flex;
     align-items: center;
     gap: 7px;
-    border-radius: 9px;
+    border-radius: 10px;
     background: var(--sunk);
     border: 1px solid var(--bd);
     font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+    transition: border-color 0.15s, background 0.15s;
   }
-  .pdot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--pc, var(--acc)); }
-  .pname { flex: 1; min-width: 0; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prof-strip:hover { border-color: var(--acc); }
+  .pdot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--pc, var(--acc)); }
+  .pname { flex: 1; min-width: 0; font-weight: 650; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pchip {
     flex: none; font-size: 10px; font-weight: 600; border-radius: 99px; padding: 1px 6px;
     color: var(--chipfg); background: var(--chipbg);
   }
-  .pchip.cur { color: var(--mut); background: var(--sunk); }
+  .pchip.cur { color: var(--mut); background: var(--bd2); }
   .pchip.warn { color: var(--warn); background: var(--warn-bg); }
   .prof-toggle {
     flex: none; border: 0; background: transparent; color: var(--mut); cursor: pointer;
-    font: inherit; font-size: 11.5px; padding: 2px 5px; border-radius: 6px;
+    font: inherit; font-size: 11.5px; font-weight: 550; padding: 2px 6px; border-radius: 6px;
   }
   .prof-toggle:hover { background: var(--bd2); color: var(--fg); }
 
   .prof-drawer { margin: 6px 16px 0; }
-  .prof-row { padding: 9px 11px; display: flex; flex-direction: column; gap: 3px; }
+  .prof-mode-box {
+    padding: 10px 12px;
+    background: var(--sunk);
+    border-bottom: 1px solid var(--bd2);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .prof-mode-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 650;
+    color: var(--mut);
+    letter-spacing: 0.2px;
+  }
+  .prof-mode-seg {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 3px;
+    padding: 2px;
+    background: var(--bd2);
+    border-radius: 8px;
+  }
+  .prof-mode-btn {
+    border: 0;
+    border-radius: 6px;
+    padding: 5px 6px;
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    background: transparent;
+    color: var(--mut);
+    cursor: pointer;
+    text-align: center;
+  }
+  .prof-mode-btn:hover { color: var(--fg); background: transparent; }
+  .prof-mode-btn[aria-pressed="true"] {
+    background: var(--surf);
+    color: var(--fg);
+    font-weight: 650;
+    box-shadow: var(--sh);
+  }
+  .prof-mode-desc { font-size: 11px; line-height: 1.45; color: var(--mut); }
+  .prof-offline-banner {
+    padding: 9px 12px;
+    background: var(--warn-bg);
+    border-bottom: 1px solid var(--bd2);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .prof-offline-text { flex: 1; min-width: 0; font-size: 11.5px; line-height: 1.4; color: var(--fg); }
+  .prof-offline-text b { display: block; color: var(--warn); font-size: 11.5px; margin-bottom: 1px; }
+
+  .prof-row { padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
   .prof-row + .prof-row { border-top: 1px solid var(--bd2); }
-  .prof-row.self { border-left: 3px solid var(--pc, var(--acc)); padding-left: 8px; }
-  .prof-row.offline { opacity: 0.72; }
+  .prof-row.self { border-left: 3px solid var(--pc, var(--acc)); padding-left: 9px; }
+  .prof-row.offline { opacity: 0.78; }
   .prof-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .prof-note {
-    font-size: 11px; line-height: 1.4; color: var(--mut); padding-left: 13px;
+    font-size: 11.5px; line-height: 1.4; color: var(--fg); padding-left: 14px;
+    word-break: break-word;
+  }
+  .prof-domains {
+    font-size: 11px; line-height: 1.4; color: var(--chipfg); padding-left: 14px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  .prof-meta-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding-left: 14px; margin-top: 2px; flex-wrap: wrap;
+  }
   .prof-meta {
-    font-size: 11px; line-height: 1.4; color: var(--mut); padding-left: 13px;
+    font-size: 11px; line-height: 1.4; color: var(--mut); min-width: 0;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .prof-acts { margin-left: auto; display: flex; align-items: center; gap: 5px; flex: none; }
   .prof-btn {
-    flex: none; padding: 2px 7px; font: inherit; font-size: 11px; border-radius: 6px;
-    border: 1px solid var(--bd); background: transparent; color: var(--mut); cursor: pointer;
+    flex: none; padding: 3px 8px; font: inherit; font-size: 11px; border-radius: 6px;
+    border: 1px solid var(--bd); background: var(--surf); color: var(--mut); cursor: pointer;
   }
-  .prof-btn:hover { background: var(--sunk); color: var(--fg); }
-  .prof-btn.pri { border-color: var(--acc); color: var(--acc); font-weight: 600; }
+  .prof-btn:hover { background: var(--sunk); color: var(--fg); border-color: var(--acc); }
+  .prof-btn.pri { border-color: var(--acc); color: var(--acc); font-weight: 600; background: var(--surf); }
   .prof-btn.pri:hover { background: var(--chipbg); }
-  .prof-edit { display: flex; flex-direction: column; gap: 6px; margin-top: 5px; padding-left: 13px; }
+  .prof-btn.def-on { border-color: var(--acc); background: var(--chipbg); color: var(--chipfg); font-weight: 600; }
+  .prof-btn.def-on:hover { background: var(--bad-bg); border-color: var(--bad); color: var(--bad); }
+  .prof-edit {
+    display: flex; flex-direction: column; gap: 6px; margin-top: 6px;
+    padding: 9px 10px; border-radius: 8px; background: var(--sunk); border: 1px solid var(--bd2);
+  }
+  .prof-presets { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .prof-preset-lbl { font-size: 10.5px; color: var(--mut); margin-right: 1px; }
+  .prof-preset {
+    padding: 2px 7px; font: inherit; font-size: 11px; border-radius: 99px;
+    border: 1px solid var(--bd); background: var(--surf); color: var(--mut); cursor: pointer;
+  }
+  .prof-preset:hover { border-color: var(--acc); color: var(--acc); background: var(--chipbg); }
+  .prof-preset.on { border-color: var(--acc); color: var(--chipfg); background: var(--chipbg); font-weight: 600; }
   .prof-input {
-    width: 100%; padding: 5px 8px; font: inherit; font-size: 12px; border-radius: 7px;
+    width: 100%; padding: 6px 8px; font: inherit; font-size: 12px; border-radius: 7px;
     border: 1px solid var(--bd); background: var(--bg); color: var(--fg);
   }
   .prof-input::placeholder { color: var(--mut); }
   .prof-input:focus { border-color: var(--acc); outline: 2px solid var(--ring); outline-offset: 0; }
-  .prof-edit-acts { display: flex; justify-content: flex-end; gap: 6px; }
+  .prof-edit-acts { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+  .prof-edit-acts .prof-clear { margin-right: auto; }
+  .prof-drawer-foot {
+    padding: 8px 12px;
+    border-top: 1px solid var(--bd2);
+    background: var(--sunk);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+  }
+  .prof-drawer-foot-txt { font-size: 11px; line-height: 1.35; color: var(--mut); flex: 1; min-width: 0; }
   .prof-other-note { margin-top: 6px; font-size: 11px; line-height: 1.45; color: var(--mut); }
 
-  /* ---- 偏好：当前配置文件 ---- */
+  /* ---- 偏好：当前浏览器窗口 ---- */
+  .prof-prefs-jump {
+    padding: 10px 12px;
+    background: var(--surf);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .prof-prefs-jump-col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .prof-prefs-jump-txt { font-size: 12.5px; color: var(--fg); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prof-prefs-jump-sub { font-size: 11px; color: var(--mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .prof-prefs-row { padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; }
   .prof-prefs-row + .opt { border-top: 1px solid var(--bd2); }
   .prof-prefs-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -440,37 +545,47 @@
     <div class="group" id="cggrants" hidden></div>
     <span id="cghint"></span>
 
-    <div class="sec-title" data-zh="当前配置文件" data-en="This Chrome profile">当前配置文件</div>
+    <div class="sec-title" data-zh="当前浏览器窗口" data-en="This Chrome window">当前浏览器窗口</div>
     <div class="group" id="prof-prefs">
-      <div class="prof-prefs-row">
-        <div class="prof-prefs-head">
-          <span class="prof-prefs-title" id="prof-prefs-name" data-zh="未命名" data-en="Unnamed">未命名</span>
-          <code class="path" id="prof-prefs-id"></code>
+      <div id="prof-prefs-jump" class="prof-prefs-jump" hidden>
+        <div class="prof-prefs-jump-col">
+          <span id="prof-prefs-jump-txt" class="prof-prefs-jump-txt"></span>
+          <span id="prof-prefs-jump-sub" class="prof-prefs-jump-sub"></span>
         </div>
-        <div class="prof-prefs-form">
-          <input type="text" id="prof-prefs-label" class="prof-input" maxlength="40"
-            data-ph-zh="配置文件名称（如：工作 / 个人，建议 ≤24 字）"
-            data-ph-en="Profile name (e.g. Work / Personal)"
-            data-aria-zh="配置文件名称" data-aria-en="Profile name"
-            placeholder="配置文件名称（如：工作 / 个人，建议 ≤24 字）" aria-label="配置文件名称" />
-          <input type="text" id="prof-prefs-note" class="prof-input" maxlength="120"
-            data-ph-zh="用途备注（如：公司内网、Jira、企业邮箱，建议 ≤80 字）"
-            data-ph-en="Purpose note (e.g. Corporate intranet, Jira, work email)"
-            data-aria-zh="用途备注" data-aria-en="Profile note"
-            placeholder="用途备注（如：公司内网、Jira、企业邮箱，建议 ≤80 字）" aria-label="用途备注" />
-          <div class="prof-prefs-foot">
-            <span id="prof-prefs-hint" class="prof-prefs-hint"></span>
-            <button type="button" id="prof-prefs-save" class="prof-btn pri" data-zh="保存" data-en="Save">保存</button>
+        <button type="button" id="prof-prefs-jump-btn" class="prof-btn pri" data-zh="管理全部窗口 ↗" data-en="Manage all ↗">管理全部窗口 ↗</button>
+      </div>
+      <div id="prof-prefs-single">
+        <div class="prof-prefs-row">
+          <div class="prof-prefs-head">
+            <span class="prof-prefs-title" id="prof-prefs-name" data-zh="未命名窗口" data-en="Unnamed window">未命名窗口</span>
+            <code class="path" id="prof-prefs-id"></code>
+          </div>
+          <div class="prof-prefs-form">
+            <div id="prof-prefs-presets" class="prof-presets"></div>
+            <input type="text" id="prof-prefs-label" class="prof-input" maxlength="40"
+              data-ph-zh="窗口名称（如：工作 / 个人 / 活动VPN）"
+              data-ph-en="Window name (e.g. Work / Personal / VPN)"
+              data-aria-zh="窗口名称" data-aria-en="Window name"
+              placeholder="窗口名称（如：工作 / 个人 / 活动VPN）" aria-label="窗口名称" />
+            <input type="text" id="prof-prefs-note" class="prof-input" maxlength="120"
+              data-ph-zh="AI 选窗说明（如：活动专用 VPN、公司内网）"
+              data-ph-en="AI routing hint (e.g. Promo VPN, intranet)"
+              data-aria-zh="AI 选窗说明" data-aria-en="AI routing hint"
+              placeholder="AI 选窗说明（如：活动专用 VPN、公司内网）" aria-label="AI 选窗说明" />
+            <div class="prof-prefs-foot">
+              <span id="prof-prefs-hint" class="prof-prefs-hint" data-zh="输入后回车或切走自动保存" data-en="Press Enter or unfocus to auto-save">输入后回车或切走自动保存</span>
+              <button type="button" id="prof-prefs-save" class="prof-btn pri" data-zh="保存" data-en="Save">保存</button>
+            </div>
           </div>
         </div>
+        <label class="opt">
+          <span class="opt-text">
+            <span class="opt-name" data-zh="多窗口时向 AI 提供已开网页域名" data-en="Share open-domain hints across windows">多窗口时向 AI 提供已开网页域名</span>
+            <span class="hint" data-zh="仅在同时打开 2 个及以上 Chrome 窗口时，向 AI 提供各窗口前 6 个已开页面的域名计数（不含路径、参数与页面标题），帮助自动区分不同用途的窗口。" data-en="When 2+ Chrome profiles are online, shares top 6 open domain counts per window (hostnames only, no URLs or titles) so AI can tell unnamed windows apart.">仅在同时打开 2 个及以上 Chrome 窗口时，向 AI 提供各窗口前 6 个已开页面的域名计数（不含路径、参数与页面标题），帮助自动区分不同用途的窗口。</span>
+          </span>
+          <span class="switch"><input type="checkbox" id="prof-share-hosts" checked /><span class="track"></span></span>
+        </label>
       </div>
-      <label class="opt">
-        <span class="opt-text">
-          <span class="opt-name" data-zh="多配置文件时提供已开域名线索" data-en="Share open-domain hints across profiles">多配置文件时提供已开域名线索</span>
-          <span class="hint" data-zh="仅在同时连接 2 个及以上配置文件时，向 AI 提供各配置文件前 6 个已开页面的域名计数（不含路径、参数与页面标题），帮助分辨未命名的窗口。" data-en="When 2+ profiles are online, shares top 6 open domain counts per profile (hostnames only, no URLs or titles) so AI can distinguish unnamed profiles.">仅在同时连接 2 个及以上配置文件时，向 AI 提供各配置文件前 6 个已开页面的域名计数（不含路径、参数与页面标题），帮助分辨未命名的窗口。</span>
-        </span>
-        <span class="switch"><input type="checkbox" id="prof-share-hosts" checked /><span class="track"></span></span>
-      </label>
     </div>
   </div>
 </main>

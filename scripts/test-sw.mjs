@@ -702,6 +702,7 @@ function makeChrome(state) {
       onMessage: listeners(),
       onStartup: listeners(),
       onInstalled: listeners(),
+      onUpdateAvailable: listeners(),
       // 真的 reload() 会把整个扩展卸掉重装；桩只记一笔，好断言「确实要重载了」。
       // 不桩的话它是 undefined，而调用点在 setTimeout 里——抛出来是异步的，
       // 会直接掀掉测试进程，还看不出是哪儿的错
@@ -20189,6 +20190,44 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
     check("popup-profile-share-hosts 转发 config-set({ chromeProfiles: { shareHostHints: false } })", cfgShMsg?.patch?.chromeProfiles?.shareHostHints === false, JSON.stringify(cfgShMsg));
     if (cfgShMsg) st.hostPort.onMessage._fire({ type: "config-result", id: cfgShMsg.id, ok: true, value: { version: 1, tools: { profile: "full", disable: [], enable: [] }, chromeProfiles: { defaultId: "p_other999", shareHostHints: false, profiles: {} } } });
     await Promise.race([shP, new Promise((r) => setTimeout(r, 100))]);
+
+    // 跨窗口保存（传合法目标 profileId）+ 跨窗口定位（popup-profile-focus -> host-focus-profile）
+    st.sent.length = 0;
+    const peerSaveP = new Promise((resolve) =>
+      st.chrome.runtime.onMessage._fire({ type: "popup-profile-save", profileId: "p_1234abcd", label: "活动VPN", note: "海外专用" }, {}, resolve)
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const peerCfgMsg = st.sent.find((m) => m.type === "config-set" && m.patch?.chromeProfiles?.profiles?.p_1234abcd);
+    if (peerCfgMsg) {
+      st.hostPort.onMessage._fire({
+        type: "config-result",
+        id: peerCfgMsg.id,
+        ok: true,
+        value: { chromeProfiles: { profiles: { p_1234abcd: { label: "活动VPN", note: "海外专用" } } } },
+      });
+    }
+    const peerSaveRes = await Promise.race([peerSaveP, new Promise((r) => setTimeout(r, 100))]);
+    check(
+      "popup-profile-save 携带目标 profileId 时写入 chromeProfiles.profiles[targetId] 且不篡改本窗口本地 meta",
+      peerSaveRes?.ok === true &&
+        peerCfgMsg?.patch?.chromeProfiles?.profiles?.p_1234abcd?.label === "活动VPN" &&
+        st.localStorage["aic-profile-meta"]?.label === "研发号",
+      JSON.stringify({ peerSaveRes, localMeta: st.localStorage["aic-profile-meta"] })
+    );
+
+    st.sent.length = 0;
+    const peerFocusP = new Promise((resolve) =>
+      st.chrome.runtime.onMessage._fire({ type: "popup-profile-focus", profileId: "p_1234abcd" }, {}, resolve)
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const focusMsg = st.sent.find((m) => m.type === "host-focus-profile" && m.profileId === "p_1234abcd");
+    if (focusMsg) st.hostPort.onMessage._fire({ type: "focus-profile-result", id: focusMsg.id, ok: true });
+    const peerFocusRes = await Promise.race([peerFocusP, new Promise((r) => setTimeout(r, 100))]);
+    check(
+      "popup-profile-focus 远端窗口转发 host-focus-profile 并消费 focus-profile-result",
+      !!focusMsg && peerFocusRes?.ok === true,
+      JSON.stringify({ focusMsg, peerFocusRes })
+    );
   }
 
   // --- 2. 可执行弹窗 VM/Mock-DOM 测试（真跑 extension/popup.js + extension/popup-ui.js，不是只靠正则）
@@ -21090,6 +21129,260 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
         fs.rmSync(tmpHostDir, { recursive: true, force: true });
       }
     }
+
+    // --- 11. M2 弹窗可见性与操作提示（offlineDefault、版本 skew、staleBridgeOwner、pendingUpdateVersion）
+    {
+      // (1) 1 在线 + offlineDefault：展示 #prof-strip（Default offline / 默认离线）与 #prof-drawer（Clear default / 取消默认）
+      const offlineDefPayload = {
+        connected: true,
+        nativeInstalled: true,
+        version: "0.65.0",
+        sessions: [],
+        orphans: [],
+        selfProfile: { profileId: "p_only01", label: "主配置", note: "", browser: "Chrome 152", isDefault: false, shareHostHints: true },
+        cluster: {
+          ownerPid: 9999,
+          ownerVersion: "0.65.0",
+          defaultProfileId: "p_off002",
+          defaultOnline: false,
+          offlineDefault: { profileId: "p_off002", label: "已关机配置" },
+          shareHostHints: true,
+          profiles: [
+            { profileId: "p_only01", label: "主配置", note: "", browser: "Chrome 152", isDefault: false, version: "0.65.0", activeSessions: 0, openTabCount: 1 },
+          ],
+        },
+      };
+      const offZh = await runPopupWithStatus(offlineDefPayload, { lang: "zh-CN" });
+      const offEn = await runPopupWithStatus(offlineDefPayload, { lang: "en-US" });
+      const offZhStrip = offZh.byId.get("prof-strip");
+      const offZhDrawer = offZh.byId.get("prof-drawer");
+      offZhStrip?.querySelector("button")?.click();
+      const offEnStrip = offEn.byId.get("prof-strip");
+      const offEnDrawer = offEn.byId.get("prof-drawer");
+      offEnStrip?.querySelector("button")?.click();
+      const clearDefBtn = offEnDrawer?.querySelectorAll("button").find((b) => b.textContent === "Clear default");
+      clearDefBtn?.click();
+      const enOffLeaks = offEn.allNodes
+        .filter((n) => n.id !== "langToggle" && n.tagName !== "BODY")
+        .filter((n) => CJK_RE.test(String(n.textContent || "")) || CJK_RE.test(String(n.title || "")))
+        .filter((n) => !String(n.textContent || "").includes("主配置") && !String(n.textContent || "").includes("已关机配置"));
+      check(
+        "M2 弹窗 (1 在线 + offlineDefault)：ZH/EN 显示 #prof-strip 默认离线警告与 #prof-drawer 取消默认按钮并触发清除",
+        offZhStrip?.hidden === false &&
+          String(offZhStrip?.textContent || "").includes("默认离线") &&
+          offZhDrawer?.hidden === false &&
+          String(offZhDrawer?.textContent || "").includes("取消默认") &&
+          offEnStrip?.hidden === false &&
+          String(offEnStrip?.textContent || "").includes("Default offline") &&
+          offEnDrawer?.hidden === false &&
+          !!clearDefBtn &&
+          offEn.sentMsgs.some((m) => m.type === "popup-profile-set-default" && m.profileId === null) &&
+          enOffLeaks.length === 0,
+        JSON.stringify({
+          zhStrip: offZhStrip?.textContent,
+          enStrip: offEnStrip?.textContent,
+          sent: offEn.sentMsgs.filter((m) => m.type === "popup-profile-set-default"),
+          leaks: enOffLeaks.map((n) => n.textContent),
+        })
+      );
+
+      // (2) 2+ 在线版本不一：#prof-strip 显示 .pchip.warn，展开 #prof-drawer 显示每行版本/旧版标记
+      const skewPayload = {
+        connected: true,
+        nativeInstalled: true,
+        version: "0.65.0",
+        sessions: [],
+        orphans: [],
+        selfProfile: { profileId: "p_v65", label: "Work", note: "", browser: "Chrome 152", isDefault: true, shareHostHints: true },
+        cluster: {
+          ownerPid: 9999,
+          ownerVersion: "0.65.0",
+          defaultProfileId: "p_v65",
+          defaultOnline: true,
+          offlineDefault: null,
+          shareHostHints: true,
+          profiles: [
+            { profileId: "p_v65", label: "Work", note: "", browser: "Chrome 152", isDefault: true, version: "0.65.0", activeSessions: 0, openTabCount: 2 },
+            { profileId: "p_v63", label: "Personal", note: "", browser: "Chrome 152", isDefault: false, version: "0.63.0", activeSessions: 0, openTabCount: 1 },
+            { profileId: "legacy", label: "Old", note: "", browser: "Chrome 150", isDefault: false, legacy: true, activeSessions: 0, openTabCount: 1 },
+          ],
+        },
+      };
+      const skewZh = await runPopupWithStatus(skewPayload, { lang: "zh-CN" });
+      const skewEn = await runPopupWithStatus(skewPayload, { lang: "en-US" });
+      skewZh.byId.get("prof-strip")?.querySelector("button")?.click();
+      skewEn.byId.get("prof-strip")?.querySelector("button")?.click();
+      const zhStripChip = skewZh.byId.get("prof-strip")?.querySelectorAll(".pchip").find((c) => c.classList.contains("warn"));
+      const enStripChip = skewEn.byId.get("prof-strip")?.querySelectorAll(".pchip").find((c) => c.classList.contains("warn"));
+      const enDrawerWarnChips = (skewEn.byId.get("prof-drawer")?.querySelectorAll(".pchip") || []).filter((c) => c.classList.contains("warn"));
+      check(
+        "M2 弹窗 (版本不一)：折叠条 #prof-strip 显示 .pchip.warn 且展开抽屉逐行标注 v0.63.0 / Legacy",
+        !!zhStripChip &&
+          zhStripChip.textContent === "版本不一" &&
+          !!enStripChip &&
+          enStripChip.textContent === "Mixed ver" &&
+          enDrawerWarnChips.some((c) => c.textContent === "v0.63.0") &&
+          enDrawerWarnChips.some((c) => c.textContent === "Legacy"),
+        JSON.stringify({
+          zhChip: zhStripChip?.textContent,
+          enChip: enStripChip?.textContent,
+          drawerChips: enDrawerWarnChips.map((c) => c.textContent),
+        })
+      );
+
+      // (3) staleBridgeOwner: true（仅 connected: true 时）在 ZH/EN 渲染 #stale-owner-notice，零 innerHTML、EN 零中文
+      const stalePayload = {
+        connected: true,
+        nativeInstalled: true,
+        staleBridgeOwner: true,
+        version: "0.65.0",
+        sessions: [],
+        orphans: [],
+        selfProfile: { profileId: "p_st01", label: "", note: "", browser: "Chrome 152", isDefault: false, shareHostHints: true },
+        cluster: { defaultProfileId: null, defaultOnline: false, offlineDefault: null, shareHostHints: true, profiles: [] },
+      };
+      const staleZh = await runPopupWithStatus(stalePayload, { lang: "zh-CN" });
+      const staleEn = await runPopupWithStatus(stalePayload, { lang: "en-US" });
+      const staleOff = await runPopupWithStatus({ ...stalePayload, connected: false }, { lang: "en-US" });
+      const staleZhCard = staleZh.byId.get("target")?.querySelector("#stale-owner-notice");
+      const staleEnCard = staleEn.byId.get("target")?.querySelector("#stale-owner-notice");
+      const staleOffCard = staleOff.byId.get("target")?.querySelector("#stale-owner-notice");
+      check(
+        "M2 弹窗 (staleBridgeOwner)：connected:true 展示双语 #stale-owner-notice（connected:false 不误出、零 innerHTML、EN 零中文）",
+        !!staleZhCard &&
+          staleZhCard.className === "diag info" &&
+          !!staleEnCard &&
+          !CJK_RE.test(staleEnCard.textContent) &&
+          !staleOffCard &&
+          staleZh.innerHtmlWrites.length === 0 &&
+          staleEn.innerHtmlWrites.length === 0,
+        JSON.stringify({ zh: staleZhCard?.textContent?.slice(0, 60), en: staleEnCard?.textContent?.slice(0, 60), off: !!staleOffCard })
+      );
+
+      // (4) pendingUpdateVersion：无论 connected true/false 均渲染 #ext-update-ready，点击触发 popup-reload，零 innerHTML、EN 零中文
+      for (const conn of [true, false]) {
+        const updZh = await runPopupWithStatus(
+          { connected: conn, nativeInstalled: true, pendingUpdateVersion: "0.66.0", version: "0.65.0", sessions: [], orphans: [] },
+          { lang: "zh-CN" }
+        );
+        const updEn = await runPopupWithStatus(
+          { connected: conn, nativeInstalled: true, pendingUpdateVersion: "0.66.0", version: "0.65.0", sessions: [], orphans: [] },
+          { lang: "en-US" }
+        );
+        const zhCard = updZh.byId.get("target")?.querySelector("#ext-update-ready");
+        const enCard = updEn.byId.get("target")?.querySelector("#ext-update-ready");
+        const reloadBtn = enCard?.querySelector("button");
+        reloadBtn?.click();
+        check(
+          `M2 弹窗 (pendingUpdateVersion, connected=${conn})：渲染双语 #ext-update-ready、点击发送 popup-reload、零 innerHTML 且 EN 零中文`,
+          !!zhCard &&
+            String(zhCard.textContent || "").includes("0.66.0") &&
+            String(zhCard.textContent || "").includes("立即重载更新") &&
+            !!enCard &&
+            String(enCard.textContent || "").includes("0.66.0") &&
+            reloadBtn?.textContent === "Reload to update" &&
+            !CJK_RE.test(enCard.textContent) &&
+            updEn.sentMsgs.some((m) => m.type === "popup-reload") &&
+            updZh.innerHtmlWrites.length === 0 &&
+            updEn.innerHtmlWrites.length === 0,
+          JSON.stringify({ conn, zh: zhCard?.textContent?.slice(0, 60), en: enCard?.textContent?.slice(0, 60), reloads: updEn.sentMsgs.filter((m) => m.type === "popup-reload") })
+        );
+      }
+
+      // (5) 多窗口交互优化：在线默认一键取消（分段模式 + 行内 ★ Default）、跨窗口直接改名（profileId）、openHosts 展示、定位窗口、多窗口折叠偏好重复表单
+      {
+        const uxPayload = {
+          connected: true,
+          nativeInstalled: true,
+          version: "0.65.0",
+          sessions: [],
+          orphans: [],
+          selfProfile: { profileId: "p_aa110001", label: "Work", note: "Office", browser: "Chrome 159", isDefault: true, shareHostHints: true },
+          cluster: {
+            ownerPid: 7777,
+            ownerVersion: "0.65.0",
+            defaultProfileId: "p_aa110001",
+            defaultOnline: true,
+            offlineDefault: null,
+            shareHostHints: true,
+            profiles: [
+              {
+                profileId: "p_aa110001",
+                label: "Work",
+                note: "Office",
+                browser: "Chrome 159",
+                isDefault: true,
+                version: "0.65.0",
+                activeSessions: 1,
+                heldTabCount: 2,
+                openTabCount: 6,
+                openHosts: [{ host: "github.com", count: 3 }, { host: "linear.app", count: 1 }],
+              },
+              {
+                profileId: "p_bb220002",
+                label: "",
+                note: "",
+                browser: "Chrome 159",
+                isDefault: false,
+                version: "0.65.0",
+                activeSessions: 0,
+                openTabCount: 4,
+                openHosts: [{ host: "mail.google.com", count: 2 }],
+              },
+            ],
+          },
+        };
+        const uxEn = await runPopupWithStatus(uxPayload, { lang: "en-US" });
+        const uxStrip = uxEn.byId.get("prof-strip");
+        const uxDrawer = uxEn.byId.get("prof-drawer");
+        check(
+          "UX 弹窗（2+ 窗口）：偏好页折叠重复表单（#prof-prefs-single hidden，#prof-prefs-jump 显示）",
+          uxEn.byId.get("prof-prefs-jump")?.hidden === false && uxEn.byId.get("prof-prefs-single")?.hidden === true
+        );
+        uxStrip?.querySelector("button")?.click();
+        const drawerText = String(uxDrawer?.textContent || "");
+        check(
+          "UX 弹窗（2+ 窗口）：抽屉渲染各窗口已开域名线索（github.com ×3 / mail.google.com）",
+          drawerText.includes("github.com ×3") && drawerText.includes("mail.google.com"),
+          drawerText.slice(0, 240)
+        );
+        const autoModeBtn = uxDrawer?.querySelector("#prof-mode-auto");
+        autoModeBtn?.click();
+        check(
+          "UX 弹窗（2+ 窗口）：在线默认状态点击 AI auto-select 分段按钮即可取消默认（profileId: null）",
+          uxEn.sentMsgs.some((m) => m.type === "popup-profile-set-default" && m.profileId === null)
+        );
+
+        const rows = uxDrawer?.querySelectorAll(".prof-row") || [];
+        const peerBtns = rows[1]?.querySelectorAll("button") || [];
+        const locatePeerBtn = peerBtns.find((b) => b.textContent === "Locate");
+        locatePeerBtn?.click();
+        check(
+          "UX 弹窗（2+ 窗口）：点击远端窗口 Locate 发送 popup-profile-focus({ profileId: 'p_bb220002' })",
+          uxEn.sentMsgs.some((m) => m.type === "popup-profile-focus" && m.profileId === "p_bb220002")
+        );
+        const namePeerBtn = peerBtns.find((b) => b.textContent === "Name");
+        namePeerBtn?.click();
+        const refreshedRows = uxDrawer?.querySelectorAll(".prof-row") || [];
+        const presetChip = (refreshedRows[1]?.querySelectorAll(".prof-preset") || []).find((b) => b.textContent === "VPN / Promo");
+        presetChip?.click();
+        const savePeerBtn = (refreshedRows[1]?.querySelectorAll("button") || []).find((b) => b.textContent === "Save");
+        savePeerBtn?.click();
+        const crossSaveMsg = uxEn.sentMsgs.find((m) => m.type === "popup-profile-save" && m.profileId === "p_bb220002");
+        const uxEnLeaks = uxEn.allNodes
+          .filter((n) => n.id !== "langToggle" && n.tagName !== "BODY")
+          .filter((n) => CJK_RE.test(String(n.textContent || "")) || CJK_RE.test(String(n.title || "")) || CJK_RE.test(String(n.placeholder || "")));
+        check(
+          "UX 弹窗（2+ 窗口）：在当前弹窗直接通过快捷标签给远端窗口 p_bb220002 命名保存且 EN 零中文泄漏、零 innerHTML",
+          !!crossSaveMsg &&
+            crossSaveMsg.label === "VPN / Promo" &&
+            crossSaveMsg.note.includes("VPN") &&
+            uxEnLeaks.length === 0 &&
+            uxEn.innerHtmlWrites.length === 0,
+          JSON.stringify({ crossSaveMsg, leaks: uxEnLeaks.map((n) => n.textContent || n.placeholder) })
+        );
+      }
+    }
   }
 
   // --- 4. 4 语言 i18n（en / zh_CN / zh_TW / ja）键集、占位符与 CWS 长度 / Yellow Argon 守卫
@@ -21132,6 +21425,228 @@ console.log("\n\x1b[1m多 Chrome 配置文件：SW 身份、冲突轮换、可�
     check("4 语言 extDescription 均满足 Chrome 应用商店 <= 132 字符上限", tooLong.length === 0, tooLong.map((l) => `${l}=${dicts[l]?.extDescription?.message?.length}`).join(", "));
     const badNames = LOCALES.filter((l) => !String(dicts[l]?.extName?.message || "").includes("Stagefinch"));
     check("4 语言 extName 均保持 Stagefinch 品牌纯净", badNames.length === 0, badNames.join(", "));
+  }
+
+  // --- 12. M2 SW onUpdateAvailable 生命周期与 staleBridgeOwner agentLinkUpAt 计时
+  {
+    const tick = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+
+    // (a) staleBridgeOwner 基于 agentLinkUpAt（不误报刚建连或刚恢复 agent-link 的端口，>800ms 且无 cluster-state 才报 true）
+    {
+      const st = freshState();
+      loadSw(st);
+      await tick(20);
+      // 先报 agent-link: false 挂起 850ms，模拟只连着 native host 却无 agent
+      st.hostPort.onMessage._fire({ type: "agent-link", up: false });
+      await tick(850);
+      // agent 刚上线（agent-link: true），此时距 agentLinkUpAt < 800ms，不得误报 staleBridgeOwner
+      st.hostPort.onMessage._fire({ type: "agent-link", up: true });
+      const earlySt = await new Promise((resolve) => st.chrome.runtime.onMessage._fire({ type: "popup-status" }, {}, resolve));
+      await tick(850);
+      const staleSt = await new Promise((resolve) => st.chrome.runtime.onMessage._fire({ type: "popup-status" }, {}, resolve));
+      // 收到 cluster-state 后立即清除 staleBridgeOwner
+      st.hostPort.onMessage._fire({
+        type: "cluster-state",
+        ownerPid: 111,
+        ownerVersion: "0.65.0",
+        defaultProfileId: null,
+        defaultOnline: false,
+        offlineDefault: null,
+        shareHostHints: true,
+        profiles: [],
+      });
+      const okClusterSt = await new Promise((resolve) => st.chrome.runtime.onMessage._fire({ type: "popup-status" }, {}, resolve));
+      check(
+        "M2 SW staleBridgeOwner 使用 agentLinkUpAt：<800ms 不误报，>800ms 且无 cluster-state 报 true，收到 cluster-state 后复位 false",
+        earlySt?.connected === true &&
+          earlySt?.staleBridgeOwner === false &&
+          staleSt?.connected === true &&
+          staleSt?.staleBridgeOwner === true &&
+          okClusterSt?.staleBridgeOwner === false,
+        JSON.stringify({ early: earlySt?.staleBridgeOwner, stale: staleSt?.staleBridgeOwner, afterCluster: okClusterSt?.staleBridgeOwner })
+      );
+    }
+
+    // (b) onUpdateAvailable：忽略空版本与同版本；空闲态写 chrome.storage.local 防环守卫并 500ms 后重载；60s 内同版本不再防环重载
+    {
+      const CUR_PKG_VER = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
+      const st = freshState();
+      loadSw(st);
+      await tick(20);
+      st.chrome.runtime.onUpdateAvailable._fire({});
+      st.chrome.runtime.onUpdateAvailable._fire({ version: CUR_PKG_VER });
+      await tick(560);
+      check(
+        "M2 SW onUpdateAvailable：忽略空版本与同版本（不写守卫、不触发 reload）",
+        st.runtimeReloads.length === 0 && !st.localStorage["aic-auto-reload-guard"],
+        JSON.stringify({ reloads: st.runtimeReloads, guard: st.localStorage["aic-auto-reload-guard"] })
+      );
+
+      st.chrome.runtime.onUpdateAvailable._fire({ version: "9.99.0" });
+      await tick(560);
+      const guard = st.localStorage["aic-auto-reload-guard"];
+      check(
+        "M2 SW onUpdateAvailable：新版本且空闲时写 chrome.storage.local 防环守卫并在 500ms 后调用 chrome.runtime.reload",
+        st.runtimeReloads.length === 1 && guard?.ver === "9.99.0" && typeof guard?.at === "number",
+        JSON.stringify({ reloads: st.runtimeReloads, guard })
+      );
+
+      // 模拟刚重载后 storage.session 被清空，新 SW 在 60s 内又收到同一版本的 onUpdateAvailable：受 storage.local 守卫拦截
+      const st2 = freshState();
+      st2.localStorage = { ...st.localStorage };
+      loadSw(st2);
+      await tick(20);
+      st2.chrome.runtime.onUpdateAvailable._fire({ version: "9.99.0" });
+      await tick(560);
+      const st2Pop = await new Promise((resolve) => st2.chrome.runtime.onMessage._fire({ type: "popup-status" }, {}, resolve));
+      check(
+        "M2 SW onUpdateAvailable：chrome.storage.local 60s 防环守卫跨 storage.session 生效且 popup-status 保留 pendingUpdateVersion",
+        st2.runtimeReloads.length === 0 && st2Pop?.pendingUpdateVersion === "9.99.0",
+        JSON.stringify({ reloads: st2.runtimeReloads, pending: st2Pop?.pendingUpdateVersion })
+      );
+
+      // 重启到新版本（VERSION === pending）时 ensureRestored 自动清除 storage.session 里的 pendingUpdateVersion
+      const st3 = freshState();
+      st3.storage["aic-pending-update-ver"] = CUR_PKG_VER;
+      loadSw(st3);
+      await tick(30);
+      const st3Pop = await new Promise((resolve) => st3.chrome.runtime.onMessage._fire({ type: "popup-status" }, {}, resolve));
+      check(
+        "M2 SW ensureRestored：当 pending === 当前 VERSION 时启动自动清空 pendingUpdateVersion",
+        st3Pop?.pendingUpdateVersion === null && st3.storage["aic-pending-update-ver"] == null,
+        JSON.stringify({ pending: st3Pop?.pendingUpdateVersion, stored: st3.storage["aic-pending-update-ver"] })
+      );
+    }
+
+    // (c) inFlightCalls 忙碌延迟：call 执行期间不重载，call finally 空闲后自动触发重载（且跨 SW 回收保留 storage.session）
+    {
+      const st = freshState();
+      loadSw(st);
+      await tick(20);
+      let resolveFetch;
+      st.fetchMock = () => new Promise((r) => (resolveFetch = r));
+      // 先建一次 fetch 之前的纯会话？这里直接在 call 之前放行：用 tab_use 会创建 session；为了测试纯 inFlightCalls，
+      // 我们先挂一个 session 并立即 release，或直接在 fetchMock 挂起期间只有 inFlightCalls === 1 且 sessions/attached 为 0？
+      // fetchTool 需要持有一个 tab，所以把“inFlightCalls 挂起 + attached/sessions 存在”与“call 结束 + release 后 persist() 触发”分开测！
+      const tab = await st.sandbox.__TOOLS.new_tab({ url: "https://example.com" }, "s-busy");
+      const callP = st.sandbox.__onHostMessage({
+        id: "call-busy",
+        type: "call",
+        tool: "fetch_http",
+        args: { tabId: tab.tabId, url: "/api" },
+        session: "s-busy",
+      });
+      await tick(30);
+      st.chrome.runtime.onUpdateAvailable._fire({ version: "0.66.0" });
+      await tick(560);
+      check(
+        "M2 SW onUpdateAvailable：inFlightCalls / 活跃会话期间不重载并持久化 pendingUpdateVersion 到 storage.session",
+        st.runtimeReloads.length === 0 && st.storage["aic-pending-update-ver"] === "0.66.0",
+        JSON.stringify({ reloads: st.runtimeReloads, stored: st.storage["aic-pending-update-ver"] })
+      );
+      resolveFetch({ ok: true, status: 200, statusText: "OK", url: "https://example.com/api", redirected: false, headers: {}, body: "ok" });
+      await callP;
+      await tick(560);
+      // 此时 session/attached 仍在，仍不得重载
+      check("M2 SW onUpdateAvailable：call 结束但 session/attached 仍在时不误重载", st.runtimeReloads.length === 0, JSON.stringify(st.runtimeReloads));
+      // 释放全部会话（popup-release 走 persist() -> SW_HOOKS.maybeApplyPendingUpdate）后立即排期并在 500ms 后重载
+      await new Promise((resolve) => st.chrome.runtime.onMessage._fire({ type: "popup-release" }, {}, resolve));
+      await tick(560);
+      check(
+        "M2 SW persist() 钩子：popup-release 释放清空会话并 persist() 后自动触发待生效更新重载",
+        st.runtimeReloads.length === 1,
+        JSON.stringify({ reloads: st.runtimeReloads })
+      );
+    }
+
+    // (d) 纯 inFlightCalls（无 session/attached）与 aic-late-detach 闹钟出口
+    {
+      // d1: 纯 inFlightCalls 期间触发 onUpdateAvailable，call finally 空闲立即触发重载
+      const st = freshState();
+      loadSw(st);
+      await tick(20);
+      let releaseTabsList;
+      const origQuery = st.chrome.tabs.query;
+      st.chrome.tabs.query = async (q) => {
+        if (releaseTabsList) return origQuery(q);
+        await new Promise((r) => (releaseTabsList = r));
+        return origQuery(q);
+      };
+      const pCall = st.sandbox.__onHostMessage({ id: "call-pure-inflight", type: "call", tool: "close_all", args: { scope: "all" }, session: "s-inf" });
+      await tick(30);
+      st.chrome.runtime.onUpdateAvailable._fire({ version: "0.66.0" });
+      await tick(560);
+      const reloadsDuringInflight = st.runtimeReloads.length;
+      const finishQuery = releaseTabsList;
+      releaseTabsList = true;
+      finishQuery();
+      await pCall;
+      await tick(560);
+      check(
+        "M2 SW inFlightCalls：零会话/零 attach 但 call 在途时拦截重载，call finally 返回空闲后自动重载",
+        reloadsDuringInflight === 0 && st.runtimeReloads.length === 1,
+        JSON.stringify({ reloadsDuringInflight, reloadsAfter: st.runtimeReloads.length })
+      );
+
+      // d2: attached 存在（sessions 已清空）时，aic-late-detach 触发 detachAll 并随后触发空闲更新重载
+      const stLate = freshState();
+      loadSw(stLate);
+      await tick(20);
+      await stLate.sandbox.__attach(1);
+      stLate.chrome.runtime.onUpdateAvailable._fire({ version: "0.66.0" });
+      await tick(560);
+      const beforeAlarm = stLate.runtimeReloads.length;
+      stLate.chrome.alarms.onAlarm._fire({ name: "aic-late-detach" });
+      await tick(560);
+      check(
+        "M2 SW aic-late-detach：附加调试器释放后自动触发待生效更新重载",
+        beforeAlarm === 0 && stLate.detached.includes(1) && stLate.runtimeReloads.length === 1,
+        JSON.stringify({ beforeAlarm, detached: stLate.detached, reloads: stLate.runtimeReloads })
+      );
+    }
+
+    // (e) 回归：500ms settle 窗口内若进入忙碌，不得消费 60s 防环守卫；空闲重启时持久化 pendingUpdateVersion 应自动触发重载
+    {
+      // e1: 500ms 窗口内（100ms）进入忙碌态，窗口结束时不重载且不提前写守卫，待再次空闲后成功重载
+      const st = freshState();
+      loadSw(st);
+      await tick(20);
+      let resolveFetch;
+      st.fetchMock = () => new Promise((r) => (resolveFetch = r));
+      st.chrome.runtime.onUpdateAvailable._fire({ version: "0.66.0" });
+      await tick(100);
+      const tab = await st.sandbox.__TOOLS.new_tab({ url: "https://example.com" }, "s-settle-busy");
+      const callP = st.sandbox.__onHostMessage({
+        id: "call-settle-busy",
+        type: "call",
+        tool: "fetch_http",
+        args: { tabId: tab.tabId, url: "/api" },
+        session: "s-settle-busy",
+      });
+      await tick(500);
+      const reloadsWhileBusy = st.runtimeReloads.length;
+      const guardWhileBusy = st.localStorage["aic-auto-reload-guard"];
+      resolveFetch({ ok: true, status: 200, statusText: "OK", url: "https://example.com/api", redirected: false, headers: {}, body: "ok" });
+      await callP;
+      await new Promise((resolve) => st.chrome.runtime.onMessage._fire({ type: "popup-release" }, {}, resolve));
+      await tick(560);
+      check(
+        "M2 回归 (Bug 1)：500ms settle 窗口内出现活动不消耗 60s 守卫，恢复空闲后自动重载",
+        reloadsWhileBusy === 0 && !guardWhileBusy && st.runtimeReloads.length === 1 && st.localStorage["aic-auto-reload-guard"]?.ver === "0.66.0",
+        JSON.stringify({ reloadsWhileBusy, guardWhileBusy, reloadsAfter: st.runtimeReloads.length, guardAfter: st.localStorage["aic-auto-reload-guard"] })
+      );
+
+      // e2: SW 空闲重启且 storage.session 已有 aic-pending-update-ver 时，启动恢复后自动触发 500ms 重载
+      const stBoot = freshState();
+      stBoot.storage["aic-pending-update-ver"] = "0.66.0";
+      loadSw(stBoot);
+      await tick(560);
+      check(
+        "M2 回归 (Bug 2)：SW 空闲重启并从 storage.session 恢复待生效版本后自动触发重载",
+        stBoot.runtimeReloads.length === 1 && stBoot.localStorage["aic-auto-reload-guard"]?.ver === "0.66.0",
+        JSON.stringify({ reloads: stBoot.runtimeReloads, guard: stBoot.localStorage["aic-auto-reload-guard"] })
+      );
+    }
   }
 }
 

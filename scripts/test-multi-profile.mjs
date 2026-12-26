@@ -779,6 +779,152 @@ section("A4. 版本让位（yield）下 2 个配置自动重连到新主");
 }
 
 // =====================================================================
+// A4b. 滑动窗口让位冷却（防永久锁死） + host 闪断退避/日志折叠/握手后 agent-link
+// =====================================================================
+section("A4b. 滑动窗口让位冷却 + host 闪断退避与握手后 agent-link");
+{
+  const box = makeBox("a4b-yield");
+  const O = startServer(box, "old-win", {
+    STAGEFINCH_FAKE_VERSION: "0.64.0",
+    STAGEFINCH_TEST_YIELD_COOLDOWN_MS: "3200",
+  });
+  await O.init();
+  await until(() => sockUp(box.sock));
+
+  const yieldCount = () => (O.stderrText().match(/桥接让位/g) || []).length;
+  for (let i = 1; i <= 3; i++) {
+    const P = startServer(box, `new-${i}`, { STAGEFINCH_FAKE_VERSION: "0.65.0" });
+    await P.init();
+    await until(() => yieldCount() >= i && /正在接管/.test(P.stderrText()), 6000);
+    await until(() => sockUp(box.sock), 4000);
+    P.kill();
+    await sleep(120);
+    await until(() => sockUp(box.sock), 5000);
+  }
+  check("A4b: 30s 窗口内前 3 次版本让位均正常完成", yieldCount() === 3, `yieldCount=${yieldCount()}`);
+
+  // 窗口未冷却前第 4 次连入必须被限流，防止乒乓
+  const Pburst = startServer(box, "new-burst", { STAGEFINCH_FAKE_VERSION: "0.65.0" });
+  await Pburst.init();
+  await sleep(450);
+  check(
+    "A4b: 冷却窗口内第 4 次新版本接入不触发让位（保留防乒乓上限）",
+    yieldCount() === 3 && !/正在接管/.test(Pburst.stderrText()),
+    JSON.stringify({ yieldCount: yieldCount(), pStderr: Pburst.stderrText().slice(-160) })
+  );
+  Pburst.kill();
+
+  // 等过静默冷却窗口后再次连入新版本：计数清零，可再次让位（不再永久锁死）
+  await sleep(3400);
+  const Pafter = startServer(box, "new-after", { STAGEFINCH_FAKE_VERSION: "0.65.0" });
+  await Pafter.init();
+  const yieldedAfterCooldown = await until(() => yieldCount() === 4 && /正在接管/.test(Pafter.stderrText()), 6000);
+  check(
+    "A4b: 冷却窗口过后第 4+ 次版本让位恢复生效（无永久锁死）",
+    yieldedAfterCooldown,
+    JSON.stringify({ yieldCount: yieldCount(), pStderr: Pafter.stderrText().slice(-160) })
+  );
+  Pafter.kill();
+  O.kill();
+}
+
+{
+  // 子测试 1：握手未完成（未发 welcome）即被断开时，host 绝不误发 agent-link:true
+  const boxPre = makeBox("a4b-prehs");
+  const preSrv = net.createServer((c) => {
+    const snonce = handshakeNonce();
+    let buf = "";
+    c.setEncoding("utf8");
+    c.on("data", (d) => {
+      buf += d;
+      if (buf.includes("\n")) {
+        // 故意不发 welcome 直接关闭
+        c.destroy();
+      }
+    });
+    c.on("error", () => {});
+    c.write(JSON.stringify({ type: "challenge", v: 1, nonce: snonce }) + "\n");
+  });
+  await new Promise((res) => preSrv.listen(ep(boxPre.sock), res));
+  const hPre = spawnRealHost(boxPre, { profileId: "p_prehs1" });
+  await sleep(350);
+  check("A4b: 握手未发 welcome 即断开时，host 不误发 agent-link:true", hPre.linkUps === 0, JSON.stringify({ linkUps: hPre.linkUps, linkDrops: hPre.linkDrops }));
+  hPre.kill();
+  preSrv.close();
+
+  // 子测试 2：welcome 后 10ms 立即踢出（模拟老版本互踢），验证退避 1s->2s->3s 生效且 host.log 零刷屏、稳定 1.5s 后才复位
+  const boxEv = makeBox("a4b-backoff");
+  const evictTimes = [];
+  let stopEvicting = false;
+  const activeEvConns = new Set();
+  const evSrv = net.createServer((c) => {
+    activeEvConns.add(c);
+    c.on("close", () => activeEvConns.delete(c));
+    c.on("error", () => {});
+    const snonce = handshakeNonce();
+    let buf = "";
+    let authed = false;
+    c.setEncoding("utf8");
+    c.on("data", (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (!authed && msg.type === "hello" && msg.role === "host") {
+          authed = true;
+          c.write(JSON.stringify({ type: "welcome", proof: handshakeProof(boxEv.token, "server", snonce, msg.nonce || "") }) + "\n");
+          evictTimes.push(Date.now());
+          if (!stopEvicting) {
+            setTimeout(() => { try { c.destroy(); } catch {} }, 12);
+          }
+        }
+      }
+    });
+    c.write(JSON.stringify({ type: "challenge", v: 1, nonce: snonce }) + "\n");
+  });
+  await new Promise((res) => evSrv.listen(ep(boxEv.sock), res));
+  const hEv = spawnRealHost(boxEv, { profileId: "p_evict1" });
+
+  await until(() => evictTimes.length >= 3, 7000);
+  const gap1 = evictTimes[1] - evictTimes[0];
+  const gap2 = evictTimes[2] - evictTimes[1];
+  const hostLogPath = path.join(boxEv.home, ".stagefinch", "host.log");
+  const logMid = fs.existsSync(hostLogPath) ? fs.readFileSync(hostLogPath, "utf8") : "";
+  const dropLinesMid = (logMid.match(/与 agent 断开/g) || []).length;
+  const connLinesMid = (logMid.match(/已连上 agent/g) || []).length;
+
+  check(
+    "A4b: welcome 后立即被踢时，重连退避不被 welcome 提前清零（gap1~1s, gap2~2s）",
+    gap1 >= 800 && gap2 >= 1650 && gap2 > gap1 + 400,
+    JSON.stringify({ gap1, gap2, evictTimes })
+  );
+  check(
+    "A4b: 连续闪断 3 次期间 host.log 折叠去重且不刷「已连上 agent」",
+    dropLinesMid === 1 && connLinesMid === 1 && !logMid.includes("又重复了"),
+    JSON.stringify({ dropLinesMid, connLinesMid, logMid })
+  );
+
+  // 第 4 次保持稳定 >= 1500ms：应冲刷重复计数并复位退避
+  stopEvicting = true;
+  await until(() => evictTimes.length >= 4, 5000);
+  await sleep(1700);
+  const logAfter = fs.existsSync(hostLogPath) ? fs.readFileSync(hostLogPath, "utf8") : "";
+  check(
+    "A4b: 稳定保持超过 1.5s 后才冲刷重复断开计数并恢复连接日志",
+    /（上一条「closed」又重复了 2 次）/.test(logAfter) && (logAfter.match(/已连上 agent/g) || []).length === 2,
+    logAfter
+  );
+
+  hEv.kill();
+  for (const c of activeEvConns) { try { c.destroy(); } catch {} }
+  evSrv.close();
+}
+
+// =====================================================================
 // B1. Owner + Peer + subagent 跨配置真并发：零串台、零队头阻塞
 // =====================================================================
 section("B1. 主从 + subagent 跨配置并发：零串台、快配置不被慢配置阻塞");
@@ -1551,6 +1697,130 @@ section("E2. 旧版扩展（hello 不带 profileId）向后兼容与混合共存
   hProv.destroy();
   hOld.destroy();
   hNew.destroy();
+  S.kill();
+}
+
+// E2b: 两个不带 profileId 的旧版扩展同时接入 v0.65.0 主：互不驱逐、各自独立槽位与路由
+{
+  const box = makeBox("e2-dual-legacy");
+  const S = startServer(box, "dual-legacy");
+  await S.init();
+  await until(() => sockUp(box.sock));
+
+  const hLeg1 = fakeProfileHost(box.sock, box.token, {
+    legacy: true,
+    version: "0.63.0",
+    replies: {
+      status: () => ({ connected: true, version: "0.63.0", tabs: [] }),
+      new_tab: () => ({ tabId: 3, url: "https://leg1.test/" }),
+    },
+  });
+  await until(() => hLeg1.welcomed, 4000);
+  await sleep(100);
+
+  const hLeg2 = fakeProfileHost(box.sock, box.token, {
+    legacy: true,
+    version: "0.63.0",
+    replies: {
+      status: () => ({ connected: true, version: "0.63.0", tabs: [] }),
+      new_tab: () => ({ tabId: 3, url: "https://leg2.test/" }),
+    },
+  });
+  await until(() => hLeg2.welcomed, 4000);
+  await sleep(1300);
+
+  // 二次发送不带 profileId 的 hello 不应把 legacy_2 顶成 legacy_3
+  hLeg2.send({ type: "hello", role: "extension", version: "0.63.0", bootedAt: Date.now() });
+  await sleep(150);
+
+  check(
+    "E2b: 两个旧版扩展（无 profileId）同时在线超过 1.3s 互不驱逐",
+    !hLeg1.closed && !hLeg2.closed && hLeg1.closeCount === 0 && hLeg2.closeCount === 0,
+    JSON.stringify({ c1: hLeg1.closeCount, c2: hLeg2.closeCount, closed1: hLeg1.closed, closed2: hLeg2.closed })
+  );
+
+  const stLeg = await S.call("browser_status", {});
+  const legIds = (Array.isArray(stLeg.json?.profiles) ? stLeg.json.profiles : []).map((p) => p?.profileId);
+  check(
+    "E2b: browser_status 同时列出 legacy 与 legacy_2（且重复 hello 不涨出 legacy_3）",
+    legIds.includes("legacy") && legIds.includes("legacy_2") && !legIds.includes("legacy_3") && legIds.length === 2,
+    JSON.stringify(legIds)
+  );
+
+  const [rLeg1, rLeg2] = await Promise.all([
+    S.call("browser_new_tab", { profile: "legacy", url: "https://leg1.test/" }),
+    S.call("browser_new_tab", { profile: "legacy_2", url: "https://leg2.test/" }),
+  ]);
+  check(
+    "E2b: 双旧版扩展独立路由（legacy:3 与 legacy_2:3，零串台）",
+    rLeg1.ok &&
+      rLeg2.ok &&
+      rLeg1.json?.tabId === "legacy:3" &&
+      rLeg2.json?.tabId === "legacy_2:3" &&
+      hLeg1.calls.filter((c) => c.tool === "new_tab").length === 1 &&
+      hLeg2.calls.filter((c) => c.tool === "new_tab").length === 1,
+    JSON.stringify([rLeg1.json || rLeg1.text, rLeg2.json || rLeg2.text])
+  );
+
+  hLeg1.destroy();
+  hLeg2.destroy();
+  S.kill();
+}
+
+// E3: 跨窗口定位中继（host-focus-profile -> focus-window -> focus-window-ack -> focus-profile-result）
+{
+  const box = makeBox("e3-focus");
+  const S = startServer(box, "focus-relay");
+  await S.init();
+  await until(() => sockUp(box.sock));
+
+  let focusedTarget = 0;
+  const hA = fakeProfileHost(box.sock, box.token, {
+    profileId: "p_aaaa1111",
+    version: "0.65.0",
+    replies: { status: () => ({ connected: true, tabs: [] }) },
+  });
+  const hB = fakeProfileHost(box.sock, box.token, {
+    profileId: "p_bbbb2222",
+    version: "0.65.0",
+    replies: { status: () => ({ connected: true, tabs: [] }) },
+  });
+  const hLeg = fakeProfileHost(box.sock, box.token, {
+    legacy: true,
+    version: "0.63.0",
+    replies: { status: () => ({ connected: true, tabs: [] }) },
+  });
+  await until(() => hA.welcomed && hB.welcomed && hLeg.welcomed, 4000);
+  await sleep(120);
+
+  // hB 收到 focus-window 时立即回 focus-window-ack
+  const watchB = setInterval(() => {
+    const fw = hB.seen.find((m) => m.type === "focus-window" && !m._acked);
+    if (fw) {
+      fw._acked = true;
+      focusedTarget++;
+      hB.send({ type: "focus-window-ack", id: fw.id, ok: true });
+    }
+  }, 15);
+
+  hA.send({ type: "host-focus-profile", id: "req-ok", profileId: "p_bbbb2222" });
+  hA.send({ type: "host-focus-profile", id: "req-off", profileId: "p_dead0000" });
+  hA.send({ type: "host-focus-profile", id: "req-leg", profileId: "legacy" });
+  await until(() => hA.seen.filter((m) => m.type === "focus-profile-result").length >= 3, 3000);
+  clearInterval(watchB);
+
+  const rOk = hA.seen.find((m) => m.type === "focus-profile-result" && m.id === "req-ok");
+  const rOff = hA.seen.find((m) => m.type === "focus-profile-result" && m.id === "req-off");
+  const rLeg = hA.seen.find((m) => m.type === "focus-profile-result" && m.id === "req-leg");
+  check(
+    "E3: 跨窗口定位中继精准送达目标窗口并回传成功，离线与旧版窗口立即返回清晰错误",
+    focusedTarget === 1 && rOk?.ok === true && rOff?.ok === false && rLeg?.ok === false,
+    JSON.stringify({ focusedTarget, rOk, rOff, rLeg })
+  );
+
+  hA.destroy();
+  hB.destroy();
+  hLeg.destroy();
   S.kill();
 }
 

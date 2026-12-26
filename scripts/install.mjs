@@ -683,8 +683,16 @@ async function bridgeState({ inspectCluster = false } = {}) {
   if (owner === "modern" && inspectCluster) {
     cluster = await probeClusterState(endpoint, readTokenReadOnly(sock));
   }
+  const stalePre065 =
+    owner === "modern" && (cluster?.reason === "unauthorized" || cluster?.reason === "unsupported");
   // 只有出问题时才去翻进程表：那一趟在 Windows 上要起 PowerShell，不便宜
-  return { sock, endpoint, owner, cluster, stale: owner === "legacy" ? serverProcs(procSnapshot()) : null };
+  return {
+    sock,
+    endpoint,
+    owner,
+    cluster,
+    stale: owner === "legacy" || stalePre065 ? serverProcs(procSnapshot()) : null,
+  };
 }
 
 /** 把 bridgeState 的结果说成人话。 */
@@ -789,6 +797,26 @@ function reportBridge({ owner, cluster, stale }, cfgInfo = null) {
     );
     if (cluster && cluster.reason === "no-token") {
       skip(L("未找到本地桥接令牌，跳过在线配置文件集群探测", "Local bridge token missing; skipped online profile cluster probe"));
+    } else if (cluster && (cluster.reason === "unauthorized" || cluster.reason === "unsupported")) {
+      const hasPids = !!stale && stale.kind === "found" && stale.procs.length > 0;
+      const who =
+        !stale || stale.kind === "unavailable"
+          ? L(
+              "（进程表不可用，请在任务管理器中检查旧版 node 进程）",
+              "(process list unavailable; check running node processes)"
+            )
+          : hasPids
+            ? L(
+                `候选旧版 server 进程：${stale.procs.map((p) => `pid ${p.pid}`).join("、")}`,
+                `candidate server pid(s): ${stale.procs.map((p) => `pid ${p.pid}`).join(", ")}`
+              )
+            : L("进程表中未识别到候选 server pid", "no candidate server pid identified in process table");
+      warn(
+        L(
+          `检测到旧版（v0.65 之前）MCP server 仍在占用桥接主节点（${who}）—— 在重连或停止该旧版 MCP server 前，多配置路由与多配置面板将被禁用。`,
+          `Stale pre-0.65 MCP server still holds the bridge owner (${who}) — multi-profile routing and the dashboard are disabled until the older MCP server is reconnected or stopped.`
+        )
+      );
     } else if (cluster && !cluster.ok) {
       skip(
         L(
@@ -1870,6 +1898,8 @@ export function extensionLoadedIn(chromeBase = CHROME_BASE) {
       continue;
     let pStore = null;
     let pDev = null;
+    const storeMeta = { version: null, pendingVersion: null, delayInstallReason: null };
+    const devMeta = { version: null, pendingVersion: null, delayInstallReason: null };
     // 遍历全部已知 ID：商店版的 ID 和开发版不同，只查开发版 ID 会对着
     // 明晃晃挂在工具栏上的商店版扩展报「尚未装载」
     for (const id of EXT_IDS) {
@@ -1886,7 +1916,17 @@ export function extensionLoadedIn(chromeBase = CHROME_BASE) {
         for (const id of EXT_IDS) {
           const s = settings?.[id];
           // Chrome 卸载扩展后有时会在 Secure Preferences 里留一个空对象 {} 残壳，不算已装载
-          if (!s || (s.location == null && !s.path && !s.manifest)) continue;
+          if (!s || (s.location == null && !s.path && !s.manifest && !s.idle_install_info)) continue;
+          const meta = id === STORE_ID ? storeMeta : devMeta;
+          if (meta.version == null && typeof s.manifest?.version === "string") {
+            meta.version = s.manifest.version;
+          }
+          if (meta.pendingVersion == null && typeof s.idle_install_info?.manifest?.version === "string") {
+            meta.pendingVersion = s.idle_install_info.manifest.version;
+          }
+          if (meta.delayInstallReason == null && typeof s.idle_install_info?.delay_install_reason === "number") {
+            meta.delayInstallReason = s.idle_install_info.delay_install_reason;
+          }
           if (id === STORE_ID) pStore ||= { profile: p, how: L("Chrome 应用商店", "Chrome Web Store"), howCode: "store", store: true, id };
           else
             pDev ||= {
@@ -1899,6 +1939,8 @@ export function extensionLoadedIn(chromeBase = CHROME_BASE) {
         }
       } catch {}
     }
+    if (pStore) Object.assign(pStore, storeMeta);
+    if (pDev) Object.assign(pDev, devMeta);
     if (pStore) {
       storeHit ||= pStore;
       profiles.push({ ...pStore, unpackedAlso: !!pDev });
@@ -1929,6 +1971,36 @@ export function extensionLoadedIn(chromeBase = CHROME_BASE) {
     };
   }
   return null;
+}
+
+function reportExtensionHealth(hit) {
+  if (!hit) return;
+  const list = Array.isArray(hit.profiles) ? hit.profiles : [];
+  const curExtVer = extVersion();
+  const stalled = list.filter((p) => p.pendingVersion && p.delayInstallReason === 2);
+  if (stalled.length) {
+    const details = stalled
+      .map((p) => `${p.profile} (${p.version ? `v${p.version} -> ` : ""}v${p.pendingVersion})`)
+      .join(SEP());
+    warn(
+      L(
+        `Chrome 扩展有已下载但等待空闲生效的更新（delay_install_reason=2 WAIT_FOR_IDLE）：${details} —— 点击工具栏 Stagefinch 图标 →「立即重载更新」或在 chrome://extensions 点刷新即可激活`,
+        `Chrome extension update stalled waiting for idle (delay_install_reason=2 WAIT_FOR_IDLE): ${details} — click the Stagefinch toolbar icon -> Reload to update or reload in chrome://extensions`
+      )
+    );
+  }
+  const activeVers = new Set(list.map((p) => p.version).filter(Boolean));
+  const mismatched = list.filter((p) => p.version && curExtVer && p.version !== curExtVer);
+  if (activeVers.size > 1 || mismatched.length) {
+    const targetList = activeVers.size > 1 ? list.filter((p) => p.version) : mismatched;
+    const details = targetList.map((p) => `${p.profile} (v${p.version})`).join(SEP());
+    warn(
+      L(
+        `Chrome 扩展活跃版本不一致（当前包为 v${curExtVer}）：${details} —— 建议在 chrome://extensions 更新或重载对应配置`,
+        `Chrome extension active version mismatch (package v${curExtVer}): ${details} — update or reload in chrome://extensions`
+      )
+    );
+  }
 }
 
 function formatLoadedProfiles(list) {
@@ -2849,7 +2921,25 @@ async function runCheckJson() {
   if (!perm.tokenExists) jsonProblems.push("bridge_token_missing");
   else if (!tokenModeOk) jsonWarnings.push("bridge_token_permissions");
   if (!cfgValid) jsonProblems.push("config_invalid");
+  const extProfiles = Array.isArray(facts.extension.profiles) ? facts.extension.profiles : [];
+  const extVersions = new Set(extProfiles.map((p) => p.version).filter(Boolean));
+  if (extProfiles.some((p) => p.pendingVersion && p.delayInstallReason === 2)) {
+    jsonWarnings.push("chrome_extension_update_waiting_for_idle");
+  }
+  if (extVersions.size > 1 || extProfiles.some((p) => p.version && facts.version && p.version !== facts.version)) {
+    jsonWarnings.push("chrome_extension_version_mismatch");
+  }
+  const stalePre065 =
+    br.owner === "modern" && (br.cluster?.reason === "unauthorized" || br.cluster?.reason === "unsupported");
+  const staleOwnerPids = br.stale?.kind === "found" ? br.stale.procs.map((p) => p.pid) : [];
   if (br.owner === "legacy") (WIN ? jsonProblems : jsonWarnings).push("bridge_owner_legacy");
+  if (stalePre065) {
+    jsonWarnings.push(
+      staleOwnerPids.length
+        ? `bridge_owner_stale_pre_065:pids=${staleOwnerPids.join(",")}`
+        : "bridge_owner_stale_pre_065"
+    );
+  }
   if (br.cluster?.reason === "impostor") jsonProblems.push("bridge_impostor");
   if (stray.kind === "stray") jsonWarnings.push("stray_browser_processes");
 
@@ -2903,6 +2993,7 @@ async function runCheckJson() {
       defaultProfileId: clusterState?.defaultProfileId ?? null,
       defaultOnline: clusterState?.defaultOnline ?? null,
       profiles: Array.isArray(clusterState?.profiles) ? clusterState.profiles : [],
+      staleOwnerPids,
       error: br.cluster && !br.cluster.ok ? br.cluster.reason : null,
     },
     strayBrowsers: stray,
@@ -3291,6 +3382,7 @@ export async function run(mode, opts = {}) {
             `Local unpacked extension also detected (${hit.unpackedProfiles.join(", ")}); consider removing it in chrome://extensions to avoid duplicates`
           )
         );
+      reportExtensionHealth(hit);
     } else if (hit) {
       const where =
         hit.profiles.length > 1
@@ -3303,6 +3395,7 @@ export async function run(mode, opts = {}) {
           `Chrome unpacked extension loaded (${where}; valid offline build — click Reload in chrome://extensions after upgrading)`
         )
       );
+      reportExtensionHealth(hit);
       if (STORE_URL) {
         skip(
           L(
@@ -3336,6 +3429,7 @@ export async function run(mode, opts = {}) {
             `Local unpacked extension also detected (${hit.unpackedProfiles.join(", ")}); consider removing it in chrome://extensions to avoid duplicates`
           )
         );
+      reportExtensionHealth(hit);
     } else {
       bad(
         STORE_URL
@@ -3438,8 +3532,11 @@ export async function run(mode, opts = {}) {
     reportBridge(await bridgeState({ inspectCluster: true }), cfgInfo);
   }
   if (MODE === "install") {
-    const st = await bridgeState();
-    if (st.owner === "legacy") {
+    const st = await bridgeState({ inspectCluster: true });
+    if (
+      st.owner === "legacy" ||
+      (st.owner === "modern" && (st.cluster?.reason === "unauthorized" || st.cluster?.reason === "unsupported"))
+    ) {
       console.log(L("\n\x1b[1m桥接通道\x1b[0m", "\n\x1b[1mBridge Channel\x1b[0m"));
       reportBridge(st);
     }
